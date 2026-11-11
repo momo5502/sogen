@@ -111,4 +111,60 @@ namespace sogen::test
 
         emu.emu().delete_hook(stopping);
     }
+
+    TEST(ExecutionHookStepTest, ADeferredStepGoesWithItsThread)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::whp)
+        {
+            GTEST_SKIP() << "the deferred step is WHP's: Unicorn runs the hook again when its thread comes back";
+        }
+
+        auto backend = create_x86_64_emulator_from_environment();
+        auto& cpu = *backend;
+        emulator_callbacks observers{};
+        observers.on_rdtsc = [&] { cpu.stop(); };
+        emulator_interfaces interfaces{};
+        interfaces.ui = std::make_unique<null_ui_backend>();
+        interfaces.audio = std::make_unique<null_audio_backend>();
+        interfaces.console = std::make_unique<null_console_backend>();
+        windows_emulator emu{std::move(backend),
+                             emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false},
+                             std::move(observers), std::move(interfaces)};
+        emulator_thread thread{emu.memory, emu.process, 0, 0, 0x100000, 0, 8, true};
+        emu.vcpu(0).active_thread = &thread;
+
+        const auto hooked = emu.memory.allocate_memory(0x1000, memory_permission::all);
+        emu.memory.write_memory(hooked, nop.data(), nop.size());
+        emu.memory.write_memory(hooked + nop.size(), rdtsc.data(), rdtsc.size());
+
+        size_t hook_runs = 0;
+        auto* stopping = emu.emu().hook_memory_execution(hooked, [&](cpu_interface& hook_cpu, uint64_t) {
+            ++hook_runs;
+            hook_cpu.stop();
+        });
+
+        cpu.reg(x86_register::rip, hooked);
+        const auto thread_start = cpu.save_registers();
+
+        cpu.start();
+        EXPECT_EQ(hooked, cpu.reg(x86_register::rip)) << "the hook's stop comes before the instruction";
+        const auto first_thread = cpu.save_registers();
+
+        cpu.restore_registers(thread_start);
+        cpu.start();
+        EXPECT_EQ(2u, hook_runs) << "the second thread's own hook runs";
+        EXPECT_EQ(hooked, cpu.reg(x86_register::rip));
+        const auto second_thread = cpu.save_registers();
+
+        for (const auto* registers : {&first_thread, &second_thread})
+        {
+            cpu.restore_registers(*registers);
+            cpu.start();
+            EXPECT_EQ(hooked + nop.size() + rdtsc.size(), cpu.reg(x86_register::rip)) << "the thread steps over its instruction";
+            EXPECT_EQ(0u, cpu.reg(x86_register::rflags) & trap_flag);
+        }
+        EXPECT_EQ(2u, hook_runs) << "once per thread";
+
+        emu.emu().delete_hook(stopping);
+    }
 }
