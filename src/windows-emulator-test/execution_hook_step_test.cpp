@@ -1,5 +1,8 @@
 #include "std_include.hpp"
 
+#include <atomic>
+#include <thread>
+
 namespace sogen::test
 {
     namespace
@@ -166,5 +169,76 @@ namespace sogen::test
         EXPECT_EQ(2u, hook_runs) << "once per thread";
 
         emu.emu().delete_hook(stopping);
+    }
+
+    TEST(ExecutionHookStepTest, StepsOfSeveralVcpusOnOnePageDoNotNest)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::whp)
+        {
+            GTEST_SKIP() << "several vCPUs need WHP (EMULATOR_WHP=1)";
+        }
+
+        constexpr size_t vcpus = 4;
+        constexpr uint64_t iterations = 5000;
+        constexpr std::array<uint8_t, 7> loop{0x48, 0xFF, 0xC9, 0x75, 0xFB, 0x0F, 0x05}; // dec rcx, into the hooked page; jnz; syscall
+
+        const auto machine = create_x86_64_emulator_from_environment(vcpus);
+        memory_manager memory{*machine};
+        const auto pages = memory.allocate_memory(0x2000, memory_permission::read_exec);
+        const auto stacks = memory.allocate_memory(vcpus * 0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, pages);
+        ASSERT_NE(0u, stacks);
+        const auto hooked_page = pages + 0x1000;
+        const auto code = hooked_page - 1;
+        machine->write_memory(code, loop.data(), loop.size());
+
+        std::atomic<uint64_t> hook_runs{0};
+        auto* counting = machine->hook_memory_execution(hooked_page, [&](cpu_interface&, uint64_t) { ++hook_runs; });
+        auto* stopping = machine->hook_instruction(x86_hookable_instructions::syscall, [](cpu_interface& cpu, uint64_t) {
+            cpu.stop();
+            return instruction_hook_continuation::skip_instruction;
+        });
+
+        const auto initial = machine->get_cpu(0).save_registers();
+        for (size_t i = 0; i < vcpus; ++i)
+        {
+            auto& cpu = machine->get_cpu(i);
+            cpu.restore_registers(initial);
+            cpu.reg(x86_register::rip, code);
+            cpu.reg(x86_register::rsp, stacks + ((i + 1) * 0x1000) - 0x10);
+            cpu.reg(x86_register::rcx, iterations);
+        }
+
+        std::vector<std::string> failures(vcpus);
+        std::vector<std::thread> runners{};
+        for (size_t i = 0; i < vcpus; ++i)
+        {
+            runners.emplace_back([&, i] {
+                try
+                {
+                    machine->get_cpu(i).start();
+                }
+                catch (const std::exception& e)
+                {
+                    failures[i] = e.what();
+                }
+            });
+        }
+        for (auto& runner : runners)
+        {
+            runner.join();
+        }
+
+        for (size_t i = 0; i < vcpus; ++i)
+        {
+            EXPECT_EQ("", failures[i]) << "vCPU " << i;
+            EXPECT_EQ(0u, machine->get_cpu(i).reg(x86_register::rcx)) << "vCPU " << i;
+        }
+        // A page one vCPU steps on is executable for all of them, so the others run the instruction there without its hook.
+        EXPECT_GT(hook_runs.load(), 0u);
+        EXPECT_LE(hook_runs.load(), vcpus * iterations);
+
+        machine->delete_hook(stopping);
+        machine->delete_hook(counting);
     }
 }
