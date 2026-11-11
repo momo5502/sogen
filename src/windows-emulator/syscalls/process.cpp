@@ -1484,7 +1484,7 @@ namespace sogen
                 {
                     if (&thread != c.vcpu.active_thread)
                     {
-                        c.proc.terminate_thread(thread, exit_status);
+                        c.proc.terminate_thread(c.win_emu, thread, exit_status);
                         registry_notification::end_thread_requests(c, thread.id);
                     }
                 }

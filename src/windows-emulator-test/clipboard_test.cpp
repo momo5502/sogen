@@ -578,7 +578,7 @@ namespace sogen::test
         EXPECT_EQ((outcome{1, k_untouched}), this->run([&] { return this->close(); }));
 
         EXPECT_EQ((outcome{1, k_untouched}), this->run([&] { return this->open(0); }));
-        this->emu->process.terminate_thread(this->thread(), STATUS_SUCCESS);
+        this->emu->process.terminate_thread(*this->emu, this->thread(), STATUS_SUCCESS);
         this->run_on(this->main_thread);
         EXPECT_EQ(0u, syscalls::handle_NtUserGetOpenClipboardWindow(this->context()));
         EXPECT_EQ((outcome{1, k_untouched}), this->run([&] { return this->open(0); }));

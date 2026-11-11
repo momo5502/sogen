@@ -165,13 +165,13 @@ namespace sogen::test
         }
 
         ASSERT_EQ(TRUE, this->lock_window_update(caller::third, a).returned);
-        this->emu->process.terminate_thread(this->thread_of(caller::third), STATUS_SUCCESS);
+        this->emu->process.terminate_thread(*this->emu, this->thread_of(caller::third), STATUS_SUCCESS);
 
         EXPECT_EQ(TRUE, this->lock_window_update(caller::first, a).returned);
         EXPECT_EQ(TRUE, this->lock_window_update(caller::first, 0).returned);
 
         ASSERT_EQ(TRUE, this->lock_window_update(caller::second, c).returned);
-        this->emu->process.terminate_thread(this->thread_of(caller::second), STATUS_SUCCESS);
+        this->emu->process.terminate_thread(*this->emu, this->thread_of(caller::second), STATUS_SUCCESS);
 
         EXPECT_EQ(TRUE, this->lock_window_update(caller::first, a).returned);
         EXPECT_EQ(TRUE, this->lock_window_update(caller::first, 0).returned);

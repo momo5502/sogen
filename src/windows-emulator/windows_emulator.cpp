@@ -1158,12 +1158,9 @@ namespace sogen
         }
 
         const auto needed_switch = vcpu.switch_thread.exchange(false);
-        bool woken_by_signal = false;
 
         while (!switch_to_next_thread(*this, vcpu))
         {
-            woken_by_signal = false;
-
             if (this->vcpu_count_ > 1 && vcpu.active_thread)
             {
                 // Nothing runnable for this vCPU: detach the stale thread so another
@@ -1207,7 +1204,7 @@ namespace sogen
             }
             else
             {
-                woken_by_signal = this->wait_for_idle_wakeup(std::chrono::milliseconds(1));
+                this->wait_for_idle_wakeup(std::chrono::milliseconds(1));
             }
 
             --this->idle_vcpus_;
@@ -1220,11 +1217,6 @@ namespace sogen
                 vcpu.switch_thread = needed_switch;
                 return false;
             }
-        }
-
-        if (woken_by_signal)
-        {
-            this->wake_idle_vcpu();
         }
 
         // KiUpdateTime rewrites the KUSD's time at every clock interrupt. The vCPUs do it here, before a thread runs, and at
@@ -3146,29 +3138,41 @@ namespace sogen
         const auto shared = e.shared.has_value();
 
         const auto signal = sogen::signal_event(e);
-
+        auto readied = signal.readied;
         if (shared)
         {
-            for (auto& thread : this->process.threads | std::views::values)
-            {
-                // KeSetEvent ends wait-any waits (single-object waits included) right away. A wait-all waiter is only woken to
-                // check all its objects again when it runs, and the signal stays for that check.
-                if (!thread.await_any)
-                {
-                    continue;
-                }
+            readied += this->ready_unlisted_waiters(e);
+        }
 
-                const auto waits_on_event = std::ranges::any_of(
-                    thread.await_objects, [&](const object_reference& awaited) { return this->process.get_object(awaited) == &e; });
-                if (waits_on_event)
-                {
-                    (void)thread.is_thread_ready(*this);
-                }
+        this->wake_idle_vcpus(readied);
+        return signal.was_signaled;
+    }
+
+    void windows_emulator::hand_over_mutant(mutant& m)
+    {
+        const auto shared = m.shared.has_value();
+
+        auto readied = sogen::hand_over_mutant(m, this->process.process_id);
+        if (shared)
+        {
+            readied += this->ready_unlisted_waiters(m);
+        }
+
+        this->wake_idle_vcpus(readied);
+    }
+
+    size_t windows_emulator::ready_unlisted_waiters(const ref_counted_object& object)
+    {
+        size_t readied = 0;
+        for (auto& thread : this->process.threads | std::views::values)
+        {
+            if (thread.try_unwait(*this, object))
+            {
+                ++readied;
             }
         }
 
-        this->wake_idle_vcpu();
-        return signal.was_signaled;
+        return readied;
     }
 
     void windows_emulator::wake_idle_vcpu()
@@ -3176,6 +3180,14 @@ namespace sogen
         if (this->idle_vcpus_.load() != 0)
         {
             this->credit_idle_wakeup();
+        }
+    }
+
+    void windows_emulator::wake_idle_vcpus(const size_t count)
+    {
+        for (size_t i = 0; i < count; ++i)
+        {
+            this->wake_idle_vcpu();
         }
     }
 
