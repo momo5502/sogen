@@ -488,7 +488,7 @@ namespace sogen
             case handle_types::semaphore:
                 if (auto* semaphore = c.semaphores.get_by_index(ref.index))
                 {
-                    win_emu.wake_idle_vcpus(release_semaphore_units(*semaphore, semaphore->release(1).first));
+                    win_emu.wake_idle_vcpus(release_semaphore_units(win_emu, *semaphore, semaphore->release(1).first));
                 }
                 break;
 

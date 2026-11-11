@@ -3250,7 +3250,7 @@ namespace sogen
     {
         const auto shared = e.shared.has_value();
 
-        const auto signal = sogen::signal_event(e);
+        const auto signal = sogen::signal_event(this->process, e);
         auto readied = signal.readied;
         if (shared)
         {
@@ -3258,6 +3258,9 @@ namespace sogen
         }
 
         this->process.dxgk.notify_event_signal(this->process, e);
+
+        // Last, as delivering a packet releases its reference to the event, which can be the only one left.
+        io_completion_wait::queue_wait_packet_completions(*this, signal.wait_packets);
         this->wake_idle_vcpus(readied);
         return signal.was_signaled;
     }
