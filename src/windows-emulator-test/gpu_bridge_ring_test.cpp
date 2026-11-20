@@ -1,6 +1,7 @@
 #include "std_include.hpp"
 
 #include <gpu_bridge_protocol.hpp>
+#include <vulkan/vulkan_core.h>
 
 namespace sogen::syscalls
 {
@@ -97,6 +98,109 @@ namespace sogen::test
             handle bridge{};
             uint64_t ring{};
         };
+
+        // A SogenGpu handle with a host Vulkan device, whose host-visible memory the guest maps through the bridge as the
+        // shim's vkMapMemory does.
+        class GpuBridgeMappingTest : public GpuBridgeRingTest
+        {
+          protected:
+            // Whole pages, so mapped into the guest the memory takes exactly this much of its address space.
+            static constexpr size_t device_memory_size = 0x10000;
+            // Past the largest response the fixture reads at output_offset, VkPhysicalDeviceMemoryProperties.
+            static constexpr uint64_t request_offset = 0x800;
+
+            void SetUp() override
+            {
+                GpuBridgeRingTest::SetUp();
+
+                const auto instance = this->emu->synchronize(
+                    [&] { return this->call<gpu_bridge::create_instance_response>(gpu_bridge::ioctl_create_instance); });
+                if (instance.vk_result != vk_success)
+                {
+                    GTEST_SKIP() << "No host Vulkan driver (vkCreateInstance returned " << instance.vk_result << ")";
+                }
+
+                const auto physical_devices = this->request<gpu_bridge::enumerate_physical_devices_response>(
+                    gpu_bridge::ioctl_enumerate_physical_devices,
+                    gpu_bridge::enumerate_physical_devices_request{.instance = instance.instance, .max_count = 1, .reserved = 0},
+                    sizeof(gpu_bridge::enumerate_physical_devices_response) + sizeof(gpu_bridge::object_id));
+                if (physical_devices.vk_result < vk_success || physical_devices.count == 0)
+                {
+                    GTEST_SKIP() << "No host Vulkan device";
+                }
+
+                const auto physical_device = this->emu->memory.read_memory<gpu_bridge::object_id>(
+                    this->storage + output_offset + sizeof(gpu_bridge::enumerate_physical_devices_response));
+                gpu_bridge::create_device_request create_device{};
+                create_device.physical_device = physical_device;
+                const auto created = this->request<gpu_bridge::create_device_response>(gpu_bridge::ioctl_create_device, create_device);
+                ASSERT_EQ(vk_success, created.vk_result);
+                this->device = created.device;
+
+                const auto properties = this->request<VkPhysicalDeviceMemoryProperties>(
+                    gpu_bridge::ioctl_get_physical_device_memory_properties,
+                    gpu_bridge::get_physical_device_memory_properties_request{.physical_device = physical_device});
+                uint32_t type = 0;
+                while (type < properties.memoryTypeCount &&
+                       (properties.memoryTypes[type].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0)
+                {
+                    ++type;
+                }
+                ASSERT_LT(type, properties.memoryTypeCount) << "Vulkan requires a host-visible memory type";
+
+                const auto allocated = this->request<gpu_bridge::allocate_memory_response>(
+                    gpu_bridge::ioctl_allocate_memory, gpu_bridge::allocate_memory_request{.device = this->device,
+                                                                                           .size = device_memory_size,
+                                                                                           .memory_type_index = type,
+                                                                                           .flags = 0,
+                                                                                           .device_mask = 0,
+                                                                                           .reserved = 0});
+                ASSERT_EQ(vk_success, allocated.vk_result);
+                this->memory = allocated.memory;
+            }
+
+            // A call with a request, made as the shim makes it: under the kernel lock, which the bridge gives up around
+            // calls into the host driver.
+            template <typename Response, typename Request>
+            Response request(const uint32_t code, const Request& input, const uint32_t output_size = sizeof(Response))
+            {
+                this->emu->memory.write_memory(this->storage + request_offset, &input, sizeof(input));
+
+                io_device_context ioctl{this->emu->memory};
+                ioctl.source_handle = this->bridge;
+                ioctl.io_control_code = code;
+                ioctl.io_status_block = emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>>{this->emu->memory, this->storage};
+                ioctl.input_buffer = this->storage + request_offset;
+                ioctl.input_buffer_length = sizeof(input);
+                ioctl.output_buffer = this->storage + output_offset;
+                ioctl.output_buffer_length = output_size;
+                ioctl.vcpu = &this->emu->vcpu(0);
+                EXPECT_EQ(STATUS_SUCCESS, this->emu->synchronize([&] {
+                    return this->emu->process.devices.get(this->bridge)->execute_ioctl(*this->emu, ioctl);
+                }));
+                return this->emu->memory.read_memory<Response>(this->storage + output_offset);
+            }
+
+            // Where the bridge maps the whole memory into the guest, or 0 where the driver's mapping cannot be aliased there.
+            uint64_t map_memory()
+            {
+                const auto mapped = this->request<gpu_bridge::map_memory_direct_response>(
+                    gpu_bridge::ioctl_map_memory_direct,
+                    gpu_bridge::map_memory_direct_request{
+                        .device = this->device, .memory = this->memory, .offset = 0, .size = gpu_bridge::whole_size});
+                return mapped.vk_result == vk_success ? mapped.guest_address : 0;
+            }
+
+            void unmap_memory()
+            {
+                this->request<gpu_bridge::result_response>(
+                    gpu_bridge::ioctl_unmap_memory_direct,
+                    gpu_bridge::unmap_memory_direct_request{.device = this->device, .memory = this->memory}, 0);
+            }
+
+            gpu_bridge::object_id device{};
+            gpu_bridge::object_id memory{};
+        };
     }
 
     // Closing the last SogenGpu handle unmaps its ring from the guest before the ring's host memory is freed: the guest
@@ -112,6 +216,45 @@ namespace sogen::test
 
         EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), this->bridge));
         EXPECT_EQ(memory_region_kind::free, this->emu->memory.get_region_info(this->ring).kind);
+    }
+
+    // Closing the last SogenGpu handle unmaps the device memory the guest mapped through it, as it unmaps the ring: the guest
+    // keeps the address, and its accesses there reached host memory the driver unmapped when the device went.
+    TEST_F(GpuBridgeMappingTest, ClosingTheHandleUnmapsDeviceMemoryMappedIntoTheGuest)
+    {
+        const auto mapped = this->map_memory();
+        if (mapped == 0)
+        {
+            GTEST_SKIP() << "The driver maps the memory where the guest cannot alias it";
+        }
+
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), this->bridge));
+        EXPECT_EQ(memory_region_kind::free, this->emu->memory.get_region_info(mapped).kind);
+    }
+
+    // A restore unmaps the device memory the guest mapped while its range is still the mapping's: once the snapshot's
+    // memory is back, the range can hold the snapshot's own memory, as here, where the memory was mapped after the snapshot.
+    TEST_F(GpuBridgeMappingTest, ARestoreKeepsTheSnapshotsMemoryWhereDeviceMemoryWasMappedAfterIt)
+    {
+        const auto mapped = this->map_memory();
+        if (mapped == 0)
+        {
+            GTEST_SKIP() << "The driver maps the memory where the guest cannot alias it";
+        }
+
+        this->unmap_memory();
+        ASSERT_TRUE(this->emu->memory.allocate_memory(mapped, device_memory_size, memory_permission::read_write));
+
+        utils::buffer_serializer snapshot{};
+        this->emu->prepare_serialization();
+        this->emu->serialize(snapshot);
+
+        ASSERT_TRUE(this->emu->memory.release_memory(mapped, 0));
+        ASSERT_EQ(mapped, this->map_memory()) << "the memory is mapped where the snapshot has guest memory";
+
+        utils::buffer_deserializer input{snapshot};
+        this->emu->deserialize(input);
+        EXPECT_EQ(memory_region_kind::private_allocation, this->emu->memory.get_region_info(mapped).kind);
     }
 
     // A head off the record boundary, which no writer of records publishes, stops the ring and is reported once. The tail
