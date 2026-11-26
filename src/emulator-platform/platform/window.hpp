@@ -429,6 +429,7 @@ namespace sogen
 #define SW_SHOWNA                   8
 #define SW_RESTORE                  9
 #define SW_SHOWDEFAULT              10
+#define SW_FORCEMINIMIZE            11
 
 #define CS_SAVEBITS                 0x0800
 
