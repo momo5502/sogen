@@ -42,9 +42,9 @@ namespace sogen::test
                 return *this->emu.process.windows.get(handle);
             }
 
-            // Runs the show sequence of the dialog and returns the windows that received WM_ERASEBKGND. on_step sees every
-            // message before it would be dispatched, as the guest's window procedure would.
-            std::vector<hwnd> erased_windows_when_shown(const std::function<void(const window_show_step&)>& on_step)
+            // Runs the show sequence of the dialog and returns the windows that received WM_ERASEBKGND. on_activation runs
+            // where ShowWindow activates the dialog, when its activation messages reach the guest's window procedure.
+            std::vector<hwnd> erased_windows_when_shown(const std::function<void()>& on_activation)
             {
                 const auto c = this->context();
                 window_show_data data{};
@@ -53,16 +53,25 @@ namespace sogen::test
                 this->get(this->dialog).style |= WS_VISIBLE;
 
                 std::vector<hwnd> erased{};
-                while (const auto step = orchestrator.advance())
+                while (true)
                 {
-                    on_step(*step);
+                    if (data.activation_queue_size == data.message_queue.size())
+                    {
+                        data.activation_queue_size.reset();
+                        on_activation();
+                    }
+
+                    const auto step = orchestrator.advance();
+                    if (!step)
+                    {
+                        return erased;
+                    }
                     if (step->message.message == WM_ERASEBKGND)
                     {
                         erased.push_back(step->handle);
                         orchestrator.erase_background_completed(1);
                     }
                 }
-                return erased;
             }
 
             windows_emulator emu = create_sample_emulator();
@@ -73,19 +82,16 @@ namespace sogen::test
 
     TEST_F(WindowShowEraseTest, ShowingErasesTheWindowsThatStillNeedPainting)
     {
-        const auto erased = this->erased_windows_when_shown([](const window_show_step&) {});
+        const auto erased = this->erased_windows_when_shown([] {});
 
         EXPECT_EQ((std::vector<hwnd>{this->dialog, this->control}), erased);
     }
 
     TEST_F(WindowShowEraseTest, WindowsPaintedDuringActivationAreNotErasedAgain)
     {
-        const auto erased = this->erased_windows_when_shown([this](const window_show_step& step) {
-            if (step.message.message == WM_ACTIVATE)
-            {
-                this->get(this->dialog).update_pending = false;
-                this->get(this->control).update_pending = false;
-            }
+        const auto erased = this->erased_windows_when_shown([this] {
+            this->get(this->dialog).update_pending = false;
+            this->get(this->control).update_pending = false;
         });
 
         EXPECT_TRUE(erased.empty());

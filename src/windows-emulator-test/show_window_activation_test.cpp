@@ -103,7 +103,6 @@ namespace sogen::test
                 return {args.msg, 0};
             }
 
-            // Runs the messages a call sends, as if each window procedure returned 0 right away.
             template <typename Completion>
             void run_sent_messages(const syscall_context& call, const Completion& complete,
                                    const std::function<void(uint32_t, hwnd)>& on_message = {})
@@ -125,6 +124,7 @@ namespace sogen::test
                     auto completion = this->context();
                     completion.is_callback_completion = true;
                     completion.current_completion_state = frame.state.get();
+                    completion.previous_callback_result.value = default_window_procedure_result(message);
                     (void)complete(completion);
                     callback_pending = completion.run_callback;
                 }

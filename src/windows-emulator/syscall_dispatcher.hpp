@@ -46,6 +46,55 @@ namespace sogen
         }
     };
 
+    enum class window_activation_stage : uint8_t
+    {
+        idle,
+        notify_child,
+        deactivate_frame,
+        deactivate,
+        change_active_window,
+        reorder,
+        notify_application,
+        activate_frame,
+        activate,
+        move_focus,
+        kill_focus,
+        set_focus,
+    };
+
+    struct window_activation_data
+    {
+        hwnd window{};
+        hwnd previous_active{};
+        hwnd previous_focus{};
+        hwnd next_focus{};
+        uint64_t reorder_window_pos{};
+        window_activation_stage stage{};
+        bool notifies_application{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->window);
+            buffer.write(this->previous_active);
+            buffer.write(this->previous_focus);
+            buffer.write(this->next_focus);
+            buffer.write(this->reorder_window_pos);
+            buffer.write(this->stage);
+            buffer.write(this->notifies_application);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->window);
+            buffer.read(this->previous_active);
+            buffer.read(this->previous_focus);
+            buffer.read(this->next_focus);
+            buffer.read(this->reorder_window_pos);
+            buffer.read(this->stage);
+            buffer.read(this->notifies_application);
+        }
+    };
+
     struct window_show_data
     {
         hwnd handle{};
@@ -65,6 +114,10 @@ namespace sogen
         std::vector<qmsg> descendant_message_queue{};
         hdc descendant_erase_background_dc{};
 
+        window_activation_data activation{};
+        std::optional<size_t> activation_queue_size{};
+        std::optional<LONG> show_command_after_activation{};
+
         void serialize(utils::buffer_serializer& buffer) const
         {
             buffer.write(this->handle);
@@ -81,6 +134,9 @@ namespace sogen
             buffer.write_vector(this->visible_descendants);
             buffer.write_vector(this->descendant_message_queue);
             buffer.write(this->descendant_erase_background_dc);
+            this->activation.serialize(buffer);
+            buffer.write_optional(this->activation_queue_size);
+            buffer.write_optional(this->show_command_after_activation);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -99,6 +155,9 @@ namespace sogen
             buffer.read_vector(this->visible_descendants);
             buffer.read_vector(this->descendant_message_queue);
             buffer.read(this->descendant_erase_background_dc);
+            this->activation.deserialize(buffer);
+            buffer.read_optional(this->activation_queue_size);
+            buffer.read_optional(this->show_command_after_activation);
         }
     };
 
@@ -273,6 +332,8 @@ namespace sogen
         emulator_stack_allocation changed_window_pos_alloc{};
         std::vector<qmsg> message_queue{};
         bool position_applied{};
+        hwnd activation_window{};
+        window_activation_data activation{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -281,6 +342,8 @@ namespace sogen
             buffer.write(this->changed_window_pos_alloc);
             buffer.write_vector(this->message_queue);
             buffer.write(this->position_applied);
+            buffer.write(this->activation_window);
+            this->activation.serialize(buffer);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -289,6 +352,8 @@ namespace sogen
             buffer.read(this->changed_window_pos_alloc);
             buffer.read_vector(this->message_queue);
             buffer.read(this->position_applied);
+            buffer.read(this->activation_window);
+            this->activation.deserialize(buffer);
         }
     };
 
@@ -299,6 +364,8 @@ namespace sogen
         emulator_stack_allocation window_pos_alloc{};
         std::vector<window_position_state> changes{};
         size_t next_change{};
+        hwnd activation_window{};
+        window_activation_data activation{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -308,6 +375,8 @@ namespace sogen
             buffer.write(this->window_pos_alloc);
             buffer.write_vector(this->changes);
             buffer.write(this->next_change);
+            buffer.write(this->activation_window);
+            this->activation.serialize(buffer);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -317,6 +386,8 @@ namespace sogen
             buffer.read(this->window_pos_alloc);
             buffer.read_vector(this->changes);
             buffer.read(this->next_change);
+            buffer.read(this->activation_window);
+            this->activation.deserialize(buffer);
         }
     };
 
