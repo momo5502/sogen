@@ -1,10 +1,22 @@
 #include "std_include.hpp"
 
+#include <user_callback_dispatch.hpp>
+
 namespace sogen::syscalls
 {
     BOOL handle_NtUserShowWindow(const syscall_context& c, hwnd hwnd, LONG cmd_show);
     BOOL completion_NtUserShowWindow(const syscall_context& c, hwnd hwnd, LONG cmd_show);
     BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, hwnd hwnd);
+    BOOL handle_NtUserSetWindowPos(const syscall_context& c, hwnd hWnd, hwnd hwnd_insert_after, int x, int y, int cx, int cy, UINT flags);
+    BOOL completion_NtUserSetWindowPos(const syscall_context& c, hwnd hWnd, hwnd hwnd_insert_after, int x, int y, int cx, int cy,
+                                       UINT flags);
+    BOOL handle_NtUserDestroyWindow(const syscall_context& c, hwnd window);
+    BOOL completion_NtUserDestroyWindow(const syscall_context& c, hwnd window);
+    uint64_t handle_NtUserBeginDeferWindowPos(const syscall_context& c, int count);
+    uint64_t handle_NtUserDeferWindowPosAndBand(const syscall_context& c, uint64_t batch_handle, hwnd window, hwnd window_insert_after,
+                                                int x, int y, int width, int height, UINT flags, uint32_t band, BOOL use_band);
+    BOOL handle_NtUserEndDeferWindowPosEx(const syscall_context& c, uint64_t batch_handle, BOOL async);
+    BOOL completion_NtUserEndDeferWindowPosEx(const syscall_context& c, uint64_t batch_handle, BOOL async);
 }
 
 namespace sogen::test
@@ -13,6 +25,16 @@ namespace sogen::test
     {
         constexpr std::u16string_view k_plain_class = u"ShowWindowActivationTestClass";
         constexpr std::u16string_view k_save_bits_class = u"ShowWindowActivationTestSaveBitsClass";
+
+        struct dword_callback_args
+        {
+            uint64_t pwnd;
+            uint32_t msg;
+            uint64_t w_param;
+            uint64_t l_param;
+            uint64_t x_param;
+            uint64_t xpfn_proc;
+        };
 
         class ShowWindowActivationTest : public testing::Test
         {
@@ -56,23 +78,36 @@ namespace sogen::test
                 return win.handle;
             }
 
-            // Calls ShowWindow and runs the messages it sends, as if each window procedure returned 0 right away.
-            void show_window(const hwnd target, const LONG cmd_show)
+            uint32_t dispatched_message()
             {
-                auto call = this->context();
-                (void)syscalls::handle_NtUserShowWindow(call, target, cmd_show);
+                const auto rsp = this->context().x64_cpu().read_stack_pointer();
+                const auto callout = this->emu.memory.read_memory<user_callout_frame>(rsp);
+                return this->emu.memory.read_memory<dword_callback_args>(callout.buffer).msg;
+            }
+
+            // Runs the messages a call sends, as if each window procedure returned 0 right away.
+            template <typename Completion>
+            void run_sent_messages(const syscall_context& call, const Completion& complete,
+                                   const std::function<void(uint32_t)>& on_message = {})
+            {
                 bool callback_pending = call.run_callback;
                 while (callback_pending)
                 {
+                    const auto message = this->dispatched_message();
                     auto& callbacks = this->thread().callback_stack;
                     auto frame = std::move(callbacks.back());
                     callbacks.pop_back();
                     frame.restore_registers(this->emu.vcpu(0).cpu);
 
+                    if (on_message)
+                    {
+                        on_message(message);
+                    }
+
                     auto completion = this->context();
                     completion.is_callback_completion = true;
                     completion.current_completion_state = frame.state.get();
-                    (void)syscalls::completion_NtUserShowWindow(completion, target, cmd_show);
+                    (void)complete(completion);
                     callback_pending = completion.run_callback;
                 }
             }
@@ -80,6 +115,60 @@ namespace sogen::test
             DWORD min_max_style(const hwnd target)
             {
                 return this->emu.process.windows.get(target)->guest.read().dwStyle & (WS_MINIMIZE | WS_MAXIMIZE);
+            }
+
+            bool is_visible(const hwnd target)
+            {
+                return (this->emu.process.windows.get(target)->guest.read().dwStyle & WS_VISIBLE) != 0;
+            }
+
+            void show_window(const hwnd target, const LONG cmd_show)
+            {
+                auto call = this->context();
+                (void)syscalls::handle_NtUserShowWindow(call, target, cmd_show);
+                this->run_sent_messages(call, [&](const syscall_context& completion) {
+                    return syscalls::completion_NtUserShowWindow(completion, target, cmd_show);
+                });
+            }
+
+            void hide_with_set_window_pos(const hwnd target)
+            {
+                constexpr UINT flags = SWP_HIDEWINDOW | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                auto call = this->context();
+                (void)syscalls::handle_NtUserSetWindowPos(call, target, 0, 0, 0, 0, 0, flags);
+                this->run_sent_messages(call, [&](const syscall_context& completion) {
+                    return syscalls::completion_NtUserSetWindowPos(completion, target, 0, 0, 0, 0, 0, flags);
+                });
+            }
+
+            void defer_window_positions(const std::vector<std::pair<hwnd, UINT>>& visibility_changes,
+                                        const std::function<void(uint32_t)>& on_message = {})
+            {
+                constexpr UINT keep_position = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
+                const auto batch = syscalls::handle_NtUserBeginDeferWindowPos(this->context(), static_cast<int>(visibility_changes.size()));
+                for (const auto& [target, flags] : visibility_changes)
+                {
+                    (void)syscalls::handle_NtUserDeferWindowPosAndBand(this->context(), batch, target, 0, 0, 0, 0, 0, flags | keep_position,
+                                                                       0, FALSE);
+                }
+
+                auto call = this->context();
+                (void)syscalls::handle_NtUserEndDeferWindowPosEx(call, batch, FALSE);
+                this->run_sent_messages(
+                    call,
+                    [&](const syscall_context& completion) {
+                        return syscalls::completion_NtUserEndDeferWindowPosEx(completion, batch, FALSE);
+                    },
+                    on_message);
+            }
+
+            void destroy_window(const hwnd target, const std::function<void(uint32_t)>& on_message = {})
+            {
+                auto call = this->context();
+                (void)syscalls::handle_NtUserDestroyWindow(call, target);
+                this->run_sent_messages(
+                    call, [&](const syscall_context& completion) { return syscalls::completion_NtUserDestroyWindow(completion, target); },
+                    on_message);
             }
 
             hwnd foreground_window()
@@ -420,6 +509,140 @@ namespace sogen::test
         this->click(minimized);
         EXPECT_TRUE(this->set_foreground_window(other));
         this->activate_another_application(other);
+
+        this->show_window(next, SW_SHOW);
+        EXPECT_EQ(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, AWindowShownAfterTheLastVisibleWindowIsDestroyedTakesTheForeground)
+    {
+        const auto splash = this->create_window();
+        const auto main = this->create_window();
+        this->show_window(splash, SW_SHOW);
+
+        this->destroy_window(splash);
+
+        this->show_window(main, SW_SHOW);
+        EXPECT_EQ(main, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, DestroyingTheLastVisibleWindowGivesBackTheRightBeforeItsDestroyMessage)
+    {
+        const auto splash = this->create_window();
+        const auto shown_while_destroying = this->create_window();
+        const auto next = this->create_window();
+        this->show_window(splash, SW_SHOW);
+
+        this->destroy_window(splash, [&](const uint32_t message) {
+            if (message == WM_DESTROY)
+            {
+                EXPECT_FALSE(this->is_visible(splash));
+                this->show_window(shown_while_destroying, SW_SHOWNA);
+            }
+        });
+        ASSERT_TRUE(this->is_visible(shown_while_destroying));
+
+        this->show_window(next, SW_SHOW);
+        EXPECT_EQ(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, HidingTheLastVisibleWindowInTheForegroundGivesBackTheRightToTakeTheForeground)
+    {
+        const auto hidden_by_show_window = this->create_window();
+        const auto hidden_by_set_window_pos = this->create_window();
+        const auto next = this->create_window();
+
+        this->show_window(hidden_by_show_window, SW_SHOW);
+        this->show_window(hidden_by_show_window, SW_HIDE);
+        this->activate_another_application(hidden_by_show_window);
+        this->show_window(hidden_by_set_window_pos, SW_SHOW);
+        EXPECT_EQ(hidden_by_set_window_pos, this->foreground_window());
+
+        this->hide_with_set_window_pos(hidden_by_set_window_pos);
+        this->activate_another_application(hidden_by_set_window_pos);
+        this->show_window(next, SW_SHOW);
+        EXPECT_EQ(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, HidingAWindowWhileAnotherStaysVisibleKeepsTheRightSpent)
+    {
+        const auto hidden = this->create_window();
+        const auto visible = this->create_window();
+        const auto next = this->create_window();
+        this->show_window(hidden, SW_SHOW);
+        this->show_window(visible, SW_SHOW);
+
+        this->show_window(hidden, SW_HIDE);
+        this->activate_another_application(visible);
+
+        this->show_window(next, SW_SHOW);
+        EXPECT_EQ(next, this->thread().active_window);
+        EXPECT_NE(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, HidingTheLastVisibleWindowOutsideTheForegroundKeepsTheRightSpent)
+    {
+        const auto hidden = this->create_window();
+        const auto next = this->create_window();
+        this->show_window(hidden, SW_SHOW);
+        this->activate_another_application(hidden);
+
+        this->show_window(hidden, SW_HIDE);
+
+        this->show_window(next, SW_SHOW);
+        EXPECT_EQ(next, this->thread().active_window);
+        EXPECT_NE(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, ABatchThatShowsAWindowAfterHidingTheLastOneKeepsTheRightSpent)
+    {
+        const auto hidden = this->create_window();
+        const auto shown = this->create_window();
+        const auto next = this->create_window();
+        this->show_window(hidden, SW_SHOW);
+
+        this->defer_window_positions({{hidden, SWP_HIDEWINDOW}, {shown, SWP_SHOWWINDOW}}, [&](const uint32_t message) {
+            if (message == WM_WINDOWPOSCHANGED)
+            {
+                EXPECT_FALSE(this->is_visible(hidden));
+                EXPECT_TRUE(this->is_visible(shown));
+            }
+        });
+        this->activate_another_application(hidden);
+
+        this->show_window(next, SW_SHOW);
+        EXPECT_EQ(next, this->thread().active_window);
+        EXPECT_NE(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, ABatchThatHidesEveryVisibleWindowGivesBackTheRightToTakeTheForeground)
+    {
+        const auto first = this->create_window();
+        const auto second = this->create_window();
+        const auto next = this->create_window();
+        this->show_window(first, SW_SHOW);
+        this->show_window(second, SW_SHOWNA);
+
+        this->defer_window_positions({{first, SWP_HIDEWINDOW}, {second, SWP_HIDEWINDOW}});
+        this->activate_another_application(first);
+
+        this->show_window(next, SW_SHOW);
+        EXPECT_EQ(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, RestoringTheForegroundWindowKeepsTheRightAHideGaveBackFrom26100Revision5074)
+    {
+        this->emu.version.set_windows_build_number(WINDOWS_VERSION::WINDOWS_11_24H2);
+        this->emu.version.set_windows_update_build_revision(5074);
+        const auto restored = this->create_window();
+        const auto hidden = this->create_window();
+        const auto next = this->create_window();
+        this->show_window(restored, SW_SHOWMINIMIZED);
+        this->show_window(hidden, SW_SHOWNA);
+        this->hide_with_set_window_pos(hidden);
+
+        this->show_window(restored, SW_SHOWNOACTIVATE);
+        this->activate_another_application(restored);
 
         this->show_window(next, SW_SHOW);
         EXPECT_EQ(next, this->foreground_window());

@@ -724,6 +724,9 @@ namespace sogen
         hwnd focus_window{};
         // TIF_ALLOWFOREGROUNDACTIVATE: the thread may bring the next window it activates to the foreground.
         bool foreground_activation_allowed{};
+        // The same right, given back by hiding the last visible window: 10.0.26100's AllowForegroundActivateReason 16,
+        // which IncVisWindows leaves alone.
+        bool foreground_activation_allowed_by_hide{};
 
         std::vector<std::byte> last_registers{};
         // Set while the thread has not run since it was created or a context was written to it: what KxContextToKframes
@@ -981,6 +984,7 @@ namespace sogen
             buffer.write(this->active_window);
             buffer.write(this->focus_window);
             buffer.write(this->foreground_activation_allowed);
+            buffer.write(this->foreground_activation_allowed_by_hide);
 
             buffer.write_vector(this->last_registers);
             buffer.write_optional(this->trap_frame);
@@ -1083,6 +1087,7 @@ namespace sogen
             buffer.read(this->active_window);
             buffer.read(this->focus_window);
             buffer.read(this->foreground_activation_allowed);
+            buffer.read(this->foreground_activation_allowed_by_hide);
 
             buffer.read_vector(this->last_registers);
             buffer.read_optional(this->trap_frame);

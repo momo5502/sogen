@@ -283,33 +283,31 @@ namespace sogen
         }
     };
 
-    struct deferred_window_position_state : window_position_state
+    struct deferred_window_position_state : completion_state
     {
         std::vector<EMU_WINDOWPOS> positions{};
         size_t next_position{};
-        hwnd current_window{};
+        emulator_stack_allocation window_pos_alloc{};
+        std::vector<window_position_state> changes{};
+        size_t next_change{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
-            buffer.write(this->window_pos_alloc);
-            buffer.write(this->changed_window_pos_alloc);
-            buffer.write_vector(this->message_queue);
-            buffer.write(this->position_applied);
             buffer.write_vector(this->positions);
             buffer.write(this->next_position);
-            buffer.write(this->current_window);
+            buffer.write(this->window_pos_alloc);
+            buffer.write_vector(this->changes);
+            buffer.write(this->next_change);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
-            buffer.read(this->window_pos_alloc);
-            buffer.read(this->changed_window_pos_alloc);
-            buffer.read_vector(this->message_queue);
-            buffer.read(this->position_applied);
             buffer.read_vector(this->positions);
             buffer.read(this->next_position);
-            buffer.read(this->current_window);
+            buffer.read(this->window_pos_alloc);
+            buffer.read_vector(this->changes);
+            buffer.read(this->next_change);
         }
     };
 

@@ -2794,6 +2794,7 @@ namespace sogen
             if (thread->active_window != event.window)
             {
                 thread->foreground_activation_allowed = false;
+                thread->foreground_activation_allowed_by_hide = false;
                 this->process.foreground_activation_allowed = false;
             }
             this->set_foreground_window(event.window);
