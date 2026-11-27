@@ -689,6 +689,7 @@ namespace sogen
             device_create_params create{};
             std::vector<VkFence> abandoned_drain_fences{};
             bool maintenance5_enabled{};
+            bool depth_clip_control_enabled{};
             // Held shared by presents and pipeline compiles running without the caller's locks, so destroying the device waits
             // for them.
             std::shared_ptr<std::shared_mutex> presents = std::make_shared<std::shared_mutex>();
@@ -883,6 +884,7 @@ namespace sogen
             PFN_vkCmdSetDepthCompareOp cmd_set_depth_compare_op{};
             PFN_vkCmdSetDepthBoundsTestEnable cmd_set_depth_bounds_test_enable{};
             PFN_vkCmdSetDepthClipEnableEXT cmd_set_depth_clip_enable{};
+            PFN_vkCmdSetDepthClipNegativeOneToOneEXT cmd_set_depth_clip_negative_one_to_one{};
             PFN_vkCmdSetAlphaToCoverageEnableEXT cmd_set_alpha_to_coverage_enable{};
             PFN_vkCmdSetRasterizationSamplesEXT cmd_set_rasterization_samples{};
             PFN_vkCmdSetLineRasterizationModeEXT cmd_set_line_rasterization_mode{};
@@ -1919,6 +1921,7 @@ namespace sogen
             std::shared_ptr<const pipeline_layout_params> layout_create{};
             // A compute pipeline has just its compute stage.
             std::vector<pipeline_stage_params> stages{};
+            bool depth_clip_negative_one_to_one{};
             tessellation_state tessellation{};
             uint64_t flags{};
             uint32_t library_parts{};
@@ -1956,6 +1959,7 @@ namespace sogen
                     buffer.write(*this->layout_create);
                 }
                 buffer.write_vector(this->stages);
+                buffer.write(this->depth_clip_negative_one_to_one);
                 buffer.write(this->tessellation);
                 buffer.write(this->flags);
                 buffer.write(this->library_parts);
@@ -1993,6 +1997,7 @@ namespace sogen
                 this->layout_create =
                     buffer.read<bool>() ? std::make_shared<const pipeline_layout_params>(buffer.read<pipeline_layout_params>()) : nullptr;
                 buffer.read_vector(this->stages);
+                buffer.read(this->depth_clip_negative_one_to_one);
                 buffer.read(this->tessellation);
                 buffer.read(this->flags);
                 buffer.read(this->library_parts);
@@ -5616,6 +5621,7 @@ namespace sogen
                 bridged.sType = reported->sType;
                 bridged.pNext = reported->pNext;
                 bridged.extendedDynamicState3DepthClipEnable = reported->extendedDynamicState3DepthClipEnable;
+                bridged.extendedDynamicState3DepthClipNegativeOneToOne = reported->extendedDynamicState3DepthClipNegativeOneToOne;
                 bridged.extendedDynamicState3AlphaToCoverageEnable = reported->extendedDynamicState3AlphaToCoverageEnable;
                 bridged.extendedDynamicState3RasterizationSamples = reported->extendedDynamicState3RasterizationSamples;
                 bridged.extendedDynamicState3SampleMask = reported->extendedDynamicState3SampleMask;
@@ -6179,6 +6185,14 @@ namespace sogen
                    reinterpret_cast<const VkPhysicalDeviceMaintenance5FeaturesKHR*>(base)->maintenance5 == VK_TRUE;
         });
         data.maintenance5_enabled = maintenance5_extension_enabled && maintenance5_feature_enabled;
+        data.depth_clip_control_enabled =
+            std::ranges::any_of(extensions,
+                                [](const char* name) { return std::string_view{name} == VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME; }) &&
+            std::ranges::any_of(chained, [](const std::vector<std::byte>& buffer) {
+                const auto* base = reinterpret_cast<const VkBaseInStructure*>(buffer.data());
+                return base->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT &&
+                       reinterpret_cast<const VkPhysicalDeviceDepthClipControlFeaturesEXT*>(base)->depthClipControl == VK_TRUE;
+            });
         const bool synchronization2_enabled = std::ranges::any_of(chained, [](const std::vector<std::byte>& buffer) {
             const auto* base = reinterpret_cast<const VkBaseInStructure*>(buffer.data());
             if (base->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
@@ -6467,6 +6481,16 @@ namespace sogen
             data.cmd_set_depth_bounds_test_enable =
                 reinterpret_cast<PFN_vkCmdSetDepthBoundsTestEnable>(resolve("vkCmdSetDepthBoundsTestEnable"));
             data.cmd_set_depth_clip_enable = reinterpret_cast<PFN_vkCmdSetDepthClipEnableEXT>(resolve("vkCmdSetDepthClipEnableEXT"));
+            if (data.depth_clip_control_enabled && std::ranges::any_of(chained, [](const std::vector<std::byte>& buffer) {
+                    const auto* base = reinterpret_cast<const VkBaseInStructure*>(buffer.data());
+                    return base->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT &&
+                           reinterpret_cast<const VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*>(base)
+                                   ->extendedDynamicState3DepthClipNegativeOneToOne == VK_TRUE;
+                }))
+            {
+                data.cmd_set_depth_clip_negative_one_to_one =
+                    reinterpret_cast<PFN_vkCmdSetDepthClipNegativeOneToOneEXT>(resolve("vkCmdSetDepthClipNegativeOneToOneEXT"));
+            }
             data.cmd_set_alpha_to_coverage_enable =
                 reinterpret_cast<PFN_vkCmdSetAlphaToCoverageEnableEXT>(resolve("vkCmdSetAlphaToCoverageEnableEXT"));
             data.cmd_set_rasterization_samples =
@@ -11696,6 +11720,16 @@ namespace sogen
         const bool fragment_shader_part = (desc.library_parts & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
         const bool fragment_output_part = (desc.library_parts & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
         const bool library_related = (desc.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0 || !desc.libraries.empty();
+        if (desc.depth_clip_negative_one_to_one && (!pre_rasterization_part || !dev->second.depth_clip_control_enabled))
+        {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
+        if (!dev->second.cmd_set_depth_clip_negative_one_to_one &&
+            std::ranges::find(desc.dynamic_states, static_cast<uint32_t>(VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT)) !=
+                desc.dynamic_states.end())
+        {
+            return VK_ERROR_FEATURE_NOT_PRESENT;
+        }
 
         // Only the shader parts need a layout; a library of the interface parts and a link of libraries may have none.
         VkPipelineLayout layout_handle = VK_NULL_HANDLE;
@@ -11927,6 +11961,12 @@ namespace sogen
         // DXVK sets them per-draw); a render-pass pipeline keeps the baked viewport from width/height.
         VkPipelineViewportStateCreateInfo viewport_state{};
         viewport_state.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO;
+        const VkPipelineViewportDepthClipControlCreateInfoEXT depth_clip_control{
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_DEPTH_CLIP_CONTROL_CREATE_INFO_EXT,
+            .pNext = nullptr,
+            .negativeOneToOne = VK_TRUE,
+        };
+        viewport_state.pNext = desc.depth_clip_negative_one_to_one ? &depth_clip_control : nullptr;
         const bool viewport_with_count =
             std::ranges::find(desc.dynamic_states, static_cast<uint32_t>(VK_DYNAMIC_STATE_VIEWPORT_WITH_COUNT)) !=
             desc.dynamic_states.end();
@@ -12123,6 +12163,7 @@ namespace sogen
                                      .spec = {.entries = {stage.spec.entries.begin(), stage.spec.entries.end()},
                                               .data = {stage.spec.data.begin(), stage.spec.data.end()}}});
         }
+        create.depth_clip_negative_one_to_one = desc.depth_clip_negative_one_to_one;
         create.tessellation = desc.tessellation;
         create.flags = desc.flags;
         create.library_parts = desc.library_parts;
@@ -13273,6 +13314,13 @@ namespace sogen
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
             dev->second.cmd_set_depth_clip_enable(handle, value);
+            break;
+        case gpu_bridge::dynamic_state_u32::depth_clip_negative_one_to_one:
+            if (!dev->second.cmd_set_depth_clip_negative_one_to_one)
+            {
+                return VK_ERROR_FEATURE_NOT_PRESENT;
+            }
+            dev->second.cmd_set_depth_clip_negative_one_to_one(handle, value);
             break;
         case gpu_bridge::dynamic_state_u32::alpha_to_coverage_enable:
             if (!dev->second.cmd_set_alpha_to_coverage_enable)
@@ -15864,6 +15912,7 @@ namespace sogen
                 .subpass = create.subpass,
                 .pipeline_layout = create.layout_create ? ensure_pipeline_layout(device, create.pipeline_layout, *create.layout_create) : 0,
                 .stages = stages,
+                .depth_clip_negative_one_to_one = create.depth_clip_negative_one_to_one,
                 .tessellation = create.tessellation,
                 .flags = create.flags,
                 .library_parts = create.library_parts,
