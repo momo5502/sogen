@@ -2,6 +2,14 @@
 
 namespace sogen::syscalls
 {
+    hdc handle_NtUserBeginPaint(const syscall_context& c, hwnd window, emulator_object<EMU_PAINTSTRUCT> paint);
+    BOOL handle_NtUserEndPaint(const syscall_context& c, hwnd window, emulator_object<EMU_PAINTSTRUCT> paint);
+    int32_t handle_NtGdiGetAppClipBox(const syscall_context& c, hdc dc, emulator_object<RECT> rect);
+    uint64_t handle_NtGdiCreateRectRgn(const syscall_context& c, LONG left, LONG top, LONG right, LONG bottom);
+    int32_t handle_NtGdiExtSelectClipRgn(const syscall_context& c, hdc dc, uint64_t region, LONG mode);
+    int32_t handle_NtGdiGetRandomRgn(const syscall_context& c, hdc dc, uint64_t region, LONG index);
+    int32_t handle_NtGdiGetRgnBox(const syscall_context& c, handle region, emulator_pointer output);
+    COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
     hdc handle_NtUserGetDC(const syscall_context& c, hwnd window);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     BOOL handle_NtUserInvalidateRect(const syscall_context& c, hwnd hwnd, emulator_object<RECT> rect, BOOL erase);
@@ -108,6 +116,64 @@ namespace sogen::test
             windows_emulator emu = create_sample_emulator();
             emulator_pointer rect_storage{};
         };
+    }
+
+    TEST_F(WindowPaintingTest, BeginPaintRestrictsDrawingToTheChildUpdateRectangle)
+    {
+        const auto parent = this->create_window(0, WS_POPUP | WS_VISIBLE, {.left = 0, .top = 0, .right = 40, .bottom = 30});
+        const auto child = this->create_window(parent, WS_CHILD | WS_VISIBLE, {.left = 10, .top = 5, .right = 30, .bottom = 25});
+        const auto c = this->context();
+        const auto box = this->guest_rect({.left = 2, .top = 3, .right = 8, .bottom = 9});
+        ASSERT_TRUE(syscalls::handle_NtUserInvalidateRect(c, child, box, FALSE));
+        const emulator_object<EMU_PAINTSTRUCT> paint{c.emu, this->rect_storage + sizeof(RECT)};
+        const auto dc = syscalls::handle_NtUserBeginPaint(c, child, paint);
+        ASSERT_NE(0u, dc);
+        ASSERT_EQ(SIMPLEREGION, syscalls::handle_NtGdiGetAppClipBox(c, dc, box));
+        const auto bounds = box.read();
+        EXPECT_EQ(std::make_tuple(2, 3, 8, 9), std::make_tuple(bounds.left, bounds.top, bounds.right, bounds.bottom));
+        EXPECT_EQ(k_red, syscalls::handle_NtGdiSetPixel(c, dc, 2, 3, k_red));
+        EXPECT_EQ(k_clipped, syscalls::handle_NtGdiSetPixel(c, dc, 1, 3, k_red));
+        EXPECT_EQ(k_red, syscalls::handle_NtGdiGetPixel(c, dc, 2, 3));
+        EXPECT_EQ(k_clipped, syscalls::handle_NtGdiGetPixel(c, dc, 1, 3));
+        EXPECT_TRUE(syscalls::handle_NtUserEndPaint(c, child, paint));
+    }
+
+    TEST_F(WindowPaintingTest, InitialClipDifferenceUsesBackingWindowBoundsInChildCoordinates)
+    {
+        const auto parent = this->create_window(0, WS_POPUP | WS_VISIBLE, {.left = 100, .top = 60, .right = 140, .bottom = 90});
+        const auto child = this->create_window(parent, WS_CHILD | WS_VISIBLE, {.left = 10, .top = 5, .right = 30, .bottom = 25});
+        const auto c = this->context();
+        const auto dc = syscalls::handle_NtUserGetDC(c, child);
+        const auto region = syscalls::handle_NtGdiCreateRectRgn(c, 2, 3, 8, 9);
+        const auto box = this->guest_rect({});
+        ASSERT_EQ(COMPLEXREGION, syscalls::handle_NtGdiExtSelectClipRgn(c, dc, region, RGN_DIFF));
+        ASSERT_EQ(1, syscalls::handle_NtGdiGetRandomRgn(c, dc, region, 3));
+        ASSERT_EQ(COMPLEXREGION, syscalls::handle_NtGdiGetRgnBox(c, make_handle(region), box.value()));
+        const auto app = box.read();
+        EXPECT_EQ(std::make_tuple(-10, -5, 30, 25), std::make_tuple(app.left, app.top, app.right, app.bottom));
+
+        ASSERT_EQ(1, syscalls::handle_NtGdiGetRandomRgn(c, dc, region, 4));
+        ASSERT_EQ(SIMPLEREGION, syscalls::handle_NtGdiGetRgnBox(c, make_handle(region), box.value()));
+        const auto system = box.read();
+        EXPECT_EQ(std::make_tuple(110, 65, 130, 85), std::make_tuple(system.left, system.top, system.right, system.bottom));
+        EXPECT_EQ(k_clipped, syscalls::handle_NtGdiSetPixel(c, dc, 2, 3, k_red));
+        EXPECT_EQ(k_red, syscalls::handle_NtGdiSetPixel(c, dc, 1, 3, k_red));
+    }
+
+    TEST_F(WindowPaintingTest, ScreenSystemRegionCoversTheDisplay)
+    {
+        const auto c = this->context();
+        const auto dc = syscalls::handle_NtUserGetDC(c, 0);
+        const auto region = syscalls::handle_NtGdiCreateRectRgn(c, 0, 0, 0, 0);
+        const auto box = this->guest_rect({});
+        EXPECT_EQ(-1, syscalls::handle_NtGdiGetRandomRgn(c, dc, 0, 4));
+        EXPECT_EQ(0, syscalls::handle_NtGdiGetRandomRgn(c, 0, 0, 5));
+        EXPECT_EQ(0, syscalls::handle_NtGdiGetRandomRgn(c, dc, region, 6));
+        ASSERT_EQ(1, syscalls::handle_NtGdiGetRandomRgn(c, dc, region, 4));
+        ASSERT_EQ(SIMPLEREGION, syscalls::handle_NtGdiGetRgnBox(c, make_handle(region), box.value()));
+        const auto bounds = box.read();
+        EXPECT_EQ(std::make_tuple(0, 0, static_cast<LONG>(c.proc.display_width), static_cast<LONG>(c.proc.display_height)),
+                  std::make_tuple(bounds.left, bounds.top, bounds.right, bounds.bottom));
     }
 
     TEST_F(WindowPaintingTest, ClipSiblingsKeepsAWindowOffTheSiblingsInFrontOfIt)
