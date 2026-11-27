@@ -164,13 +164,16 @@ CALL :collect msdmo.dll
 CALL :collect msimg32.dll
 CALL :collect mskeyprotect.dll
 CALL :collect msmpeg2adec.dll
+CALL :collect msvcp120_clr0400.dll
 CALL :collect msvcp140.dll
 CALL :collect msvcp140_1.dll
 CALL :collect msvcp140_2.dll
 CALL :collect msvcp140_atomic_wait.dll
+CALL :collect msvcp140_clr0400.dll
 CALL :collect msvcp140d.dll
 CALL :collect msvcp60.dll
 CALL :collect msvcp_win.dll
+CALL :collect msvcr100_clr0400.dll
 CALL :collect msvcr120_clr0400.dll
 CALL :collect msvcrt.dll
 CALL :collect msvfw32.dll
@@ -234,6 +237,7 @@ CALL :collect tdh.dll
 CALL :collect textshaping.dll
 CALL :collect twinapi.appcore.dll
 CALL :collect ucrtbase.dll
+CALL :collect ucrtbase_clr0400.dll
 CALL :collect ucrtbased.dll
 CALL :collect uiautomationcore.dll
 CALL :collect umpdc.dll
@@ -244,7 +248,9 @@ CALL :collect usp10.dll
 CALL :collect uxtheme.dll
 CALL :collect vcruntime140.dll
 CALL :collect vcruntime140_1.dll
+CALL :collect vcruntime140_1_clr0400.dll
 CALL :collect vcruntime140_1d.dll
+CALL :collect vcruntime140_clr0400.dll
 CALL :collect vcruntime140d.dll
 CALL :collect version.dll
 CALL :collect wbemcomn.dll
