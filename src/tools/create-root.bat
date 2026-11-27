@@ -161,7 +161,10 @@ CALL :collect msasn1.dll
 CALL :collect mscms.dll
 CALL :collect mscoree.dll
 CALL :collect msdmo.dll
+CALL :collect msi.dll
+CALL :collect msiexec.exe
 CALL :collect msimg32.dll
+CALL :collect msimsg.dll
 CALL :collect mskeyprotect.dll
 CALL :collect msmpeg2adec.dll
 CALL :collect msvcp140.dll
