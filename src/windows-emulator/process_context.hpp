@@ -293,17 +293,28 @@ namespace sogen
 
         struct dxgk_state
         {
+            struct surface_layout
+            {
+                uint32_t width{};
+                uint32_t height{};
+                uint32_t pitch{};
+            };
+
             struct dxgk_allocation
             {
                 uint32_t resource_handle{};
                 uint64_t backing_memory{};
                 uint64_t backing_size{};
+                surface_layout surface{};
 
                 void serialize(utils::buffer_serializer& buffer) const
                 {
                     buffer.write(this->resource_handle);
                     buffer.write(this->backing_memory);
                     buffer.write(this->backing_size);
+                    buffer.write(this->surface.width);
+                    buffer.write(this->surface.height);
+                    buffer.write(this->surface.pitch);
                 }
 
                 void deserialize(utils::buffer_deserializer& buffer)
@@ -311,6 +322,9 @@ namespace sogen
                     buffer.read(this->resource_handle);
                     buffer.read(this->backing_memory);
                     buffer.read(this->backing_size);
+                    buffer.read(this->surface.width);
+                    buffer.read(this->surface.height);
+                    buffer.read(this->surface.pitch);
                 }
             };
 
@@ -334,11 +348,14 @@ namespace sogen
 
             uint32_t next_resource_handle{0x8000};
             uint32_t next_allocation_handle{0x9000};
+            bool properties_set{};
             std::map<uint32_t, dxgk_allocation> allocations{};
 
             dxgk_buffer command_buffer{};
             dxgk_buffer allocation_list{};
             dxgk_buffer patch_location_list{};
+            dxgk_buffer paging_fence_value{};
+            dxgk_buffer monitored_fence_value{};
 
             static void reserve_buffer(memory_manager& memory, dxgk_buffer& buffer, const uint32_t size)
             {
@@ -366,7 +383,8 @@ namespace sogen
                 return ++this->next_resource_handle;
             }
 
-            uint32_t create_allocation(memory_manager& memory, const uint32_t resource_handle, uint64_t backing_size)
+            uint32_t create_allocation(memory_manager& memory, const uint32_t resource_handle, uint64_t backing_size,
+                                       const surface_layout surface)
             {
                 if (backing_size == 0)
                 {
@@ -382,6 +400,7 @@ namespace sogen
                     .resource_handle = resource_handle,
                     .backing_memory = backing_memory,
                     .backing_size = aligned_size,
+                    .surface = surface,
                 };
 
                 return handle;
@@ -443,20 +462,26 @@ namespace sogen
             {
                 buffer.write(this->next_resource_handle);
                 buffer.write(this->next_allocation_handle);
+                buffer.write(this->properties_set);
                 buffer.write_map(this->allocations);
                 buffer.write(this->command_buffer);
                 buffer.write(this->allocation_list);
                 buffer.write(this->patch_location_list);
+                buffer.write(this->paging_fence_value);
+                buffer.write(this->monitored_fence_value);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
             {
                 buffer.read(this->next_resource_handle);
                 buffer.read(this->next_allocation_handle);
+                buffer.read(this->properties_set);
                 buffer.read_map(this->allocations);
                 buffer.read(this->command_buffer);
                 buffer.read(this->allocation_list);
                 buffer.read(this->patch_location_list);
+                buffer.read(this->paging_fence_value);
+                buffer.read(this->monitored_fence_value);
             }
         };
 
