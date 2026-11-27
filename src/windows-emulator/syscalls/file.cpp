@@ -733,6 +733,18 @@ namespace sogen
                         memcpy(info.FileSystemName, name.data(), info.FileSystemNameLength);
                     });
 
+            case FileFsSectorSizeInformation:
+                return handle_query<FILE_FS_SECTOR_SIZE_INFORMATION>(
+                    c.emu, fs_information, length, io_status_block, [&](FILE_FS_SECTOR_SIZE_INFORMATION& info) {
+                        info.LogicalBytesPerSector = 0x1000;
+                        info.PhysicalBytesPerSectorForAtomicity = 0x1000;
+                        info.PhysicalBytesPerSectorForPerformance = 0x1000;
+                        info.FileSystemEffectivePhysicalBytesPerSectorForAtomicity = 0x1000;
+                        info.Flags = 0x3; // SSINFO_FLAGS_ALIGNED_DEVICE | SSINFO_FLAGS_PARTITION_ALIGNED_ON_DEVICE
+                        info.ByteOffsetForSectorAlignment = 0;
+                        info.ByteOffsetForPartitionAlignment = 0;
+                    });
+
             default:
                 c.win_emu.log.error("Unsupported fs info class: 0x%X\n", fs_information_class);
                 c.emu.stop();
