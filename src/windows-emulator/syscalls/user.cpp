@@ -11819,6 +11819,11 @@ namespace sogen
             return TRUE;
         }
 
+        BOOL handle_NtUserGetLayeredWindowAttributes()
+        {
+            return FALSE;
+        }
+
         BOOL handle_NtUserUpdateLayeredWindow(const syscall_context& c, const hwnd window, const hdc /*destination_dc*/,
                                               const emulator_object<POINT> destination, const emulator_object<SIZE> size,
                                               const hdc source_dc, const emulator_object<POINT> source, const COLORREF /*color_key*/,
