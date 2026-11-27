@@ -8424,7 +8424,7 @@ namespace sogen
                 display_info.access([&](EMU_GET_DISPLAY_INFO_EX& info) {
                     const bool known_adapter =
                         info.adapterId.LowPart == 0x1000 && info.adapterId.HighPart == 0; // Must match k_dxgk_adapter_luid!
-                    const bool known_source = info.sourceId == 0;
+                    const bool known_source = info.sourceId == 0 || info.sourceId == std::numeric_limits<UINT32>::max();
 
                     info.FailurePoint = 0;
 
@@ -8433,14 +8433,21 @@ namespace sogen
                         return;
                     }
 
-                    info.VendorID = emulated_display::vendor_id;
-                    info.DeviceID = emulated_display::device_id;
-                    info.SubSysID0 = 0;
-                    info.SubSysID1 = 0;
-                    info.RevisionID = emulated_display::revision_id;
-                    info.WddmVersion = 2700;
+                    const auto fill_block = [](EMU_DISPLAY_INFO_DEVICE_BLOCK& block) {
+                        block.Valid = 3;
+                        block.VendorID = emulated_display::vendor_id;
+                        block.DeviceID = emulated_display::device_id;
+                        block.SubSystemVendorID = 0;
+                        block.SubSystemID = 0;
+                        block.RevisionID = emulated_display::revision_id;
+                        block.WddmVersion = 3200;
 
-                    utils::string::copy(info.AdapterDesc, emulated_display::description);
+                        utils::string::copy(block.AdapterDesc, emulated_display::description);
+                        utils::string::copy(block.AdapterDevicePath, emulated_display::interface_path);
+                    };
+
+                    fill_block(info.DisplayAdapter);
+                    fill_block(info.RenderAdapter);
 
                     info.DisplayLeft = 0;
                     info.DisplayTop = 0;
@@ -10869,9 +10876,48 @@ namespace sogen
             return FALSE;
         }
 
-        BOOL handle_NtUserHwndQueryRedirectionInfo()
+        BOOL handle_NtUserHwndQueryRedirectionInfo(const syscall_context& c, const hwnd window, const uint32_t flags,
+                                                   const emulator_pointer info_pointer, const emulator_pointer size_pointer)
         {
-            return FALSE;
+            struct redirection_info
+            {
+                uint32_t format;
+                uint32_t flags;
+                uint64_t surface_context;
+                uint64_t surface_id;
+                uint64_t shared_surface_handle;
+            };
+
+            static_assert(sizeof(redirection_info) == 32);
+
+            const auto* win = c.proc.windows.get(window);
+            if (flags != 0 || !win || !win->host_surface_window || !c.proc.is_window_effectively_visible(window))
+            {
+                return FALSE;
+            }
+
+            const emulator_object<uint32_t> size(c.emu, size_pointer);
+            const emulator_object<redirection_info> info(c.emu, info_pointer);
+            const auto requested_size = size.try_read();
+            if (!requested_size || *requested_size < sizeof(redirection_info) || !info)
+            {
+                return FALSE;
+            }
+
+            constexpr uint32_t kDxgiFormatB8G8R8A8Unorm = 87;
+            constexpr uint32_t kSharedSurfaceHandleTag = 0x80000000;
+            const auto surface_id = static_cast<uint32_t>(window);
+            const auto shared_surface_handle = static_cast<uint64_t>(kSharedSurfaceHandleTag | (surface_id & 0x7FFFFFFFu));
+
+            return info.try_write({
+                       .format = kDxgiFormatB8G8R8A8Unorm,
+                       .flags = 8,
+                       .surface_context = 0,
+                       .surface_id = window,
+                       .shared_surface_handle = shared_surface_handle,
+                   })
+                       ? TRUE
+                       : FALSE;
         }
 
         BOOL handle_NtUserEnableNonClientDpiScaling()
