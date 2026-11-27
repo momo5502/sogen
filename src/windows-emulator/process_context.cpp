@@ -1314,6 +1314,8 @@ namespace sogen
         buffer.write(this->events);
         buffer.write(this->dxgk_shared_objects);
         buffer.write(this->composition_surfaces);
+        buffer.write(this->next_dcomposition_channel_id);
+        buffer.write_map(this->dcomposition_channel_buffers);
         buffer.write(this->files);
         buffer.write_map(this->file_locks);
         buffer.write(this->sections);
@@ -1465,6 +1467,8 @@ namespace sogen
         buffer.read(this->events);
         buffer.read(this->dxgk_shared_objects);
         buffer.read(this->composition_surfaces);
+        buffer.read(this->next_dcomposition_channel_id);
+        buffer.read_map(this->dcomposition_channel_buffers);
         buffer.read(this->files);
         buffer.read_map(this->file_locks);
         buffer.read(this->sections);

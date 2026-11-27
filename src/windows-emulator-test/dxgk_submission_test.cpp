@@ -216,24 +216,32 @@ namespace sogen::test
         };
     }
 
-    TEST(DxgkSubmissionTest, ChannelRequiresACompositorConnectionEvenWithValidOutputs)
+    TEST(DxgkSubmissionTest, CompositionChannelReturnsAnAlignedGuestBufferAndA32BitId)
     {
         auto win_emu = make_emulator();
         const syscall_context c{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = win_emu.process};
         const auto address = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
         ASSERT_NE(0u, address);
-        constexpr std::array<uint32_t, 4> inputs{0xABCD, 4095, 0x1234, 0x5678};
+        constexpr std::array<uint32_t, 6> inputs{0xABCD, 0x5678, 4095, 0x1234, 0, 0};
         win_emu.memory.write_memory(address, inputs);
         const auto create = [&](const uint64_t channel, const uint64_t size, const uint64_t buffer) {
             return syscalls::handle_NtDCompositionCreateChannel(c, channel, {win_emu.memory, size}, buffer);
         };
-        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(0, 1, address + 8));
-        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 0, address + 8));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(0, 1, address + 16));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 0, address + 16));
         EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 1, 0));
-        EXPECT_EQ(STATUS_ACCESS_VIOLATION, create(address, 1, address + 8));
-        EXPECT_EQ(STATUS_ACCESS_DENIED, create(address, address + 4, address + 8));
-        EXPECT_EQ(STATUS_ACCESS_DENIED, create(1, address + 4, 1));
-        EXPECT_EQ(inputs, (win_emu.memory.read_memory<std::array<uint32_t, 4>>(address)));
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, create(address, 1, address + 16));
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, create(1, address + 8, 1));
+        EXPECT_EQ(inputs, (win_emu.memory.read_memory<std::array<uint32_t, 6>>(address)));
+
+        ASSERT_EQ(STATUS_SUCCESS, create(address, address + 8, address + 16));
+        EXPECT_NE(0u, win_emu.memory.read_memory<uint32_t>(address));
+        EXPECT_EQ(inputs[1], win_emu.memory.read_memory<uint32_t>(address + 4));
+        EXPECT_EQ(4096u, win_emu.memory.read_memory<uint32_t>(address + 8));
+        const auto buffer = win_emu.memory.read_memory<uint64_t>(address + 16);
+        ASSERT_NE(0u, buffer);
+        EXPECT_EQ(0u, buffer % 4096);
+        EXPECT_TRUE(win_emu.memory.try_write_memory(buffer, inputs.data(), sizeof(inputs)));
     }
 
     TEST(DxgkSubmissionTest, FinishEventResetBeforeSchedulerPassStillCompletesSubmission)

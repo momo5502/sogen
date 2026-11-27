@@ -721,6 +721,9 @@ namespace sogen
         // refreshes it.
         void key_state_changed() const;
 
+        uint32_t next_dcomposition_channel_id{1};
+        std::map<uint32_t, uint64_t> dcomposition_channel_buffers{};
+
         // process_context::handle_count() adds up these kernel object stores by hand: a store added here has to be added there too.
         handle_store<handle_types::event, event> events{};
         handle_store<handle_types::file, file> files{};
