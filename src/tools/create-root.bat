@@ -213,6 +213,7 @@ CALL :collect rpcrt4.dll
 CALL :collect rpcss.dll
 CALL :collect rstrtmgr.dll
 CALL :collect rsaenh.dll
+CALL :collect rtworkq.dll
 CALL :collect samcli.dll
 CALL :collect samlib.dll
 CALL :collect schannel.dll
@@ -281,6 +282,7 @@ CALL :collect wow64win.dll
 CALL :collect ws2_32.dll
 CALL :collect wshbth.dll
 CALL :collect wsock32.dll
+CALL :collect wtdccm.dll
 CALL :collect wtsapi32.dll
 CALL :collect xmllite.dll
 CALL :collect xinput1_3.dll
