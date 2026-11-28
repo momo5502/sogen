@@ -1494,7 +1494,7 @@ namespace sogen::umi
                 affects_policy = entry->second->type != hook_record::kind::ignored;
                 auto table = std::make_shared<hook_table>(*this->hooks_);
                 table->hooks.erase(table->hooks.find(entry->first));
-                this->publish(std::move(table));
+                this->publish(std::move(table), affects_policy);
             }
 
             if (affects_policy)
@@ -1528,9 +1528,10 @@ namespace sogen::umi
         uint64_t next_hook_id_{1};
         std::atomic<uint64_t> hook_generation_{0};
 
-        void publish(std::shared_ptr<hook_table> table)
+        // Hooks that never fire leave the generation alone: vCPUs only need tables whose firing hooks changed.
+        void publish(std::shared_ptr<hook_table> table, const bool affects_policy)
         {
-            table->generation = this->hooks_->generation + 1;
+            table->generation = this->hooks_->generation + (affects_policy ? 1 : 0);
             table->index();
             this->hook_generation_.store(table->generation, std::memory_order_release);
             this->hooks_ = std::move(table);
@@ -1545,7 +1546,7 @@ namespace sogen::umi
                 id = this->next_hook_id_++;
                 auto table = std::make_shared<hook_table>(*this->hooks_);
                 table->hooks.emplace(id, std::move(record));
-                this->publish(std::move(table));
+                this->publish(std::move(table), affects_policy);
             }
 
             if (affects_policy)
