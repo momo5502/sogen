@@ -433,6 +433,14 @@ namespace sogen
         KMTQAITYPE_WDDM_3_0_CAPS = 77,
     };
 
+    struct EMU_D3DKMT_UMDFILENAMEINFO
+    {
+        UINT32 Version;
+        char16_t UmdFileName[260];
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_UMDFILENAMEINFO) == 524);
+
     struct EMU_D3DKMT_QUERYADAPTERINFO
     {
         UINT32 hAdapter;
@@ -655,6 +663,18 @@ namespace sogen
     };
 
     static_assert(sizeof(EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU) == 40);
+
+    struct EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU
+    {
+        UINT32 hDevice;
+        UINT32 ObjectCount;
+        UINT64 ObjectHandleArray;
+        UINT64 FenceValueArray;
+        UINT32 Flags;
+        UINT32 Padding;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU) == 32);
 
     struct EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2
     {
