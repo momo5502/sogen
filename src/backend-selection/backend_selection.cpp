@@ -72,7 +72,7 @@ namespace sogen
 
 #if defined(SOGEN_ENABLE_UMI)
             case backend_type::umi:
-                return umi::create_x86_64_emulator();
+                return umi::create_x86_64_emulator(vcpu_count);
 #endif
 
 #if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__amd64__))

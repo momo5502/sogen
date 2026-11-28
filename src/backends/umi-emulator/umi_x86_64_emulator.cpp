@@ -6,16 +6,15 @@
 #include <cstring>
 #include <string>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <thread>
-#include <variant>
 #include <vector>
 
 #include <intrin.h>
 #include <Windows.h>
-
-#include <x87_tag_word.hpp>
 
 using umi_engine = struct umi_engine_;
 using umi_vcpu = struct umi_vcpu_;
@@ -133,14 +132,19 @@ namespace sogen::umi
             return buffer;
         }
 
+        uint64_t range_end(const uint64_t address, const uint64_t size)
+        {
+            return size > std::numeric_limits<uint64_t>::max() - address ? std::numeric_limits<uint64_t>::max() : address + size;
+        }
+
         bool overlaps_host_shared(const uint64_t address, const uint64_t size)
         {
-            return address < host_shared_end && address + size > host_shared_start;
+            return size != 0 && address < host_shared_end && range_end(address, size) > host_shared_start;
         }
 
         bool inside_host_shared(const uint64_t address, const uint64_t size)
         {
-            return address >= host_shared_start && address + size <= host_shared_end;
+            return size != 0 && address >= host_shared_start && range_end(address, size) <= host_shared_end;
         }
 
         constexpr size_t fx_fcw = 0;
@@ -158,6 +162,7 @@ namespace sogen::umi
         constexpr uint64_t component_x87 = 1;
         constexpr uint64_t component_sse = 2;
         constexpr uint64_t component_avx = 4;
+        constexpr uint64_t avx_state_mask = component_sse | component_avx;
 
         size_t ymm_offset()
         {
@@ -200,12 +205,19 @@ namespace sogen::umi
             kind type{};
             uint64_t start{};
             uint64_t end{};
-            std::optional<uint64_t> umi_hook{};
+            std::atomic_bool deleted{};
             instruction_hook_callback instruction{};
             interrupt_hook_callback interrupt{};
             memory_violation_hook_callback violation{};
             memory_execution_hook_callback execution{};
         };
+
+        bool is_global_execution_hook(const hook_record& record)
+        {
+            return record.start == 0 && record.end == std::numeric_limits<uint64_t>::max();
+        }
+
+        using hook_list = std::vector<std::shared_ptr<hook_record>>;
 
         struct saved_registers
         {
@@ -219,51 +231,47 @@ namespace sogen::umi
         };
     }
 
-    class umi_x86_64_emulator : public x86_64_emulator
+    class umi_machine;
+
+    class umi_cpu final : public x86_64_cpu
     {
       public:
-        umi_x86_64_emulator()
-            : engine_(umi_engine_create())
+        umi_cpu(umi_machine& machine, umi_engine* engine, const size_t index)
+            : machine_(machine),
+              index_(index),
+              vcpu_(umi_vcpu_create(engine))
         {
-            if (!this->engine_)
-            {
-                throw std::runtime_error("This host cannot run the umi backend");
-            }
-
-            this->vcpu_ = umi_vcpu_create(this->engine_);
             if (!this->vcpu_)
             {
-                umi_engine_destroy(this->engine_);
-                throw std::runtime_error("Failed to create the umi vCPU");
+                throw std::runtime_error("Failed to create a umi vCPU");
             }
 
             this->stop_handle_ = umi_vcpu_stop_handle(this->vcpu_);
             umi_vcpu_set_stoppable(this->vcpu_, true);
             this->xsave_ = umi_vcpu_xsave_area(this->vcpu_, &this->xsave_size_);
             this->ymm_offset_ = ymm_offset();
+            this->has_avx_state_ = (_xgetbv(0) & avx_state_mask) == avx_state_mask && this->ymm_offset_ >= xsave_header &&
+                                   this->ymm_offset_ + 16 * 16 <= this->xsave_size_;
         }
 
-        ~umi_x86_64_emulator() override
+        ~umi_cpu() override
         {
             umi_stop_handle_destroy(this->stop_handle_);
             umi_vcpu_destroy(this->vcpu_);
-            umi_engine_destroy(this->engine_);
         }
 
-        umi_x86_64_emulator(const umi_x86_64_emulator&) = delete;
-        umi_x86_64_emulator& operator=(const umi_x86_64_emulator&) = delete;
-        umi_x86_64_emulator(umi_x86_64_emulator&&) = delete;
-        umi_x86_64_emulator& operator=(umi_x86_64_emulator&&) = delete;
+        umi_cpu(const umi_cpu&) = delete;
+        umi_cpu& operator=(const umi_cpu&) = delete;
+        umi_cpu(umi_cpu&&) = delete;
+        umi_cpu& operator=(umi_cpu&&) = delete;
 
-        std::string get_name() const override
+        size_t index() const override
         {
-            return "umi";
+            return this->index_;
         }
 
-        bool supports_multiple_vcpus() const override
-        {
-            return false;
-        }
+        memory_interface& memory() override;
+        const memory_interface& memory() const override;
 
         bool supports_instruction_counting() const override
         {
@@ -280,26 +288,12 @@ namespace sogen::umi
             return false;
         }
 
-        void start(const size_t count) override
+        std::optional<uint64_t> read_native_timestamp_counter() override
         {
-            umi_vcpu_set_budget(this->vcpu_, count != 0, count);
-            umi_stop_clear(this->stop_handle_);
-            this->stop_requested_ = false;
-            this->run_thread_ = std::this_thread::get_id();
-            this->running_ = true;
-
-            const auto _ = finally_reset(this->running_);
-
-            while (!this->stop_requested_)
-            {
-                umi_exit exit{};
-                umi_vcpu_run(this->vcpu_, &exit);
-                if (!this->handle_exit(exit))
-                {
-                    break;
-                }
-            }
+            return __rdtsc();
         }
+
+        void start(size_t count) override;
 
         void stop() override
         {
@@ -309,7 +303,17 @@ namespace sogen::umi
                 return;
             }
 
+            this->remote_stop_ = true;
             umi_stop(this->stop_handle_);
+        }
+
+        // Makes a running vCPU leave its translated code and pick up the machine's hooks before it runs guest code again.
+        void refresh_hooks()
+        {
+            if (this->running_)
+            {
+                umi_stop(this->stop_handle_);
+            }
         }
 
         size_t read_raw_register(const int reg, void* value, const size_t size) override
@@ -358,26 +362,6 @@ namespace sogen::umi
             memcpy(this->xsave_, register_data.data() + sizeof(saved), this->xsave_size_);
         }
 
-        void serialize_state(utils::buffer_serializer& buffer, const bool is_snapshot) const override
-        {
-            if (is_snapshot)
-            {
-                throw std::runtime_error("The umi backend does not support snapshots");
-            }
-
-            buffer.write_vector(this->save_registers());
-        }
-
-        void deserialize_state(utils::buffer_deserializer& buffer, const bool is_snapshot) override
-        {
-            if (is_snapshot)
-            {
-                throw std::runtime_error("The umi backend does not support snapshots");
-            }
-
-            this->restore_registers(buffer.read_vector<std::byte>());
-        }
-
         bool read_descriptor_table(const int reg, descriptor_table_register& table) override
         {
             if (reg == static_cast<int>(x86_register::gdtr))
@@ -399,12 +383,11 @@ namespace sogen::umi
         {
             this->gdt_base_ = address;
             this->gdt_limit_ = limit;
-            this->reload_fs_base();
         }
 
         void set_segment_base(const x86_register base, const pointer_type value) override
         {
-            auto& state = *umi_vcpu_state(this->vcpu_);
+            auto& state = this->state();
             if (base == x86_register::fs || base == x86_register::fs_base)
             {
                 state.fs_base = value;
@@ -417,7 +400,7 @@ namespace sogen::umi
 
         pointer_type get_segment_base(const x86_register base) override
         {
-            const auto& state = *umi_vcpu_state(this->vcpu_);
+            const auto& state = this->state();
             if (base == x86_register::fs || base == x86_register::fs_base)
             {
                 return state.fs_base;
@@ -431,242 +414,15 @@ namespace sogen::umi
             return 0;
         }
 
-        void map_mmio(uint64_t, size_t, mmio_read_callback, mmio_write_callback) override
-        {
-            throw std::runtime_error("The umi backend does not support MMIO mappings");
-        }
-
-        void map_memory(const uint64_t address, const size_t size, const memory_permission permissions) override
-        {
-            if (overlaps_host_shared(address, size))
-            {
-                if (!inside_host_shared(address, size))
-                {
-                    throw host_memory_collision();
-                }
-
-                return;
-            }
-
-            const auto result = umi_map(this->engine_, address, size, to_umi_permissions(permissions));
-            if (result == result_occupied)
-            {
-                throw host_memory_collision();
-            }
-
-            if (result != result_ok)
-            {
-                throw std::runtime_error("Failed to map memory");
-            }
-        }
-
-        void unmap_memory(const uint64_t address, const size_t size) override
-        {
-            if (inside_host_shared(address, size))
-            {
-                return;
-            }
-
-            if (umi_unmap(this->engine_, address, size) != result_ok)
-            {
-                throw std::runtime_error("Failed to unmap memory");
-            }
-        }
-
-        void apply_memory_protection(const uint64_t address, const size_t size, const memory_permission permissions) override
-        {
-            if (inside_host_shared(address, size))
-            {
-                return;
-            }
-
-            if (umi_protect(this->engine_, address, size, to_umi_permissions(permissions)) != result_ok)
-            {
-                throw std::runtime_error("Failed to apply memory protection");
-            }
-        }
-
-        bool try_read_memory(const uint64_t address, void* data, const size_t size) const override
-        {
-            if (inside_host_shared(address, size))
-            {
-                return read_host_shared(address, data, size);
-            }
-
-            return umi_read(this->engine_, address, data, size);
-        }
-
-        void read_memory(const uint64_t address, void* data, const size_t size) const override
-        {
-            if (!this->try_read_memory(address, data, size))
-            {
-                throw std::runtime_error("Failed to read memory at 0x" + to_hex(address));
-            }
-        }
-
-        bool try_write_memory(const uint64_t address, const void* data, const size_t size) override
-        {
-            if (inside_host_shared(address, size))
-            {
-                return true;
-            }
-
-            return umi_write(this->engine_, address, data, size);
-        }
-
-        void write_memory(const uint64_t address, const void* data, const size_t size) override
-        {
-            if (!this->try_write_memory(address, data, size))
-            {
-                throw std::runtime_error("Failed to write memory at 0x" + to_hex(address));
-            }
-        }
-
-        bool supports_restartable_faults() const override
-        {
-            return false;
-        }
-
-        bool supports_concurrent_memory_writes() const override
-        {
-            return true;
-        }
-
-        uint64_t host_placement_address(const uint64_t address) const override
-        {
-            return address;
-        }
-
-        std::vector<host_reserved_range> reserved_host_ranges() const override
-        {
-            return this->host_ranges_in(0, std::numeric_limits<uint64_t>::max());
-        }
-
-        std::vector<host_reserved_range> reserved_host_ranges_in(const uint64_t address, const size_t size) const override
-        {
-            const auto end = size > std::numeric_limits<uint64_t>::max() - address ? std::numeric_limits<uint64_t>::max() : address + size;
-            return this->host_ranges_in(address, end);
-        }
-
-        void reserve_guest_address_range(const uint64_t address, const size_t size) override
-        {
-            if (umi_reserve(this->engine_, address, size) != result_ok)
-            {
-                throw host_memory_collision();
-            }
-        }
-
-        void release_guest_address_range(const uint64_t address, const uint64_t size) override
-        {
-            umi_release(this->engine_, address, size);
-        }
-
-        emulator_hook* hook_instruction(const int instruction_type, instruction_hook_callback callback) override
-        {
-            hook_record record{.instruction = std::move(callback)};
-            switch (static_cast<x86_hookable_instructions>(instruction_type))
-            {
-            case x86_hookable_instructions::syscall:
-                record.type = hook_record::kind::syscall;
-                break;
-            case x86_hookable_instructions::cpuid:
-                record.type = hook_record::kind::cpuid;
-                break;
-            case x86_hookable_instructions::rdtsc:
-                record.type = hook_record::kind::rdtsc;
-                break;
-            case x86_hookable_instructions::rdtscp:
-                record.type = hook_record::kind::rdtscp;
-                break;
-            case x86_hookable_instructions::invalid:
-                record.type = hook_record::kind::invalid;
-                break;
-            default:
-                return nullptr;
-            }
-
-            auto* hook = this->add_hook(std::move(record));
-            this->update_traps();
-            return hook;
-        }
-
-        emulator_hook* hook_interrupt(interrupt_hook_callback callback) override
-        {
-            return this->add_hook({.type = hook_record::kind::interrupt, .interrupt = std::move(callback)});
-        }
-
-        emulator_hook* hook_memory_violation(memory_violation_hook_callback callback) override
-        {
-            return this->add_hook({.type = hook_record::kind::violation, .violation = std::move(callback)});
-        }
-
-        emulator_hook* hook_memory_execution(memory_execution_hook_callback callback) override
-        {
-            return this->add_execution_hook(0, std::numeric_limits<uint64_t>::max(), std::move(callback));
-        }
-
-        emulator_hook* hook_memory_execution(const uint64_t address, memory_execution_hook_callback callback) override
-        {
-            return this->add_execution_hook(address, address + 1, std::move(callback));
-        }
-
-        emulator_hook* hook_memory_range_execution(const uint64_t address, const uint64_t size,
-                                                   memory_execution_hook_callback callback) override
-        {
-            return this->add_execution_hook(address, address + size, std::move(callback));
-        }
-
-        emulator_hook* hook_memory_read(uint64_t, uint64_t, memory_access_hook_callback) override
-        {
-            return this->add_hook({.type = hook_record::kind::ignored});
-        }
-
-        emulator_hook* hook_memory_write(uint64_t, uint64_t, memory_access_hook_callback) override
-        {
-            return this->add_hook({.type = hook_record::kind::ignored});
-        }
-
-        emulator_hook* hook_basic_block(basic_block_hook_callback) override
-        {
-            return this->add_hook({.type = hook_record::kind::ignored});
-        }
-
-        void delete_hook(emulator_hook* hook) override
-        {
-            const auto entry = this->hooks_.find(reinterpret_cast<uint64_t>(hook));
-            if (entry == this->hooks_.end())
-            {
-                return;
-            }
-
-            const auto record = std::move(entry->second);
-            this->hooks_.erase(entry);
-
-            if (record.type == hook_record::kind::execution)
-            {
-                if (record.umi_hook)
-                {
-                    umi_vcpu_remove_exec_hook(this->vcpu_, *record.umi_hook);
-                }
-                else
-                {
-                    this->update_global_execution_hook();
-                }
-            }
-
-            this->update_traps();
-        }
-
       private:
-        umi_engine* engine_{};
+        umi_machine& machine_;
+        size_t index_{};
         umi_vcpu* vcpu_{};
         umi_stop_handle* stop_handle_{};
         uint8_t* xsave_{};
         size_t xsave_size_{};
         size_t ymm_offset_{};
-
-        std::map<uint64_t, hook_record> hooks_{};
-        uint64_t next_hook_id_{1};
+        bool has_avx_state_{};
 
         std::array<uint64_t, 8> debug_registers_{};
         uint64_t gdt_base_{};
@@ -675,8 +431,12 @@ namespace sogen::umi
         uint32_t idt_limit_{};
 
         std::atomic_bool stop_requested_{};
+        std::atomic_bool remote_stop_{};
         std::atomic_bool running_{};
         std::thread::id run_thread_{};
+
+        uint64_t applied_generation_{};
+        std::map<const hook_record*, uint64_t> applied_execution_hooks_{};
 
         struct finally_reset
         {
@@ -696,81 +456,9 @@ namespace sogen::umi
             finally_reset& operator=(const finally_reset&) = delete;
         };
 
-        emulator_hook* add_hook(hook_record record)
-        {
-            const auto id = this->next_hook_id_++;
-            this->hooks_.emplace(id, std::move(record));
-            return reinterpret_cast<emulator_hook*>(id);
-        }
-
-        emulator_hook* add_execution_hook(const uint64_t start, const uint64_t end, memory_execution_hook_callback callback)
-        {
-            hook_record record{.type = hook_record::kind::execution, .start = start, .end = end, .execution = std::move(callback)};
-            const auto global = start == 0 && end == std::numeric_limits<uint64_t>::max();
-            if (!global)
-            {
-                record.umi_hook = umi_vcpu_add_exec_hook(this->vcpu_, start, end);
-            }
-
-            auto* hook = this->add_hook(std::move(record));
-            if (global)
-            {
-                this->update_global_execution_hook();
-            }
-
-            return hook;
-        }
-
-        bool has_hook(const hook_record::kind type) const
-        {
-            for (const auto& [id, record] : this->hooks_)
-            {
-                if (record.type == type)
-                {
-                    return true;
-                }
-            }
-
-            return false;
-        }
-
-        void update_global_execution_hook()
-        {
-            bool global{};
-            for (const auto& [id, record] : this->hooks_)
-            {
-                global |= record.type == hook_record::kind::execution && !record.umi_hook;
-            }
-
-            umi_vcpu_set_global_exec_hook(this->vcpu_, global);
-        }
-
-        void update_traps()
-        {
-            umi_vcpu_set_trap(this->vcpu_, static_cast<uint32_t>(trap_kind::cpuid), this->has_hook(hook_record::kind::cpuid));
-            umi_vcpu_set_trap(this->vcpu_, static_cast<uint32_t>(trap_kind::rdtsc), this->has_hook(hook_record::kind::rdtsc));
-            umi_vcpu_set_trap(this->vcpu_, static_cast<uint32_t>(trap_kind::rdtscp), this->has_hook(hook_record::kind::rdtscp));
-        }
-
-        std::vector<uint64_t> hooks_of(const hook_record::kind type) const
-        {
-            std::vector<uint64_t> ids{};
-            for (const auto& [id, record] : this->hooks_)
-            {
-                if (record.type == type)
-                {
-                    ids.push_back(id);
-                }
-            }
-
-            return ids;
-        }
-
-        const hook_record* find_hook(const uint64_t id) const
-        {
-            const auto entry = this->hooks_.find(id);
-            return entry == this->hooks_.end() ? nullptr : &entry->second;
-        }
+        const umi_engine* engine() const;
+        hook_list hooks_of(hook_record::kind type) const;
+        void apply_hooks();
 
         umi_cpu_state& state() const
         {
@@ -785,17 +473,15 @@ namespace sogen::umi
         std::optional<instruction_hook_continuation> run_instruction_hooks(const hook_record::kind type)
         {
             std::optional<instruction_hook_continuation> result{};
-            for (const auto id : this->hooks_of(type))
+            for (const auto& record : this->hooks_of(type))
             {
-                const auto* record = this->find_hook(id);
-                if (!record)
+                if (record->deleted)
                 {
                     continue;
                 }
 
-                const auto callback = record->instruction;
-                const auto continuation = callback(*this, 0);
-                if (!result || continuation != instruction_hook_continuation::run_instruction)
+                const auto continuation = record->instruction(*this, 0);
+                if (!result || static_cast<uint8_t>(continuation) > static_cast<uint8_t>(*result))
                 {
                     result = continuation;
                 }
@@ -806,14 +492,45 @@ namespace sogen::umi
 
         void run_interrupt_hooks(const int interrupt)
         {
-            for (const auto id : this->hooks_of(hook_record::kind::interrupt))
+            for (const auto& record : this->hooks_of(hook_record::kind::interrupt))
             {
-                if (const auto* record = this->find_hook(id))
+                if (!record->deleted)
                 {
-                    const auto callback = record->interrupt;
-                    callback(*this, interrupt);
+                    record->interrupt(*this, interrupt);
                 }
             }
+        }
+
+        void run_execution_hooks(const uint64_t address)
+        {
+            for (const auto& record : this->hooks_of(hook_record::kind::execution))
+            {
+                if (!record->deleted && address >= record->start && address < record->end)
+                {
+                    record->execution(*this, address);
+                }
+            }
+        }
+
+        bool handle_access_violation(const umi_exit& exit)
+        {
+            const auto operation = exit.detail == 1   ? memory_operation::write
+                                   : exit.detail == 2 ? memory_operation::exec
+                                                      : memory_operation::read;
+
+            uint8_t probe{};
+            const auto mapped = umi_read(this->engine(), exit.address, &probe, 1);
+            const auto type = mapped ? memory_violation_type::protection : memory_violation_type::unmapped;
+
+            for (const auto& record : this->hooks_of(hook_record::kind::violation))
+            {
+                if (!record->deleted && record->violation(*this, exit.address, 1, operation, type) != memory_violation_continuation::stop)
+                {
+                    return true;
+                }
+            }
+
+            return false;
         }
 
         bool handle_exit(const umi_exit& exit)
@@ -855,8 +572,12 @@ namespace sogen::umi
         bool handle_syscall(const umi_exit& exit)
         {
             this->set_rip(exit.pc);
-            this->run_instruction_hooks(hook_record::kind::syscall);
-            this->state().rip += exit.next - exit.pc;
+            const auto continuation = this->run_instruction_hooks(hook_record::kind::syscall);
+            if (continuation != instruction_hook_continuation::finalized_instruction_pointer)
+            {
+                this->state().rip += exit.next - exit.pc;
+            }
+
             return true;
         }
 
@@ -870,40 +591,17 @@ namespace sogen::umi
 
             this->set_rip(exit.pc);
             const auto continuation = this->run_instruction_hooks(hook_type);
-            if (!continuation || continuation == instruction_hook_continuation::run_instruction)
+            if (continuation == instruction_hook_continuation::finalized_instruction_pointer)
             {
-                execute_natively(type, state);
-            }
-
-            state.rip += exit.next - exit.pc;
-        }
-
-        static void execute_natively(const trap_kind type, umi_cpu_state& state)
-        {
-            auto& rax = state.gpr[0];
-            auto& rcx = state.gpr[1];
-            auto& rdx = state.gpr[2];
-            auto& rbx = state.gpr[3];
-
-            if (type == trap_kind::cpuid)
-            {
-                int regs[4]{};
-                __cpuidex(regs, static_cast<int>(rax), static_cast<int>(rcx));
-                rax = static_cast<uint32_t>(regs[0]);
-                rbx = static_cast<uint32_t>(regs[1]);
-                rcx = static_cast<uint32_t>(regs[2]);
-                rdx = static_cast<uint32_t>(regs[3]);
                 return;
             }
 
-            unsigned int aux{};
-            const auto tsc = type == trap_kind::rdtscp ? __rdtscp(&aux) : __rdtsc();
-            rax = static_cast<uint32_t>(tsc);
-            rdx = tsc >> 32;
-            if (type == trap_kind::rdtscp)
+            if (!continuation || continuation == instruction_hook_continuation::run_instruction)
             {
-                rcx = aux;
+                execute_natively(type, state, this->index_);
             }
+
+            state.rip += exit.next - exit.pc;
         }
 
         bool handle_fault(const umi_exit& exit)
@@ -947,118 +645,6 @@ namespace sogen::umi
             return false;
         }
 
-        bool handle_access_violation(const umi_exit& exit)
-        {
-            const auto operation = exit.detail == 1   ? memory_operation::write
-                                   : exit.detail == 2 ? memory_operation::exec
-                                                      : memory_operation::read;
-
-            uint8_t probe{};
-            const auto mapped = umi_owns(this->engine_, exit.address) &&
-                                (umi_read(this->engine_, exit.address, &probe, 1) || this->is_mapped_without_access(exit.address));
-            const auto type = mapped ? memory_violation_type::protection : memory_violation_type::unmapped;
-
-            const auto ids = this->hooks_of(hook_record::kind::violation);
-            if (ids.empty())
-            {
-                return false;
-            }
-
-            auto continuation = memory_violation_continuation::stop;
-            for (const auto id : ids)
-            {
-                if (const auto* record = this->find_hook(id))
-                {
-                    const auto callback = record->violation;
-                    continuation = callback(*this, exit.address, 1, operation, type);
-                }
-            }
-
-            return continuation != memory_violation_continuation::stop;
-        }
-
-        bool is_mapped_without_access(const uint64_t address) const
-        {
-            MEMORY_BASIC_INFORMATION info{};
-            if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)))
-            {
-                return false;
-            }
-
-            return info.State == MEM_COMMIT;
-        }
-
-        void run_execution_hooks(const uint64_t address)
-        {
-            for (const auto& [id, record] : std::map(this->hooks_))
-            {
-                if (record.type != hook_record::kind::execution || address < record.start || address >= record.end)
-                {
-                    continue;
-                }
-
-                if (this->find_hook(id))
-                {
-                    record.execution(*this, address);
-                }
-            }
-        }
-
-        static bool read_host_shared(const uint64_t address, void* data, const size_t size)
-        {
-            MEMORY_BASIC_INFORMATION info{};
-            if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) && info.State == MEM_COMMIT &&
-                address + size <= reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize)
-            {
-                memcpy(data, reinterpret_cast<const void*>(address), size);
-            }
-            else
-            {
-                memset(data, 0, size);
-            }
-
-            return true;
-        }
-
-        std::vector<host_reserved_range> host_ranges_in(const uint64_t start, const uint64_t end) const
-        {
-            std::vector<host_reserved_range> ranges{};
-            auto address = start & ~static_cast<uint64_t>(page_size - 1);
-            while (address < end)
-            {
-                MEMORY_BASIC_INFORMATION info{};
-                if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)))
-                {
-                    break;
-                }
-
-                const auto base = reinterpret_cast<uint64_t>(info.BaseAddress);
-                const auto region_end = base + info.RegionSize;
-                if (info.State != MEM_FREE && !umi_owns(this->engine_, base) && !overlaps_host_shared(base, info.RegionSize))
-                {
-                    const auto clipped_start = std::max(base, start);
-                    const auto clipped_end = std::min(region_end, end);
-                    if (!ranges.empty() && ranges.back().address + ranges.back().size == clipped_start)
-                    {
-                        ranges.back().size += static_cast<size_t>(clipped_end - clipped_start);
-                    }
-                    else
-                    {
-                        ranges.push_back({.address = clipped_start, .size = static_cast<size_t>(clipped_end - clipped_start)});
-                    }
-                }
-
-                if (region_end <= address)
-                {
-                    break;
-                }
-
-                address = region_end;
-            }
-
-            return ranges;
-        }
-
         std::optional<descriptor> read_descriptor(const uint16_t selector) const
         {
             const auto index = selector & ~7u;
@@ -1068,7 +654,7 @@ namespace sogen::umi
             }
 
             uint64_t raw{};
-            if (!umi_read(this->engine_, this->gdt_base_ + index, &raw, sizeof(raw)))
+            if (!umi_read(this->engine(), this->gdt_base_ + index, &raw, sizeof(raw)))
             {
                 return std::nullopt;
             }
@@ -1093,11 +679,30 @@ namespace sogen::umi
             }
         }
 
-        void reload_fs_base()
+        static void execute_natively(const trap_kind type, umi_cpu_state& state, const uint64_t processor)
         {
-            if (const auto entry = this->read_descriptor(this->state().sel[4]))
+            auto& rax = state.gpr[0];
+            auto& rcx = state.gpr[1];
+            auto& rdx = state.gpr[2];
+            auto& rbx = state.gpr[3];
+
+            if (type == trap_kind::cpuid)
             {
-                this->state().fs_base = entry->base;
+                int regs[4]{};
+                __cpuidex(regs, static_cast<int>(rax), static_cast<int>(rcx));
+                rax = static_cast<uint32_t>(regs[0]);
+                rbx = static_cast<uint32_t>(regs[1]);
+                rcx = static_cast<uint32_t>(regs[2]);
+                rdx = static_cast<uint32_t>(regs[3]);
+                return;
+            }
+
+            const auto tsc = __rdtsc();
+            rax = static_cast<uint32_t>(tsc);
+            rdx = tsc >> 32;
+            if (type == trap_kind::rdtscp)
+            {
+                rcx = processor;
             }
         }
 
@@ -1418,6 +1023,11 @@ namespace sogen::umi
 
         size_t access_ymm(const int index, void* value, const size_t size, const bool write) const
         {
+            if (!this->has_avx_state_)
+            {
+                return 0;
+            }
+
             this->materialize(component_sse);
             this->materialize(component_avx);
             auto* low = this->xsave_ + fx_xmm + 16 * index;
@@ -1462,15 +1072,668 @@ namespace sogen::umi
             {
                 base = entry.base;
                 limit = entry.limit;
-                this->reload_fs_base();
             }
 
             return count;
         }
     };
 
-    std::unique_ptr<x86_64_emulator> create_x86_64_emulator()
+    class umi_machine final : public x86_64_emulator
     {
-        return std::make_unique<umi_x86_64_emulator>();
+      public:
+        explicit umi_machine(const size_t vcpu_count)
+            : engine_(umi_engine_create())
+        {
+            if (!this->engine_)
+            {
+                throw std::runtime_error("This host cannot run the umi backend");
+            }
+
+            try
+            {
+                for (size_t i = 0; i < std::max<size_t>(vcpu_count, 1); ++i)
+                {
+                    this->cpus_.push_back(std::make_unique<umi_cpu>(*this, this->engine_, i));
+                }
+            }
+            catch (...)
+            {
+                this->cpus_.clear();
+                umi_engine_destroy(this->engine_);
+                throw;
+            }
+        }
+
+        ~umi_machine() override
+        {
+            this->cpus_.clear();
+            umi_engine_destroy(this->engine_);
+        }
+
+        umi_machine(const umi_machine&) = delete;
+        umi_machine& operator=(const umi_machine&) = delete;
+        umi_machine(umi_machine&&) = delete;
+        umi_machine& operator=(umi_machine&&) = delete;
+
+        std::string get_name() const override
+        {
+            return "umi";
+        }
+
+        bool supports_multiple_vcpus() const override
+        {
+            return true;
+        }
+
+        size_t vcpu_count() const override
+        {
+            return this->cpus_.size();
+        }
+
+        x86_64_cpu& get_cpu(const size_t index) override
+        {
+            if (index >= this->cpus_.size())
+            {
+                throw std::out_of_range("Invalid vCPU index");
+            }
+
+            return *this->cpus_[index];
+        }
+
+        size_t index() const override
+        {
+            return 0;
+        }
+
+        bool supports_instruction_counting() const override
+        {
+            return true;
+        }
+
+        bool is_stop_thread_safe() const override
+        {
+            return true;
+        }
+
+        bool has_violation() const override
+        {
+            return false;
+        }
+
+        bool supports_native_timestamp_counter() const override
+        {
+            return true;
+        }
+
+        std::optional<uint64_t> read_native_timestamp_counter() override
+        {
+            return this->cpus_[0]->read_native_timestamp_counter();
+        }
+
+        bool guest_sees_host_shared_data() const override
+        {
+            return true;
+        }
+
+        bool reports_faults_without_a_writable_stack() const override
+        {
+            return false;
+        }
+
+        void start(const size_t count) override
+        {
+            this->cpus_[0]->start(count);
+        }
+
+        void stop() override
+        {
+            this->cpus_[0]->stop();
+        }
+
+        size_t read_raw_register(const int reg, void* value, const size_t size) override
+        {
+            return this->cpus_[0]->read_raw_register(reg, value, size);
+        }
+
+        size_t write_raw_register(const int reg, const void* value, const size_t size) override
+        {
+            return this->cpus_[0]->write_raw_register(reg, value, size);
+        }
+
+        std::vector<std::byte> save_registers() const override
+        {
+            return this->cpus_[0]->save_registers();
+        }
+
+        void restore_registers(const std::vector<std::byte>& register_data) override
+        {
+            this->cpus_[0]->restore_registers(register_data);
+        }
+
+        bool read_descriptor_table(const int reg, descriptor_table_register& table) override
+        {
+            return this->cpus_[0]->read_descriptor_table(reg, table);
+        }
+
+        void load_gdt(const pointer_type address, const uint32_t limit) override
+        {
+            this->cpus_[0]->load_gdt(address, limit);
+        }
+
+        void set_segment_base(const x86_register base, const pointer_type value) override
+        {
+            this->cpus_[0]->set_segment_base(base, value);
+        }
+
+        pointer_type get_segment_base(const x86_register base) override
+        {
+            return this->cpus_[0]->get_segment_base(base);
+        }
+
+        void serialize_state(utils::buffer_serializer& buffer, const bool is_snapshot) const override
+        {
+            if (is_snapshot)
+            {
+                throw std::runtime_error("The umi backend does not support snapshots");
+            }
+
+            for (const auto& cpu : this->cpus_)
+            {
+                buffer.write_vector(cpu->save_registers());
+            }
+        }
+
+        void deserialize_state(utils::buffer_deserializer& buffer, const bool is_snapshot) override
+        {
+            if (is_snapshot)
+            {
+                throw std::runtime_error("The umi backend does not support snapshots");
+            }
+
+            for (const auto& cpu : this->cpus_)
+            {
+                cpu->restore_registers(buffer.read_vector<std::byte>());
+            }
+        }
+
+        void map_mmio(uint64_t, size_t, mmio_read_callback, mmio_write_callback) override
+        {
+            throw std::runtime_error("The umi backend does not support MMIO mappings");
+        }
+
+        void map_memory(const uint64_t address, const size_t size, const memory_permission permissions) override
+        {
+            if (overlaps_host_shared(address, size))
+            {
+                if (!inside_host_shared(address, size))
+                {
+                    throw host_memory_collision();
+                }
+
+                return;
+            }
+
+            const auto result = umi_map(this->engine_, address, size, to_umi_permissions(permissions));
+            if (result == result_occupied)
+            {
+                throw host_memory_collision();
+            }
+
+            if (result != result_ok)
+            {
+                throw std::runtime_error("Failed to map memory");
+            }
+        }
+
+        void unmap_memory(const uint64_t address, const size_t size) override
+        {
+            if (inside_host_shared(address, size))
+            {
+                return;
+            }
+
+            if (umi_unmap(this->engine_, address, size) != result_ok)
+            {
+                throw std::runtime_error("Failed to unmap memory");
+            }
+        }
+
+        void apply_memory_protection(const uint64_t address, const size_t size, const memory_permission permissions) override
+        {
+            if (inside_host_shared(address, size))
+            {
+                return;
+            }
+
+            if (umi_protect(this->engine_, address, size, to_umi_permissions(permissions)) != result_ok)
+            {
+                throw std::runtime_error("Failed to apply memory protection");
+            }
+        }
+
+        bool try_read_memory(const uint64_t address, void* data, const size_t size) const override
+        {
+            if (inside_host_shared(address, size))
+            {
+                return read_host_shared(address, data, size);
+            }
+
+            return umi_read(this->engine_, address, data, size);
+        }
+
+        void read_memory(const uint64_t address, void* data, const size_t size) const override
+        {
+            if (!this->try_read_memory(address, data, size))
+            {
+                throw std::runtime_error("Failed to read memory at 0x" + to_hex(address));
+            }
+        }
+
+        bool try_write_memory(const uint64_t address, const void* data, const size_t size) override
+        {
+            if (inside_host_shared(address, size))
+            {
+                return true;
+            }
+
+            return umi_write(this->engine_, address, data, size);
+        }
+
+        void write_memory(const uint64_t address, const void* data, const size_t size) override
+        {
+            if (!this->try_write_memory(address, data, size))
+            {
+                throw std::runtime_error("Failed to write memory at 0x" + to_hex(address));
+            }
+        }
+
+        bool supports_restartable_faults() const override
+        {
+            return false;
+        }
+
+        bool supports_concurrent_memory_writes() const override
+        {
+            return true;
+        }
+
+        uint64_t host_placement_address(const uint64_t address) const override
+        {
+            return address;
+        }
+
+        std::vector<host_reserved_range> reserved_host_ranges() const override
+        {
+            return this->host_ranges_in(0, std::numeric_limits<uint64_t>::max());
+        }
+
+        std::vector<host_reserved_range> reserved_host_ranges_in(const uint64_t address, const size_t size) const override
+        {
+            const auto end = size > std::numeric_limits<uint64_t>::max() - address ? std::numeric_limits<uint64_t>::max() : address + size;
+            return this->host_ranges_in(address, end);
+        }
+
+        void reserve_guest_address_range(const uint64_t address, const size_t size) override
+        {
+            if (umi_reserve(this->engine_, address, size) != result_ok)
+            {
+                throw host_memory_collision();
+            }
+        }
+
+        void release_guest_address_range(const uint64_t address, const uint64_t size) override
+        {
+            umi_release(this->engine_, address, size);
+        }
+
+        emulator_hook* hook_instruction(const int instruction_type, instruction_hook_callback callback) override
+        {
+            auto record = std::make_shared<hook_record>();
+            record->instruction = std::move(callback);
+            switch (static_cast<x86_hookable_instructions>(instruction_type))
+            {
+            case x86_hookable_instructions::syscall:
+                record->type = hook_record::kind::syscall;
+                break;
+            case x86_hookable_instructions::cpuid:
+                record->type = hook_record::kind::cpuid;
+                break;
+            case x86_hookable_instructions::rdtsc:
+                record->type = hook_record::kind::rdtsc;
+                break;
+            case x86_hookable_instructions::rdtscp:
+                record->type = hook_record::kind::rdtscp;
+                break;
+            case x86_hookable_instructions::invalid:
+                record->type = hook_record::kind::invalid;
+                break;
+            default:
+                return nullptr;
+            }
+
+            return this->add_hook(std::move(record));
+        }
+
+        emulator_hook* hook_interrupt(interrupt_hook_callback callback) override
+        {
+            auto record = std::make_shared<hook_record>();
+            record->type = hook_record::kind::interrupt;
+            record->interrupt = std::move(callback);
+            return this->add_hook(std::move(record));
+        }
+
+        emulator_hook* hook_memory_violation(memory_violation_hook_callback callback) override
+        {
+            auto record = std::make_shared<hook_record>();
+            record->type = hook_record::kind::violation;
+            record->violation = std::move(callback);
+            return this->add_hook(std::move(record));
+        }
+
+        emulator_hook* hook_memory_execution(memory_execution_hook_callback callback) override
+        {
+            return this->add_execution_hook(0, std::numeric_limits<uint64_t>::max(), std::move(callback));
+        }
+
+        emulator_hook* hook_memory_execution(const uint64_t address, memory_execution_hook_callback callback) override
+        {
+            return this->add_execution_hook(address, range_end(address, 1), std::move(callback));
+        }
+
+        emulator_hook* hook_memory_range_execution(const uint64_t address, const uint64_t size,
+                                                   memory_execution_hook_callback callback) override
+        {
+            return this->add_execution_hook(address, range_end(address, size), std::move(callback));
+        }
+
+        emulator_hook* hook_memory_read(uint64_t, uint64_t, memory_access_hook_callback) override
+        {
+            return this->add_ignored_hook();
+        }
+
+        emulator_hook* hook_memory_write(uint64_t, uint64_t, memory_access_hook_callback) override
+        {
+            return this->add_ignored_hook();
+        }
+
+        emulator_hook* hook_basic_block(basic_block_hook_callback) override
+        {
+            return this->add_ignored_hook();
+        }
+
+        void delete_hook(emulator_hook* hook) override
+        {
+            {
+                const std::scoped_lock lock(this->hooks_mutex_);
+                const auto entry = this->hooks_.find(reinterpret_cast<uint64_t>(hook));
+                if (entry == this->hooks_.end())
+                {
+                    return;
+                }
+
+                entry->second->deleted = true;
+                this->hooks_.erase(entry);
+                ++this->hook_generation_;
+            }
+
+            this->refresh_cpus();
+        }
+
+        const umi_engine* engine() const
+        {
+            return this->engine_;
+        }
+
+        uint64_t hook_generation() const
+        {
+            return this->hook_generation_;
+        }
+
+        hook_list hooks_of(const hook_record::kind type) const
+        {
+            const std::scoped_lock lock(this->hooks_mutex_);
+            hook_list result{};
+            for (const auto& [id, record] : this->hooks_)
+            {
+                if (record->type == type)
+                {
+                    result.push_back(record);
+                }
+            }
+
+            return result;
+        }
+
+        hook_list all_hooks(uint64_t& generation) const
+        {
+            const std::scoped_lock lock(this->hooks_mutex_);
+            generation = this->hook_generation_;
+            hook_list result{};
+            for (const auto& [id, record] : this->hooks_)
+            {
+                result.push_back(record);
+            }
+
+            return result;
+        }
+
+      private:
+        umi_engine* engine_{};
+        std::vector<std::unique_ptr<umi_cpu>> cpus_{};
+
+        mutable std::mutex hooks_mutex_{};
+        std::map<uint64_t, std::shared_ptr<hook_record>> hooks_{};
+        uint64_t next_hook_id_{1};
+        std::atomic<uint64_t> hook_generation_{1};
+
+        emulator_hook* add_hook(std::shared_ptr<hook_record> record)
+        {
+            uint64_t id{};
+            {
+                const std::scoped_lock lock(this->hooks_mutex_);
+                id = this->next_hook_id_++;
+                this->hooks_.emplace(id, std::move(record));
+                ++this->hook_generation_;
+            }
+
+            this->refresh_cpus();
+            return reinterpret_cast<emulator_hook*>(id);
+        }
+
+        emulator_hook* add_ignored_hook()
+        {
+            auto record = std::make_shared<hook_record>();
+            record->type = hook_record::kind::ignored;
+            return this->add_hook(std::move(record));
+        }
+
+        emulator_hook* add_execution_hook(const uint64_t start, const uint64_t end, memory_execution_hook_callback callback)
+        {
+            auto record = std::make_shared<hook_record>();
+            record->type = hook_record::kind::execution;
+            record->start = start;
+            record->end = end;
+            record->execution = std::move(callback);
+            return this->add_hook(std::move(record));
+        }
+
+        void refresh_cpus() const
+        {
+            for (const auto& cpu : this->cpus_)
+            {
+                cpu->refresh_hooks();
+            }
+        }
+
+        static bool read_host_shared(const uint64_t address, void* data, const size_t size)
+        {
+            MEMORY_BASIC_INFORMATION info{};
+            if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) && info.State == MEM_COMMIT &&
+                address + size <= reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize)
+            {
+                memcpy(data, reinterpret_cast<const void*>(address), size);
+            }
+            else
+            {
+                memset(data, 0, size);
+            }
+
+            return true;
+        }
+
+        std::vector<host_reserved_range> host_ranges_in(const uint64_t start, const uint64_t end) const
+        {
+            std::vector<host_reserved_range> ranges{};
+            auto address = start & ~static_cast<uint64_t>(page_size - 1);
+            while (address < end)
+            {
+                MEMORY_BASIC_INFORMATION info{};
+                if (!VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)))
+                {
+                    break;
+                }
+
+                const auto base = reinterpret_cast<uint64_t>(info.BaseAddress);
+                const auto region_end = base + info.RegionSize;
+                if (info.State != MEM_FREE && !umi_owns(this->engine_, base) && !overlaps_host_shared(base, info.RegionSize))
+                {
+                    const auto clipped_start = std::max(base, start);
+                    const auto clipped_end = std::min(region_end, end);
+                    if (!ranges.empty() && ranges.back().address + ranges.back().size == clipped_start)
+                    {
+                        ranges.back().size += static_cast<size_t>(clipped_end - clipped_start);
+                    }
+                    else
+                    {
+                        ranges.push_back({.address = clipped_start, .size = static_cast<size_t>(clipped_end - clipped_start)});
+                    }
+                }
+
+                if (region_end <= address)
+                {
+                    break;
+                }
+
+                address = region_end;
+            }
+
+            return ranges;
+        }
+    };
+
+    memory_interface& umi_cpu::memory()
+    {
+        return this->machine_;
+    }
+
+    const memory_interface& umi_cpu::memory() const
+    {
+        return this->machine_;
+    }
+
+    const umi_engine* umi_cpu::engine() const
+    {
+        return this->machine_.engine();
+    }
+
+    hook_list umi_cpu::hooks_of(const hook_record::kind type) const
+    {
+        return this->machine_.hooks_of(type);
+    }
+
+    void umi_cpu::apply_hooks()
+    {
+        if (this->applied_generation_ == this->machine_.hook_generation())
+        {
+            return;
+        }
+
+        uint64_t generation{};
+        const auto hooks = this->machine_.all_hooks(generation);
+
+        bool global{};
+        bool traps[3]{};
+        std::map<const hook_record*, uint64_t> execution{};
+        for (const auto& record : hooks)
+        {
+            switch (record->type)
+            {
+            case hook_record::kind::execution:
+                if (is_global_execution_hook(*record))
+                {
+                    global = true;
+                }
+                else if (const auto applied = this->applied_execution_hooks_.find(record.get());
+                         applied != this->applied_execution_hooks_.end())
+                {
+                    execution.emplace(record.get(), applied->second);
+                    this->applied_execution_hooks_.erase(applied);
+                }
+                else
+                {
+                    execution.emplace(record.get(), umi_vcpu_add_exec_hook(this->vcpu_, record->start, record->end));
+                }
+                break;
+            case hook_record::kind::cpuid:
+                traps[static_cast<int>(trap_kind::cpuid)] = true;
+                break;
+            case hook_record::kind::rdtsc:
+                traps[static_cast<int>(trap_kind::rdtsc)] = true;
+                break;
+            case hook_record::kind::rdtscp:
+                traps[static_cast<int>(trap_kind::rdtscp)] = true;
+                break;
+            default:
+                break;
+            }
+        }
+
+        for (const auto& [record, id] : this->applied_execution_hooks_)
+        {
+            umi_vcpu_remove_exec_hook(this->vcpu_, id);
+        }
+
+        this->applied_execution_hooks_ = std::move(execution);
+        umi_vcpu_set_global_exec_hook(this->vcpu_, global);
+        for (uint32_t trap = 0; trap < 3; ++trap)
+        {
+            umi_vcpu_set_trap(this->vcpu_, trap, traps[trap]);
+        }
+
+        this->applied_generation_ = generation;
+    }
+
+    void umi_cpu::start(const size_t count)
+    {
+        umi_vcpu_set_budget(this->vcpu_, count != 0, count);
+        this->run_thread_ = std::this_thread::get_id();
+        this->stop_requested_ = false;
+        this->remote_stop_ = false;
+        umi_stop_clear(this->stop_handle_);
+        this->running_ = true;
+
+        const auto _ = finally_reset(this->running_);
+
+        while (!this->stop_requested_)
+        {
+            this->apply_hooks();
+
+            umi_exit exit{};
+            umi_vcpu_run(this->vcpu_, &exit);
+            if (static_cast<exit_kind>(exit.kind) == exit_kind::stopped && !this->remote_stop_.exchange(false))
+            {
+                continue;
+            }
+
+            if (!this->handle_exit(exit))
+            {
+                break;
+            }
+        }
+    }
+
+    std::unique_ptr<x86_64_emulator> create_x86_64_emulator(const size_t vcpu_count)
+    {
+        return std::make_unique<umi_machine>(vcpu_count);
     }
 }

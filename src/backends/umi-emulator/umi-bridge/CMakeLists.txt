@@ -14,6 +14,7 @@ ExternalProject_Add(
         -DCARGO_TARGET_DIR=${UMI_BUILD_DIR}
         -DCARGO_MANIFEST_DIR=${CMAKE_CURRENT_LIST_DIR}
         -DCARGO_PROFILE=$<IF:$<CONFIG:Debug>,dev,release>
+        -DCARGO_COMPONENT=umi
         -P ${CMAKE_CURRENT_LIST_DIR}/../../icicle-emulator/icicle-bridge/cargo_build_with_retry.cmake
     INSTALL_COMMAND ""
     USES_TERMINAL_CONFIGURE 1

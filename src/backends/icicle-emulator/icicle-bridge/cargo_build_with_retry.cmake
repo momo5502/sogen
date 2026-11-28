@@ -1,4 +1,4 @@
-# Builds the icicle bridge in two phases so we never have to guess whether a
+# Builds a Rust bridge (icicle, umi) in two phases so we never have to guess whether a
 # failure was a transient network blip or a genuine build error:
 #
 #   1. `cargo fetch` downloads every dependency (git + crates.io). This phase is
@@ -14,6 +14,10 @@
 #
 # Invoked via `cmake -P` from CMakeLists.txt; per-request fetch robustness lives
 # in .cargo/config.toml.
+
+if(NOT DEFINED CARGO_COMPONENT)
+  set(CARGO_COMPONENT icicle)
+endif()
 
 if(NOT DEFINED CARGO_RETRIES)
   set(CARGO_RETRIES 5)
@@ -33,7 +37,7 @@ set(cargo_env ${CMAKE_COMMAND} -E env "CARGO_TARGET_DIR=${CARGO_TARGET_DIR}" --)
 # Phase 1: fetch dependencies, retrying transient network failures.
 set(attempt 1)
 while(TRUE)
-  message(STATUS "icicle: cargo fetch (attempt ${attempt}/${CARGO_RETRIES})")
+  message(STATUS "${CARGO_COMPONENT}: cargo fetch (attempt ${attempt}/${CARGO_RETRIES})")
 
   execute_process(
     COMMAND ${cargo_env} cargo fetch ${target_option}
@@ -46,17 +50,17 @@ while(TRUE)
   endif()
 
   if(attempt GREATER_EQUAL CARGO_RETRIES)
-    message(FATAL_ERROR "icicle: cargo fetch failed after ${CARGO_RETRIES} attempts (last exit code: ${fetch_result})")
+    message(FATAL_ERROR "${CARGO_COMPONENT}: cargo fetch failed after ${CARGO_RETRIES} attempts (last exit code: ${fetch_result})")
   endif()
 
-  message(WARNING "icicle: cargo fetch failed (exit ${fetch_result}); retrying in ${CARGO_RETRY_DELAY}s")
+  message(WARNING "${CARGO_COMPONENT}: cargo fetch failed (exit ${fetch_result}); retrying in ${CARGO_RETRY_DELAY}s")
   execute_process(COMMAND ${CMAKE_COMMAND} -E sleep ${CARGO_RETRY_DELAY})
   math(EXPR attempt "${attempt} + 1")
 endwhile()
 
 # Phase 2: build against the fetched deps. No retries: a failure here is a genuine
 # build error and should surface immediately.
-message(STATUS "icicle: cargo build")
+message(STATUS "${CARGO_COMPONENT}: cargo build")
 
 execute_process(
   COMMAND ${cargo_env} cargo build --lib --profile ${CARGO_PROFILE} ${target_option}
@@ -65,5 +69,5 @@ execute_process(
 )
 
 if(NOT build_result EQUAL 0)
-  message(FATAL_ERROR "icicle: cargo build failed (exit ${build_result})")
+  message(FATAL_ERROR "${CARGO_COMPONENT}: cargo build failed (exit ${build_result})")
 endif()
