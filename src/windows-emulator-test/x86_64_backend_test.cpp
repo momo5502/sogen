@@ -149,6 +149,31 @@ namespace sogen::test
         EXPECT_EQ(machine->read_instruction_pointer(), code_address + 17);
     }
 
+    TEST_F(X8664BackendTest, FinalizedInstructionPointerRetriggersTheSyscallAndAStoppedCpuRestarts)
+    {
+        // mov eax, 7; syscall; mov eax, 9; syscall
+        load_code(std::array<uint8_t, 14>{0xB8, 0x07, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05});
+        int calls{};
+        auto* hook = machine->hook_instruction(x86_hookable_instructions::syscall, [&](cpu_interface& raw, uint64_t) {
+            auto& cpu = dynamic_cast<x86_64_cpu&>(raw);
+            ++calls;
+            EXPECT_EQ(cpu.reg<uint32_t>(x86_register::eax), calls <= 2 ? 7u : 9u);
+            if (calls == 1)
+            {
+                return instruction_hook_continuation::finalized_instruction_pointer;
+            }
+            cpu.stop();
+            return instruction_hook_continuation::skip_instruction;
+        });
+        machine->start();
+        EXPECT_EQ(calls, 2);
+        EXPECT_EQ(machine->read_instruction_pointer(), code_address + 7);
+        machine->start();
+        EXPECT_EQ(calls, 3);
+        EXPECT_EQ(machine->read_instruction_pointer(), code_address + 14);
+        machine->delete_hook(hook);
+    }
+
     TEST_F(X8664BackendTest, XsaveAndXrstorRestoreSseRegisters)
     {
         const std::array<uint64_t, 2> value{0x0123456789ABCDEF, 0xFEDCBA9876543210};
