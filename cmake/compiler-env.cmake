@@ -58,6 +58,14 @@ endif()
 
 ##########################################
 
+# Umi translates x86-64 code to itself in-process, so it needs an x86-64 Windows host (MSVC build).
+set(SOGEN_ENABLE_UMI OFF)
+if(SOGEN_ENABLE_RUST AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+  set(SOGEN_ENABLE_UMI ON)
+endif()
+
+##########################################
+
 # Unicorn's MSVC build only targets x86 and x86-64 hosts.
 set(SOGEN_ENABLE_UNICORN ON)
 if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")

@@ -10,6 +10,10 @@ if (SOGEN_ENABLE_RUST)
   add_subdirectory(icicle-emulator)
 endif()
 
+if (SOGEN_ENABLE_UMI)
+  add_subdirectory(umi-emulator)
+endif()
+
 if (NOT MINGW AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
     add_subdirectory(whp-arm64-emulator)
