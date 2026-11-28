@@ -30,9 +30,10 @@ namespace sogen::test
 
     TEST(RdtscExitSwitchTest, HookingWhileVcpusRunTheGuestTurnsTheExitOnAndOff)
     {
-        if (get_x86_64_emulator_backend_from_environment() != backend_type::whp)
+        const auto backend = get_x86_64_emulator_backend_from_environment();
+        if (backend != backend_type::whp && backend != backend_type::umi)
         {
-            GTEST_SKIP() << "RDTSC exits that follow the hooks at run time are WHP's (EMULATOR_WHP=1)";
+            GTEST_SKIP() << "RDTSC exits that follow the hooks at run time are WHP's and umi's (EMULATOR_WHP=1, EMULATOR_UMI=1)";
         }
 
         constexpr size_t vcpus = 2;
@@ -49,12 +50,19 @@ namespace sogen::test
             return count;
         };
 
+        // The loop's counter shares its page with the code, and a backend running the guest on the host CPU takes the
+        // resulting faults on the guest's stack.
+        constexpr size_t stack_size = 0x4000;
+        const auto stacks = memory.allocate_memory(stack_size * vcpus, memory_permission::read_write);
+        ASSERT_NE(0u, stacks);
+
         const auto initial = machine->get_cpu(0).save_registers();
         for (size_t i = 0; i < vcpus; ++i)
         {
             auto& cpu = machine->get_cpu(i);
             cpu.restore_registers(initial);
             cpu.reg(x86_register::rip, code);
+            cpu.reg(x86_register::rsp, stacks + (i + 1) * stack_size - 0x100);
         }
 
         // Everything the runners and the hook's callbacks touch is declared before join_at_exit, so an early return

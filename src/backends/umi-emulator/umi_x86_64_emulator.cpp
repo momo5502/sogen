@@ -219,6 +219,29 @@ namespace sogen::umi
 
         using hook_list = std::vector<std::shared_ptr<hook_record>>;
 
+        constexpr size_t hook_kind_count = static_cast<size_t>(hook_record::kind::ignored) + 1;
+
+        // An immutable view of the machine's hooks: replaced as a whole when they change, so vCPUs read it without a lock.
+        struct hook_table
+        {
+            uint64_t generation{};
+            std::map<uint64_t, std::shared_ptr<hook_record>> hooks{};
+            std::array<hook_list, hook_kind_count> by_kind{};
+
+            void index()
+            {
+                for (auto& list : this->by_kind)
+                {
+                    list.clear();
+                }
+
+                for (const auto& [id, record] : this->hooks)
+                {
+                    this->by_kind[static_cast<size_t>(record->type)].push_back(record);
+                }
+            }
+        };
+
         struct saved_registers
         {
             umi_cpu_state state{};
@@ -435,7 +458,7 @@ namespace sogen::umi
         std::atomic_bool running_{};
         std::thread::id run_thread_{};
 
-        uint64_t applied_generation_{};
+        std::shared_ptr<const hook_table> hooks_{};
         std::map<const hook_record*, uint64_t> applied_execution_hooks_{};
 
         struct finally_reset
@@ -457,7 +480,7 @@ namespace sogen::umi
         };
 
         const umi_engine* engine() const;
-        hook_list hooks_of(hook_record::kind type) const;
+        const hook_list& hooks_of(hook_record::kind type) const;
         void apply_hooks();
 
         umi_cpu_state& state() const
@@ -697,7 +720,8 @@ namespace sogen::umi
                 return;
             }
 
-            const auto tsc = __rdtsc();
+            unsigned int host_processor{};
+            const auto tsc = type == trap_kind::rdtscp ? __rdtscp(&host_processor) : __rdtsc();
             rax = static_cast<uint32_t>(tsc);
             rdx = tsc >> 32;
             if (type == trap_kind::rdtscp)
@@ -1082,7 +1106,7 @@ namespace sogen::umi
     {
       public:
         explicit umi_machine(const size_t vcpu_count)
-            : engine_(umi_engine_create())
+            : engine_(vcpu_count == 0 ? throw std::invalid_argument("At least one vCPU is required") : umi_engine_create())
         {
             if (!this->engine_)
             {
@@ -1091,7 +1115,7 @@ namespace sogen::umi
 
             try
             {
-                for (size_t i = 0; i < std::max<size_t>(vcpu_count, 1); ++i)
+                for (size_t i = 0; i < vcpu_count; ++i)
                 {
                     this->cpus_.push_back(std::make_unique<umi_cpu>(*this, this->engine_, i));
                 }
@@ -1237,10 +1261,7 @@ namespace sogen::umi
                 throw std::runtime_error("The umi backend does not support snapshots");
             }
 
-            for (const auto& cpu : this->cpus_)
-            {
-                buffer.write_vector(cpu->save_registers());
-            }
+            buffer.write_vector(this->cpus_[0]->save_registers());
         }
 
         void deserialize_state(utils::buffer_deserializer& buffer, const bool is_snapshot) override
@@ -1250,10 +1271,7 @@ namespace sogen::umi
                 throw std::runtime_error("The umi backend does not support snapshots");
             }
 
-            for (const auto& cpu : this->cpus_)
-            {
-                cpu->restore_registers(buffer.read_vector<std::byte>());
-            }
+            this->cpus_[0]->restore_registers(buffer.read_vector<std::byte>());
         }
 
         void map_mmio(uint64_t, size_t, mmio_read_callback, mmio_write_callback) override
@@ -1463,20 +1481,26 @@ namespace sogen::umi
 
         void delete_hook(emulator_hook* hook) override
         {
+            bool affects_policy{};
             {
                 const std::scoped_lock lock(this->hooks_mutex_);
-                const auto entry = this->hooks_.find(reinterpret_cast<uint64_t>(hook));
-                if (entry == this->hooks_.end())
+                const auto entry = this->hooks_->hooks.find(reinterpret_cast<uint64_t>(hook));
+                if (entry == this->hooks_->hooks.end())
                 {
                     return;
                 }
 
                 entry->second->deleted = true;
-                this->hooks_.erase(entry);
-                ++this->hook_generation_;
+                affects_policy = entry->second->type != hook_record::kind::ignored;
+                auto table = std::make_shared<hook_table>(*this->hooks_);
+                table->hooks.erase(table->hooks.find(entry->first));
+                this->publish(std::move(table));
             }
 
-            this->refresh_cpus();
+            if (affects_policy)
+            {
+                this->refresh_cpus();
+            }
         }
 
         const umi_engine* engine() const
@@ -1484,37 +1508,10 @@ namespace sogen::umi
             return this->engine_;
         }
 
-        uint64_t hook_generation() const
-        {
-            return this->hook_generation_;
-        }
-
-        hook_list hooks_of(const hook_record::kind type) const
+        std::shared_ptr<const hook_table> hooks() const
         {
             const std::scoped_lock lock(this->hooks_mutex_);
-            hook_list result{};
-            for (const auto& [id, record] : this->hooks_)
-            {
-                if (record->type == type)
-                {
-                    result.push_back(record);
-                }
-            }
-
-            return result;
-        }
-
-        hook_list all_hooks(uint64_t& generation) const
-        {
-            const std::scoped_lock lock(this->hooks_mutex_);
-            generation = this->hook_generation_;
-            hook_list result{};
-            for (const auto& [id, record] : this->hooks_)
-            {
-                result.push_back(record);
-            }
-
-            return result;
+            return this->hooks_;
         }
 
       private:
@@ -1522,21 +1519,33 @@ namespace sogen::umi
         std::vector<std::unique_ptr<umi_cpu>> cpus_{};
 
         mutable std::mutex hooks_mutex_{};
-        std::map<uint64_t, std::shared_ptr<hook_record>> hooks_{};
+        std::shared_ptr<const hook_table> hooks_{std::make_shared<hook_table>()};
         uint64_t next_hook_id_{1};
-        std::atomic<uint64_t> hook_generation_{1};
+
+        void publish(std::shared_ptr<hook_table> table)
+        {
+            table->generation = this->hooks_->generation + 1;
+            table->index();
+            this->hooks_ = std::move(table);
+        }
 
         emulator_hook* add_hook(std::shared_ptr<hook_record> record)
         {
+            const auto affects_policy = record->type != hook_record::kind::ignored;
             uint64_t id{};
             {
                 const std::scoped_lock lock(this->hooks_mutex_);
                 id = this->next_hook_id_++;
-                this->hooks_.emplace(id, std::move(record));
-                ++this->hook_generation_;
+                auto table = std::make_shared<hook_table>(*this->hooks_);
+                table->hooks.emplace(id, std::move(record));
+                this->publish(std::move(table));
             }
 
-            this->refresh_cpus();
+            if (affects_policy)
+            {
+                this->refresh_cpus();
+            }
+
             return reinterpret_cast<emulator_hook*>(id);
         }
 
@@ -1636,25 +1645,23 @@ namespace sogen::umi
         return this->machine_.engine();
     }
 
-    hook_list umi_cpu::hooks_of(const hook_record::kind type) const
+    const hook_list& umi_cpu::hooks_of(const hook_record::kind type) const
     {
-        return this->machine_.hooks_of(type);
+        return this->hooks_->by_kind[static_cast<size_t>(type)];
     }
 
     void umi_cpu::apply_hooks()
     {
-        if (this->applied_generation_ == this->machine_.hook_generation())
+        auto table = this->machine_.hooks();
+        if (this->hooks_ && this->hooks_->generation == table->generation)
         {
             return;
         }
 
-        uint64_t generation{};
-        const auto hooks = this->machine_.all_hooks(generation);
-
         bool global{};
         bool traps[3]{};
         std::map<const hook_record*, uint64_t> execution{};
-        for (const auto& record : hooks)
+        for (const auto& [id, record] : table->hooks)
         {
             switch (record->type)
             {
@@ -1700,7 +1707,7 @@ namespace sogen::umi
             umi_vcpu_set_trap(this->vcpu_, trap, traps[trap]);
         }
 
-        this->applied_generation_ = generation;
+        this->hooks_ = std::move(table);
     }
 
     void umi_cpu::start(const size_t count)

@@ -14,8 +14,8 @@ backend tests pass, except the one that needs a fault reported without a writabl
 
 ## Availability
 
-x86-64 Windows hosts only, built with MSVC and with Rust enabled (`SOGEN_ENABLE_UMI`, on by default where those
-hold; `-DSOGEN_ENABLE_UMI_BACKEND=OFF` leaves it out). The Rust bridge in `src/backends/umi-emulator/umi-bridge` exposes a C ABI over the umi crate; the C++ side
+x86-64 Windows hosts only, built with MSVC and with Rust enabled (`SOGEN_ENABLE_RUST_CODE`). It is built by default
+there; `-DSOGEN_ENABLE_UMI_BACKEND=OFF` leaves it out. The Rust bridge in `src/backends/umi-emulator/umi-bridge` exposes a C ABI over the umi crate; the C++ side
 implements `x86_64_emulator` on top.
 
 ## Address-space model
@@ -32,8 +32,8 @@ address of. Use unicorn, icicle or a hypervisor backend for code you do not trus
 - **KUSER_SHARED_DATA** at `0x7FFE0000` is the host kernel's own page in this process and cannot be replaced. The
   guest reads the host's page; what sogen maps or writes in that 64 KiB granule is dropped. Host values therefore
   show through: build and version numbers, processor count and features, time, the QPC configuration and
-  `SystemRoot`. Instruction precision, relative (reproducible) time and an intercepted KUSD are rejected when the
-  emulator is created. The analyzer defaults to native timing with this backend.
+  `SystemRoot`. Instruction precision, relative (reproducible) time, a custom clock, guest time kept across
+  snapshots and an intercepted KUSD are rejected when the emulator is created. The analyzer defaults to native timing with this backend.
 - **Faults are delivered on the guest stack.** Guest code runs on the host CPU, so a guest fault is taken by the host
   kernel on the guest's own stack. If that stack is not writable the process cannot survive the fault
   (`reports_faults_without_a_writable_stack()` is false). Guarded stack growth is off for this backend; thread stacks
@@ -42,8 +42,9 @@ address of. Use unicorn, icicle or a hypervisor backend for code you do not trus
 - **Memory read, memory write and basic block hooks never fire.** They are accepted and ignored. Execution hooks
   (per address, per range and global), syscall, cpuid, rdtsc, rdtscp, invalid instruction, interrupt and violation
   hooks work. A global execution hook leaves the translated code before every instruction and is slow.
-- **No snapshots.** `serialize_state`/`deserialize_state` only carry registers outside snapshots. Saved register
-  state includes the host's XSAVE layout and is only valid on hosts with the same layout.
+- **Backend-native snapshots** (`serialize_state(..., true)`) are unsupported. Sogen's own process snapshots work:
+  they save the machine through its registers and memory. Saved register state includes the host's XSAVE layout and
+  restores only on hosts with the same layout.
 - **Processor identity.** RDTSCP reports the vCPU index only when it is intercepted. CPUID, RDPID and the GDT-limit
   processor number describe the host.
 
