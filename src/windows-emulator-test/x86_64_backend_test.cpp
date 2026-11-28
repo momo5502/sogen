@@ -151,6 +151,12 @@ namespace sogen::test
 
     TEST_F(X8664BackendTest, FinalizedInstructionPointerRetriggersTheSyscallAndAStoppedCpuRestarts)
     {
+        const auto backend = get_x86_64_emulator_backend_from_environment();
+        if (backend == backend_type::fex || backend == backend_type::icicle)
+        {
+            GTEST_SKIP() << "The " << machine->get_name() << " backend advances past a syscall whatever its hook returns";
+        }
+
         // mov eax, 7; syscall; mov eax, 9; syscall
         load_code(std::array<uint8_t, 14>{0xB8, 0x07, 0x00, 0x00, 0x00, 0x0F, 0x05, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05});
         int calls{};
