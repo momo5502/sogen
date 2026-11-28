@@ -1,5 +1,3 @@
-//! C ABI over the umi translator, for sogen's umi backend.
-
 use std::sync::Arc;
 use umi::{Access, CpuState, Engine, Error, Exit, Fault, HookId, Mode, Prot, Seg, StopHandle, TrapInsn, Vcpu};
 
@@ -167,6 +165,12 @@ pub unsafe extern "C" fn umi_vcpu_xsave_area(v: *mut Vcpu, size: *mut usize) -> 
     let area = unsafe { vcpu(v) }.xsave_area();
     unsafe { *size = area.len() };
     area.as_mut_ptr()
+}
+
+/// Maps an x87 instruction pointer that still addresses translated code back to the guest instruction.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_vcpu_normalize_fip(v: *mut Vcpu) {
+    unsafe { vcpu(v) }.normalize_fip();
 }
 
 #[unsafe(no_mangle)]

@@ -57,6 +57,7 @@ extern "C"
     void umi_vcpu_destroy(umi_vcpu*);
     umi_cpu_state* umi_vcpu_state(umi_vcpu*);
     uint8_t* umi_vcpu_xsave_area(umi_vcpu*, size_t* size);
+    void umi_vcpu_normalize_fip(umi_vcpu*);
     bool umi_vcpu_is_32bit(umi_vcpu*);
     void umi_vcpu_set_32bit(umi_vcpu*, bool is_32bit);
     void umi_vcpu_set_budget(umi_vcpu*, bool enabled, uint64_t count);
@@ -360,6 +361,7 @@ namespace sogen::umi
             saved.idt_base = this->idt_base_;
             saved.idt_limit = this->idt_limit_;
 
+            umi_vcpu_normalize_fip(this->vcpu_);
             std::vector<std::byte> data(sizeof(saved) + this->xsave_size_);
             memcpy(data.data(), &saved, sizeof(saved));
             memcpy(data.data() + sizeof(saved), this->xsave_, this->xsave_size_);
@@ -456,7 +458,7 @@ namespace sogen::umi
         std::atomic_bool stop_requested_{};
         std::atomic_bool remote_stop_{};
         std::atomic_bool running_{};
-        std::thread::id run_thread_{};
+        std::atomic<std::thread::id> run_thread_{};
 
         std::shared_ptr<const hook_table> hooks_{};
         std::map<const hook_record*, uint64_t> applied_execution_hooks_{};
@@ -965,6 +967,7 @@ namespace sogen::umi
             case x86_register::fop:
                 return this->access_fx(fx_fop, 2, component_x87, value, size, write);
             case x86_register::fip:
+                umi_vcpu_normalize_fip(this->vcpu_);
                 return this->access_fx(fx_fip, 4, component_x87, value, size, write);
             case x86_register::fcs:
                 return this->access_fx(fx_fcs, 2, component_x87, value, size, write);

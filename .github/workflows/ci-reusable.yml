@@ -975,6 +975,45 @@ jobs:
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
 
+  smoke-test-umi:
+    name: Smoke Test Umi x86_64
+    runs-on: windows-latest
+    needs: [create-emulation-root, build]
+    steps:
+      - name: Download Artifacts
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows x86_64 Release Artifacts
+          path: build/release/artifacts
+
+      - name: Download Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows 2025 Emulation Root
+          path: build/release/artifacts/root
+
+      - name: Copy Test Sample
+        run: cp build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
+
+      - name: Backend Test
+        run: cd build/release/artifacts && ./x86-64-backend-test.exe
+        env:
+          EMULATOR_UMI: "1"
+
+      - name: Smoke Test
+        run: cd build/release/artifacts && ./analyzer.exe --network live -e root --root-mode rw c:/test-sample.exe
+        env:
+          EMULATOR_UMI: "1"
+          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+
+      - name: Smoke Test (4 vCPUs)
+        run: cd build/release/artifacts && ./analyzer.exe --vcpus 4 --network live -e root --root-mode rw c:/test-sample.exe
+        env:
+          EMULATOR_UMI: "1"
+          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+
   smoke-test-kvm:
     name: Smoke Test KVM (${{ matrix.sample }})
     runs-on: ubuntu-24.04
@@ -1839,6 +1878,7 @@ jobs:
         build-root-tools,
         smoke-test-whp,
         smoke-test-icicle,
+        smoke-test-umi,
         smoke-test-kvm,
         smoke-test-fex,
         smoke-test-fex-linux,

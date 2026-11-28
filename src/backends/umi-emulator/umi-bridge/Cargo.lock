@@ -20,7 +20,7 @@ checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 [[package]]
 name = "umi"
 version = "0.1.0"
-source = "git+https://github.com/momo5502/umi?rev=b877fceea24613b75ea2f386175cb9ee69a8b43e#b877fceea24613b75ea2f386175cb9ee69a8b43e"
+source = "git+https://github.com/momo5502/umi?rev=f7ed95abd3e37b720b41fa0fa50f47d1ecd7b9f3#f7ed95abd3e37b720b41fa0fa50f47d1ecd7b9f3"
 dependencies = [
  "iced-x86",
  "windows-sys",

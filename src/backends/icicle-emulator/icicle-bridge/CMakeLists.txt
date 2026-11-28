@@ -48,7 +48,7 @@ ExternalProject_Add(
         -DCARGO_MANIFEST_DIR=${CMAKE_CURRENT_LIST_DIR}
         -DCARGO_PROFILE=$<IF:$<CONFIG:Debug>,dev,release>
         -DCARGO_TRIPLE=${CARGO_TRIPLE}
-        -P ${CMAKE_CURRENT_LIST_DIR}/cargo_build_with_retry.cmake
+        -P ${PROJECT_SOURCE_DIR}/cmake/cargo_build_with_retry.cmake
     INSTALL_COMMAND ""
     USES_TERMINAL_CONFIGURE 1
     USES_TERMINAL_BUILD 1
