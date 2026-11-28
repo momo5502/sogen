@@ -1508,6 +1508,11 @@ namespace sogen::umi
             return this->engine_;
         }
 
+        uint64_t hook_generation() const
+        {
+            return this->hook_generation_.load(std::memory_order_acquire);
+        }
+
         std::shared_ptr<const hook_table> hooks() const
         {
             const std::scoped_lock lock(this->hooks_mutex_);
@@ -1521,11 +1526,13 @@ namespace sogen::umi
         mutable std::mutex hooks_mutex_{};
         std::shared_ptr<const hook_table> hooks_{std::make_shared<hook_table>()};
         uint64_t next_hook_id_{1};
+        std::atomic<uint64_t> hook_generation_{0};
 
         void publish(std::shared_ptr<hook_table> table)
         {
             table->generation = this->hooks_->generation + 1;
             table->index();
+            this->hook_generation_.store(table->generation, std::memory_order_release);
             this->hooks_ = std::move(table);
         }
 
@@ -1652,11 +1659,12 @@ namespace sogen::umi
 
     void umi_cpu::apply_hooks()
     {
-        auto table = this->machine_.hooks();
-        if (this->hooks_ && this->hooks_->generation == table->generation)
+        if (this->hooks_ && this->hooks_->generation == this->machine_.hook_generation())
         {
             return;
         }
+
+        auto table = this->machine_.hooks();
 
         bool global{};
         bool traps[3]{};
