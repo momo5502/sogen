@@ -58,10 +58,14 @@ endif()
 
 ##########################################
 
-# Umi translates x86-64 code to itself in-process, so it needs an x86-64 Windows host (MSVC build).
+# Umi translates x86-64 code to itself in-process, so it needs an x86-64 Windows (MSVC) or Linux host.
 set(SOGEN_ENABLE_UMI OFF)
-if(SOGEN_ENABLE_UMI_BACKEND AND SOGEN_ENABLE_RUST AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8 AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
-  set(SOGEN_ENABLE_UMI ON)
+if(SOGEN_ENABLE_UMI_BACKEND AND SOGEN_ENABLE_RUST AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  if(MSVC AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+    set(SOGEN_ENABLE_UMI ON)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+    set(SOGEN_ENABLE_UMI ON)
+  endif()
 endif()
 
 ##########################################

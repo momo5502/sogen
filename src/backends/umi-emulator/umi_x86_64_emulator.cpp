@@ -2,6 +2,7 @@
 #include "umi_x86_64_emulator.hpp"
 
 #include <atomic>
+#include <cinttypes>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -13,8 +14,14 @@
 #include <thread>
 #include <vector>
 
+#ifdef _WIN32
 #include <intrin.h>
 #include <Windows.h>
+#else
+#include <cpuid.h>
+#include <fstream>
+#include <x86intrin.h>
+#endif
 
 using umi_engine = struct umi_engine_;
 using umi_vcpu = struct umi_vcpu_;
@@ -125,6 +132,36 @@ namespace sogen::umi
         // the host kernel's page instead; what sogen maps or writes in this allocation granule is dropped.
         constexpr uint64_t host_shared_start = 0x7FFE0000;
         constexpr uint64_t host_shared_end = 0x7FFF0000;
+#ifdef _WIN32
+        constexpr bool host_owns_shared_data = true;
+#else
+        constexpr bool host_owns_shared_data = false;
+#endif
+
+        void cpuid(int regs[4], const int leaf, const int subleaf)
+        {
+#ifdef _WIN32
+            __cpuidex(regs, leaf, subleaf);
+#else
+            unsigned int a{}, b{}, c{}, d{};
+            __cpuid_count(leaf, subleaf, a, b, c, d);
+            regs[0] = static_cast<int>(a);
+            regs[1] = static_cast<int>(b);
+            regs[2] = static_cast<int>(c);
+            regs[3] = static_cast<int>(d);
+#endif
+        }
+
+        uint64_t read_xcr0()
+        {
+#ifdef _WIN32
+            return _xgetbv(0);
+#else
+            uint32_t low{}, high{};
+            __asm__ volatile("xgetbv" : "=a"(low), "=d"(high) : "c"(0));
+            return (static_cast<uint64_t>(high) << 32) | low;
+#endif
+        }
 
         std::string to_hex(const uint64_t value)
         {
@@ -140,12 +177,12 @@ namespace sogen::umi
 
         bool overlaps_host_shared(const uint64_t address, const uint64_t size)
         {
-            return size != 0 && address < host_shared_end && range_end(address, size) > host_shared_start;
+            return host_owns_shared_data && size != 0 && address < host_shared_end && range_end(address, size) > host_shared_start;
         }
 
         bool inside_host_shared(const uint64_t address, const uint64_t size)
         {
-            return size != 0 && address >= host_shared_start && range_end(address, size) <= host_shared_end;
+            return host_owns_shared_data && size != 0 && address >= host_shared_start && range_end(address, size) <= host_shared_end;
         }
 
         constexpr size_t fx_fcw = 0;
@@ -168,7 +205,7 @@ namespace sogen::umi
         size_t ymm_offset()
         {
             int regs[4]{};
-            __cpuidex(regs, 0xD, 2);
+            cpuid(regs, 0xD, 2);
             return static_cast<size_t>(regs[1]);
         }
 
@@ -274,7 +311,7 @@ namespace sogen::umi
             umi_vcpu_set_stoppable(this->vcpu_, true);
             this->xsave_ = umi_vcpu_xsave_area(this->vcpu_, &this->xsave_size_);
             this->ymm_offset_ = ymm_offset();
-            this->has_avx_state_ = (_xgetbv(0) & avx_state_mask) == avx_state_mask && this->ymm_offset_ >= xsave_header &&
+            this->has_avx_state_ = (read_xcr0() & avx_state_mask) == avx_state_mask && this->ymm_offset_ >= xsave_header &&
                                    this->ymm_offset_ + 16 * 16 <= this->xsave_size_;
         }
 
@@ -714,7 +751,7 @@ namespace sogen::umi
             if (type == trap_kind::cpuid)
             {
                 int regs[4]{};
-                __cpuidex(regs, static_cast<int>(rax), static_cast<int>(rcx));
+                cpuid(regs, static_cast<int>(rax), static_cast<int>(rcx));
                 rax = static_cast<uint32_t>(regs[0]);
                 rbx = static_cast<uint32_t>(regs[1]);
                 rcx = static_cast<uint32_t>(regs[2]);
@@ -982,7 +1019,7 @@ namespace sogen::umi
             case x86_register::idtr:
                 return this->access_descriptor_table(this->idt_base_, this->idt_limit_, value, size, write);
             case x86_register::xcr0: {
-                uint64_t xcr0 = _xgetbv(0);
+                uint64_t xcr0 = read_xcr0();
                 return write ? size : this->access_bytes(&xcr0, sizeof(xcr0), value, size, false);
             }
             default:
@@ -1199,12 +1236,16 @@ namespace sogen::umi
 
         bool guest_sees_host_shared_data() const override
         {
-            return true;
+            return host_owns_shared_data;
         }
 
         bool reports_faults_without_a_writable_stack() const override
         {
+#ifdef _WIN32
             return false;
+#else
+            return true;
+#endif
         }
 
         void start(const size_t count) override
@@ -1370,7 +1411,11 @@ namespace sogen::umi
 
         bool supports_restartable_faults() const override
         {
+#ifdef _WIN32
             return false;
+#else
+            return true;
+#endif
         }
 
         bool supports_concurrent_memory_writes() const override
@@ -1587,23 +1632,50 @@ namespace sogen::umi
 
         static bool read_host_shared(const uint64_t address, void* data, const size_t size)
         {
+#ifdef _WIN32
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQuery(reinterpret_cast<const void*>(address), &info, sizeof(info)) && info.State == MEM_COMMIT &&
                 address + size <= reinterpret_cast<uint64_t>(info.BaseAddress) + info.RegionSize)
             {
                 memcpy(data, reinterpret_cast<const void*>(address), size);
+                return true;
+            }
+#else
+            (void)address;
+#endif
+            memset(data, 0, size);
+            return true;
+        }
+
+        void add_host_range(std::vector<host_reserved_range>& ranges, const uint64_t base, const uint64_t region_end, const uint64_t start,
+                            const uint64_t end) const
+        {
+            if (umi_owns(this->engine_, base) || overlaps_host_shared(base, region_end - base))
+            {
+                return;
+            }
+
+            const auto clipped_start = std::max(base, start);
+            const auto clipped_end = std::min(region_end, end);
+            if (clipped_start >= clipped_end)
+            {
+                return;
+            }
+
+            if (!ranges.empty() && ranges.back().address + ranges.back().size == clipped_start)
+            {
+                ranges.back().size += static_cast<size_t>(clipped_end - clipped_start);
             }
             else
             {
-                memset(data, 0, size);
+                ranges.push_back({.address = clipped_start, .size = static_cast<size_t>(clipped_end - clipped_start)});
             }
-
-            return true;
         }
 
         std::vector<host_reserved_range> host_ranges_in(const uint64_t start, const uint64_t end) const
         {
             std::vector<host_reserved_range> ranges{};
+#ifdef _WIN32
             auto address = start & ~static_cast<uint64_t>(page_size - 1);
             while (address < end)
             {
@@ -1615,18 +1687,9 @@ namespace sogen::umi
 
                 const auto base = reinterpret_cast<uint64_t>(info.BaseAddress);
                 const auto region_end = base + info.RegionSize;
-                if (info.State != MEM_FREE && !umi_owns(this->engine_, base) && !overlaps_host_shared(base, info.RegionSize))
+                if (info.State != MEM_FREE)
                 {
-                    const auto clipped_start = std::max(base, start);
-                    const auto clipped_end = std::min(region_end, end);
-                    if (!ranges.empty() && ranges.back().address + ranges.back().size == clipped_start)
-                    {
-                        ranges.back().size += static_cast<size_t>(clipped_end - clipped_start);
-                    }
-                    else
-                    {
-                        ranges.push_back({.address = clipped_start, .size = static_cast<size_t>(clipped_end - clipped_start)});
-                    }
+                    this->add_host_range(ranges, base, region_end, start, end);
                 }
 
                 if (region_end <= address)
@@ -1636,7 +1699,41 @@ namespace sogen::umi
 
                 address = region_end;
             }
+#else
+            std::ifstream maps("/proc/self/maps");
+            if (!maps)
+            {
+                throw std::runtime_error("The umi backend needs /proc/self/maps to find the host's mappings");
+            }
 
+            std::string line{};
+            while (std::getline(maps, line))
+            {
+                uint64_t base{};
+                uint64_t region_end{};
+                if (sscanf(line.c_str(), "%" SCNx64 "-%" SCNx64, &base, &region_end) != 2)
+                {
+                    continue;
+                }
+
+                if (region_end <= start)
+                {
+                    continue;
+                }
+
+                if (base >= end)
+                {
+                    break;
+                }
+
+                // A VMA can span host and guest pages that the kernel merged: classify page by page.
+                for (auto page = std::max(base, start & ~static_cast<uint64_t>(page_size - 1)); page < std::min(region_end, end);
+                     page += page_size)
+                {
+                    this->add_host_range(ranges, page, page + page_size, start, end);
+                }
+            }
+#endif
             return ranges;
         }
     };

@@ -18,11 +18,18 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "libc"
+version = "0.2.191"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
+
+[[package]]
 name = "umi"
 version = "0.1.0"
-source = "git+https://github.com/momo5502/umi?rev=f7ed95abd3e37b720b41fa0fa50f47d1ecd7b9f3#f7ed95abd3e37b720b41fa0fa50f47d1ecd7b9f3"
+source = "git+https://github.com/momo5502/umi?rev=20c8ded9ea45408c9f6e7f5d9f599114b17b3c84#20c8ded9ea45408c9f6e7f5d9f599114b17b3c84"
 dependencies = [
  "iced-x86",
+ "libc",
  "windows-sys",
 ]
 

@@ -8,6 +8,7 @@
 #include <utils/finally.hpp>
 #include <utils/executable_path.hpp>
 #ifdef _WIN32
+#include <backend_selection.hpp>
 #include <whp_x86_64_emulator.hpp>
 #include <utils/win.hpp>
 #elif defined(__ANDROID__) || defined(__APPLE__)
@@ -147,7 +148,7 @@ namespace sogen::sandbox
                 const std::vector<std::pair<std::string, std::string>>& environment, const network::network_mode network_mode,
                 const bool steam_app_tickets, const bool spoof_gpu_features, const bool elevated, const bool enable_children,
                 const std::optional<display_mode>& max_display_mode, const std::filesystem::path& snapshot_directory,
-                const std::filesystem::path& resume_file, managed_process_connection* managed_connection)
+                const std::filesystem::path& resume_file, const std::string& backend_name, managed_process_connection* managed_connection)
         {
             application_settings app_settings{
                 .application = args.empty() ? std::u8string{} : std::u8string(args[0].begin(), args[0].end()),
@@ -183,6 +184,8 @@ namespace sogen::sandbox
             emulator_settings settings{
                 // The sandbox favours speed over exact timing: read the TSC and KUSER_SHARED_DATA natively instead of
                 // trapping every access (the analyzer keeps interception on).
+                // umi can count instructions, but precision would leave its translated code at every one.
+                .use_instruction_precision = backend_name != "umi",
                 .intercept_rdtsc = false,
                 .intercept_kusd = intercept_kusd,
                 .registry_directory = registry_directory.empty() ? get_current_binary_dir() / "registry" : registry_directory,
@@ -218,6 +221,11 @@ namespace sogen::sandbox
                                                        settings.registry_directory.string()};
                     arguments.emplace_back("--network");
                     arguments.emplace_back(network::to_string(network_mode));
+                    if (!backend_name.empty())
+                    {
+                        arguments.emplace_back("--backend");
+                        arguments.push_back(backend_name);
+                    }
                     if (steam_app_tickets)
                     {
                         arguments.emplace_back("--steam-app-tickets");
@@ -292,7 +300,8 @@ namespace sogen::sandbox
             };
 
 #ifdef _WIN32
-            auto emulator = whp::create_x86_64_emulator(vcpu_count);
+            auto emulator =
+                backend_name == "umi" ? create_x86_64_emulator(backend_type::umi, vcpu_count) : whp::create_x86_64_emulator(vcpu_count);
 #elif (defined(__ANDROID__) || defined(__APPLE__)) && defined(__aarch64__)
             auto emulator = create_x86_64_emulator(backend_type::fex);
 #elif defined(__ANDROID__)
@@ -484,6 +493,10 @@ namespace sogen::sandbox
                 ->capture_default_str()
                 ->type_name("DIR");
             app.add_option("--resume", resume_file, "Continue a saved process")->type_name("FILE");
+            std::string backend_name{};
+#ifdef _WIN32
+            app.add_option("--backend", backend_name, "CPU backend: whp (default) or umi")->check(CLI::IsMember({"whp", "umi"}));
+#endif
             app.add_option("--managed-process-port", managed_process_port)->group("");
             app.add_option("--managed-process-token", managed_process_token)->group("");
 
@@ -562,7 +575,7 @@ namespace sogen::sandbox
                 return run(views, parse_root_mode(root_mode).value(), root_layer, std::move(mounts), directory_mounts, document_mounts,
                            emulation_root, registry_directory, registry_files, environment, network_mode, steam_app_tickets,
                            spoof_gpu_features, elevated, enable_children, parse_display_mode(max_display_mode_name), snapshot_directory,
-                           resume_file, managed_process ? &*managed_process : nullptr);
+                           resume_file, backend_name, managed_process ? &*managed_process : nullptr);
             }
             catch (const std::exception& e)
             {
