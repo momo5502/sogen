@@ -420,6 +420,7 @@ namespace sogen
         void perform_context_switch_work(windows_emulator& win_emu, vcpu_context& vcpu)
         {
             win_emu.apply_pending_guest_event_signals();
+            win_emu.process.dxgk.advance(win_emu);
 
             auto& threads = win_emu.process.threads;
             auto& terminated = win_emu.process.terminated_thread_count;
@@ -3166,6 +3167,7 @@ namespace sogen
             }
         }
 
+        this->process.dxgk.notify_event_signal(this->process, e);
         this->wake_idle_vcpu();
         return signal.was_signaled;
     }
