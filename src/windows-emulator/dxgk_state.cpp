@@ -20,7 +20,7 @@ namespace sogen
             constexpr uint32_t blt = 0x1;
             constexpr uint32_t src_rect_valid = 0x80;
             constexpr uint32_t present_count_valid = 0x1000;
-            constexpr uint32_t redirected_flip = 0x8000;
+
             constexpr uint32_t redirected_blt = 0x10000;
             if (present.source_handle != 0 && !allocation)
             {
@@ -29,8 +29,9 @@ namespace sogen
 
             const auto* win = proc.windows.get(present.window_handle);
             const bool redirected_present =
-                (present.flags & redirected_flip) != 0 || (present.flags & (blt | redirected_blt)) == (blt | redirected_blt);
-            constexpr uint32_t supported_flags = blt | src_rect_valid | present_count_valid | redirected_flip | redirected_blt;
+                (present.flags & d3dkmt_present_redirected_flip) != 0 || (present.flags & (blt | redirected_blt)) == (blt | redirected_blt);
+            constexpr uint32_t supported_flags =
+                blt | src_rect_valid | present_count_valid | d3dkmt_present_redirected_flip | redirected_blt;
             if (!allocation || allocation->surface.pitch == 0 || !win || !win->host_surface_window || !proc.is_surface_root(*win) ||
                 present.destination_handle != 0 || !redirected_present || (present.flags & ~supported_flags) != 0)
             {
@@ -51,36 +52,13 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS present_dxgk_surface(windows_emulator& win_emu, const uint64_t window_handle,
-                                      const dxgk_state::dxgk_allocation& allocation, const RECT& source)
+        void release_present_semaphore(process_context& proc, object_reference& reference)
         {
-            auto& proc = win_emu.process;
-            const auto* win = proc.windows.get(window_handle);
-            const auto& layout = allocation.surface;
-            gdi_bitmap_surface frame{};
-            frame.width = static_cast<uint32_t>(source.right - source.left);
-            frame.height = static_cast<uint32_t>(source.bottom - source.top);
-            const auto row_bytes = static_cast<size_t>(frame.width) * sizeof(uint32_t);
-            if (row_bytes > static_cast<size_t>(std::numeric_limits<int>::max()))
+            if (auto* entry = proc.get_object_as<semaphore>(reference))
             {
-                return STATUS_INVALID_PARAMETER;
+                entry->release(1);
             }
-            frame.pixels.resize(static_cast<size_t>(frame.width) * frame.height);
-            for (uint32_t y = 0; y < frame.height; ++y)
-            {
-                const auto offset =
-                    (static_cast<uint64_t>(source.top) + y) * layout.pitch + static_cast<uint64_t>(source.left) * sizeof(uint32_t);
-                if (!win_emu.memory.try_read_memory(allocation.backing_memory + offset,
-                                                    frame.pixels.data() + static_cast<size_t>(y) * frame.width, row_bytes))
-                {
-                    return STATUS_ACCESS_VIOLATION;
-                }
-            }
-
-            auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(win->handle)];
-            surface = std::move(frame);
-            win_emu.ui().present_surface(win->handle, make_window_surface_desc(surface, win));
-            return STATUS_SUCCESS;
+            proc.release_object(reference);
         }
 
     }
@@ -202,9 +180,14 @@ namespace sogen
 
     bool dxgk_state::can_share(const uint32_t handle) const
     {
-        return this->monitored_fences.find_open(handle) || this->allocations.find_open(handle) ||
-               (handle != 0 &&
-                this->allocations.any_open([handle](const auto& allocation) { return allocation.resource_handle == handle; }));
+        return this->monitored_fences.find_open(handle) || this->allocations.find_open(handle) || this->has_resource(handle);
+    }
+
+    bool dxgk_state::has_resource(const uint32_t resource, const std::optional<uint32_t> device) const
+    {
+        return resource != 0 && this->allocations.any_open([device, resource](const auto& allocation) {
+            return allocation.resource_handle == resource && (!device || *device == allocation.device);
+        });
     }
 
     bool dxgk_state::destroy_paging_queue(windows_emulator& win_emu, const uint32_t handle)
@@ -468,8 +451,10 @@ namespace sogen
         return STATUS_SUCCESS;
     }
 
-    NTSTATUS dxgk_state::present(windows_emulator& win_emu, const uint32_t context_handle, const present_request& request)
+    NTSTATUS dxgk_state::present(windows_emulator& win_emu, const uint32_t context_handle, const present_request& request,
+                                 const handle composition_surface)
     {
+        auto& proc = win_emu.process;
         const auto context = this->contexts.find(context_handle);
         if (context == this->contexts.end() ? !this->has_device(context_handle) : static_cast<bool>(context->second.close_notification))
         {
@@ -478,35 +463,105 @@ namespace sogen
 
         const auto* allocation = this->allocations.find_open(request.source_handle);
         std::optional<RECT> source;
-        const auto status = validate_dxgk_present(win_emu.process, request, allocation, source);
-        if (status != STATUS_SUCCESS || !source)
+        const auto status = validate_dxgk_present(proc, request, allocation, source);
+        if (status != STATUS_SUCCESS)
         {
             return status;
         }
-        if (context == this->contexts.end() || context->second.queue.empty())
+
+        pending_present present{.request = request};
+        if (const auto* surface = proc.composition_surfaces.get(composition_surface);
+            surface && allocation && surface->binding.window == request.window_handle &&
+            std::ranges::find(surface->binding.objects, allocation->resource_handle) != surface->binding.objects.end())
         {
-            return present_dxgk_surface(win_emu, request.window_handle, *allocation, *source);
+            present.present_limit_semaphore = proc.retain_object(surface->binding.present_limit_semaphore).value_or(object_reference{});
         }
 
-        context->second.queue.push_back({.value = request});
+        if (!source || context == this->contexts.end() || context->second.queue.empty())
+        {
+            return execute_present(win_emu, present, allocation, source);
+        }
+
+        context->second.queue.push_back({.value = std::move(present)});
         this->allocations.retain(request.source_handle);
         return STATUS_SUCCESS;
     }
 
-    void dxgk_state::retire_present(windows_emulator& win_emu, const present_request& request)
+    NTSTATUS dxgk_state::execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
+                                         const std::optional<RECT>& source)
     {
+        const auto cleanup = utils::finally([&] { release_present_semaphore(win_emu.process, present.present_limit_semaphore); });
+        if (!source)
+        {
+            return STATUS_SUCCESS;
+        }
+
+        auto& proc = win_emu.process;
+        const auto* win = proc.windows.get(present.request.window_handle);
+        const auto& layout = allocation->surface;
+        gdi_bitmap_surface frame{};
+        frame.width = static_cast<uint32_t>(source->right - source->left);
+        frame.height = static_cast<uint32_t>(source->bottom - source->top);
+        const auto row_bytes = static_cast<size_t>(frame.width) * sizeof(uint32_t);
+        if (row_bytes > static_cast<size_t>(std::numeric_limits<int>::max()))
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+        frame.pixels.resize(static_cast<size_t>(frame.width) * frame.height);
+        for (uint32_t y = 0; y < frame.height; ++y)
+        {
+            const auto offset =
+                (static_cast<uint64_t>(source->top) + y) * layout.pitch + static_cast<uint64_t>(source->left) * sizeof(uint32_t);
+            if (!win_emu.memory.try_read_memory(allocation->backing_memory + offset,
+                                                frame.pixels.data() + static_cast<size_t>(y) * frame.width, row_bytes))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+        }
+
+        auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(win->handle)];
+        surface = std::move(frame);
+        std::function<void()> completion;
+        if (present.present_limit_semaphore)
+        {
+            completion = win_emu.defer_guest_completion([reference = present.present_limit_semaphore](process_context& process) mutable {
+                release_present_semaphore(process, reference);
+            });
+            present.present_limit_semaphore = {};
+        }
+        win_emu.ui().present_surface(win->handle, make_window_surface_desc(surface, win),
+                                     {.vsync = present.request.vsync, .completion = std::move(completion)});
+        return STATUS_SUCCESS;
+    }
+
+    void dxgk_state::retire_present(windows_emulator& win_emu, pending_present& present)
+    {
+        const auto& request = present.request;
         const auto cleanup = utils::finally([&] { this->allocations.release(win_emu.memory, request.source_handle); });
         const auto* allocation = this->allocations.find_queued(request.source_handle);
         std::optional<RECT> source;
         auto status = validate_dxgk_present(win_emu.process, request, allocation, source);
-        if (source)
+        const auto execution_status = execute_present(win_emu, present, allocation, source);
+        if (status == STATUS_SUCCESS)
         {
-            status = present_dxgk_surface(win_emu, request.window_handle, *allocation, *source);
+            status = execution_status;
         }
         if (status != STATUS_SUCCESS)
         {
             win_emu.log.warn("NtGdiDdDDIPresent: Deferred surface update failed with status 0x%08X", status);
         }
+    }
+
+    void dxgk_state::pending_present::serialize(utils::buffer_serializer& buffer) const
+    {
+        buffer.write(this->request);
+        buffer.write(this->present_limit_semaphore);
+    }
+
+    void dxgk_state::pending_present::deserialize(utils::buffer_deserializer& buffer)
+    {
+        buffer.read(this->request);
+        buffer.read(this->present_limit_semaphore);
     }
 
     bool dxgk_state::valid_submission_events(process_context& proc, const submission_events& events) const
@@ -565,7 +620,7 @@ namespace sogen
             buffer.read(this->value.emplace<warp_submission>());
             break;
         case 1:
-            buffer.read(this->value.emplace<present_request>());
+            buffer.read(this->value.emplace<pending_present>());
             break;
         case 2:
             buffer.read(this->value.emplace<uint64_t>());
@@ -635,7 +690,7 @@ namespace sogen
                 }
                 proc.release_object(submission->completion);
             }
-            else if (const auto* present = std::get_if<present_request>(&operation))
+            else if (auto* present = std::get_if<pending_present>(&operation))
             {
                 this->retire_present(win_emu, *present);
             }
@@ -754,9 +809,10 @@ namespace sogen
                 proc.release_object(submission->start);
                 proc.release_object(submission->completion);
             }
-            else if (const auto* present = std::get_if<present_request>(&operation.value))
+            else if (auto* present = std::get_if<pending_present>(&operation.value))
             {
-                this->allocations.release(win_emu.memory, present->source_handle);
+                this->allocations.release(win_emu.memory, present->request.source_handle);
+                release_present_semaphore(proc, present->present_limit_semaphore);
             }
             else if (auto signal = this->gpu_signals.extract(std::get<uint64_t>(operation.value)); !signal.empty())
             {

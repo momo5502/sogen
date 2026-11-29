@@ -757,8 +757,14 @@ namespace sogen::android
         this->host_->on_window_title_changed(window, title);
     }
 
-    void android_ui_backend::present_surface(const hwnd window, const ui_surface_desc& surface)
+    void android_ui_backend::present_surface(const hwnd window, const ui_surface_desc& surface, ui_present_options options)
     {
+        const auto complete = utils::finally([&] {
+            if (options.completion)
+            {
+                options.completion();
+            }
+        });
         if (!surface.pixels || surface.width <= 0 || surface.height <= 0 || surface.stride <= 0)
         {
             return;

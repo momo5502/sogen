@@ -625,6 +625,8 @@ namespace sogen
     static_assert(offsetof(EMU_D3DKMT_SUBMITCOMMAND, pPrivateDriverData) == 0x120);
     static_assert(offsetof(EMU_D3DKMT_SUBMITCOMMAND, HistoryBufferArray) == 0x178);
 
+    inline constexpr uint32_t d3dkmt_present_redirected_flip = 0x8000;
+
     struct EMU_D3DKMT_PRESENT
     {
         UINT32 hContext;
@@ -644,6 +646,41 @@ namespace sogen
         UINT32 Flags;
         UINT32 BroadcastContextCount;
     };
+
+    struct EMU_D3DKMT_FLIP_TOKEN_PREFIX
+    {
+        uint32_t model;
+        uint32_t token_size;
+        uint64_t binding_id;
+        uint64_t fence_value;
+        uint64_t logical_surface;
+        std::array<std::byte, 0x10> context;
+        uint64_t present_limit_semaphore_id;
+        uint32_t flip_interval;
+    };
+
+    struct EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN
+    {
+        EMU_D3DKMT_PRESENT prefix;
+        uint32_t broadcast_contexts[64];
+        uint64_t present_limit_semaphore;
+        EMU_D3DKMT_FLIP_TOKEN_PREFIX token;
+    };
+
+    struct EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE
+    {
+        uint32_t device;
+        uint32_t resource;
+        BOOLEAN is_dwm;
+        uint64_t process;
+        BOOLEAN allow_access;
+    };
+
+    static_assert(offsetof(EMU_D3DKMT_FLIP_TOKEN_PREFIX, present_limit_semaphore_id) == 0x30);
+    static_assert(offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, token) == 0x168);
+    static_assert(sizeof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE) == 0x20);
+    static_assert(offsetof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE, process) == 0x10);
+    static_assert(offsetof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE, allow_access) == 0x18);
 
     static_assert(sizeof(EMU_D3DKMT_PRESENT) == 0x60);
     static_assert(offsetof(EMU_D3DKMT_PRESENT, hWindow) == 0x8);

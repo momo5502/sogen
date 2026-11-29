@@ -1,5 +1,6 @@
 #include "std_include.hpp"
 #include "page_memory.hpp"
+#include <deque>
 
 namespace sogen::syscalls
 {
@@ -12,10 +13,38 @@ namespace sogen::test
 {
     namespace
     {
-        windows_emulator make_emulator()
+        class delayed_present_ui final : public ui_backend
+        {
+          public:
+            void set_event_sink(event_sink /*sink*/) override
+            {
+            }
+
+            void pump_events() override
+            {
+            }
+
+            void present_surface(const hwnd /*window*/, const ui_surface_desc& /*surface*/, ui_present_options options) override
+            {
+                this->presentations.push_back(std::move(options));
+            }
+
+            void complete_present()
+            {
+                ASSERT_FALSE(this->presentations.empty());
+                auto options = std::move(this->presentations.front());
+                this->presentations.pop_front();
+                ASSERT_TRUE(options.completion);
+                options.completion();
+            }
+
+            std::deque<ui_present_options> presentations{};
+        };
+
+        windows_emulator make_emulator(std::unique_ptr<ui_backend> ui = std::make_unique<null_ui_backend>())
         {
             emulator_interfaces interfaces{};
-            interfaces.ui = std::make_unique<null_ui_backend>();
+            interfaces.ui = std::move(ui);
             interfaces.audio = std::make_unique<null_audio_backend>();
             interfaces.console = std::make_unique<null_console_backend>();
             interfaces.socket_factory = network::create_static_socket_factory();
@@ -195,12 +224,12 @@ namespace sogen::test
         auto [window_handle, win] = proc.windows.create(win_emu.memory);
         win.handle = static_cast<hwnd>(window_handle.bits);
         win.host_surface_window = true;
-        constexpr uint32_t redirected_flip = 0x8000;
+
         constexpr uint32_t present_count_valid = 0x1000;
         const dxgk_state::present_request request{
             .window_handle = window_handle.bits,
             .source_handle = allocation,
-            .flags = redirected_flip | present_count_valid,
+            .flags = d3dkmt_present_redirected_flip | present_count_valid,
         };
 
         ASSERT_EQ(STATUS_SUCCESS, dxgk.submit(proc, contexts, dxgk_state::submission_events{.start = start, .completion = finish}));
@@ -220,6 +249,84 @@ namespace sogen::test
         EXPECT_EQ(pixel, surface->second.pixels[0]);
         uint32_t retired{};
         EXPECT_FALSE(win_emu.memory.try_read_memory(backing, &retired, sizeof(retired)));
+    }
+
+    TEST(DxgkSubmissionTest, FlipModelPresentReleasesBoundSemaphoreAfterUiCompletion)
+    {
+        auto ui = std::make_unique<delayed_present_ui>();
+        auto* const present_ui = ui.get();
+        auto win_emu = make_emulator(std::move(ui));
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, device, false);
+        const auto resource = dxgk.create_resource();
+        const auto allocation = dxgk.create_allocation(win_emu.memory, device, resource, 0x1000, {1, 1, 4});
+        ASSERT_NE(0u, allocation);
+
+        semaphore present_limit{};
+        present_limit.max_count = 2;
+        const auto semaphore_handle = proc.semaphores.store(std::move(present_limit));
+        const auto semaphore_reference = proc.reference_of(semaphore_handle);
+
+        proc.user_handles.setup(false);
+        const auto [window_handle, win] = proc.windows.create(win_emu.memory);
+        win.handle = static_cast<hwnd>(window_handle.bits);
+        win.host_surface_window = true;
+
+        composition_surface bound_surface{};
+        bound_surface.binding.window = window_handle.bits;
+        bound_surface.binding.present_limit_semaphore = *proc.retain_object(semaphore_handle);
+        bound_surface.binding.objects.push_back(resource);
+        const auto composition = proc.composition_surfaces.store(std::move(bound_surface));
+
+        constexpr uint32_t present_count_valid = 0x1000;
+        const dxgk_state::present_request request{.window_handle = window_handle.bits,
+                                                  .source_handle = allocation,
+                                                  .vsync = true,
+                                                  .flags = d3dkmt_present_redirected_flip | present_count_valid};
+
+        ASSERT_TRUE(proc.semaphores.erase(semaphore_handle));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request, composition));
+        auto next_request = request;
+        next_request.vsync = false;
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, next_request, composition));
+        ASSERT_EQ(2u, present_ui->presentations.size());
+        EXPECT_EQ(std::optional{true}, present_ui->presentations.front().vsync);
+        proc.composition_surfaces.get(composition)->replace_binding(proc, {});
+        ASSERT_NE(nullptr, proc.get_object_as<semaphore>(semaphore_reference));
+        EXPECT_EQ(0u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
+
+        win_emu.synchronize([&] { win_emu.apply_pending_guest_completions(); });
+        EXPECT_EQ(0u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
+
+        auto observer = *proc.retain_object(semaphore_reference);
+        present_ui->complete_present();
+        EXPECT_EQ(0u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
+        win_emu.synchronize([&] { win_emu.apply_pending_guest_completions(); });
+        EXPECT_EQ(1u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
+        EXPECT_EQ(std::optional{false}, present_ui->presentations.front().vsync);
+        present_ui->complete_present();
+        win_emu.synchronize([&] { win_emu.apply_pending_guest_completions(); });
+        EXPECT_EQ(2u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
+        proc.release_object(observer);
+        EXPECT_EQ(nullptr, proc.get_object_as<semaphore>(semaphore_reference));
+    }
+
+    TEST(DxgkSubmissionTest, SnapshotSettlesInFlightGuestCompletionOnce)
+    {
+        auto win_emu = make_emulator();
+        semaphore limit{};
+        limit.max_count = 2;
+        const auto handle = win_emu.process.semaphores.store(std::move(limit));
+        auto complete = win_emu.defer_guest_completion([handle](process_context& proc) { proc.semaphores.get(handle)->release(1); });
+
+        win_emu.prepare_serialization();
+        EXPECT_EQ(1u, win_emu.process.semaphores.get(handle)->current_count);
+
+        complete();
+        win_emu.synchronize([&] { win_emu.apply_pending_guest_completions(); });
+        EXPECT_EQ(1u, win_emu.process.semaphores.get(handle)->current_count);
     }
 
     TEST(DxgkFenceTest, DestroyingOneDevicePreservesTheOtherDevicesPendingWork)

@@ -350,9 +350,13 @@ namespace sogen
                 }
             }
 
-            void present_surface(const hwnd window, const ui_surface_desc& surface) override
+            void present_surface(const hwnd window, const ui_surface_desc& surface, ui_present_options options) override
             {
                 post_ui_present_surface(window, surface);
+                if (options.completion)
+                {
+                    options.completion();
+                }
             }
 
           private:

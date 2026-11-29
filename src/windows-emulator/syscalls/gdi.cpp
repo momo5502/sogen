@@ -7748,6 +7748,38 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
+        namespace
+        {
+            struct flip_present_info
+            {
+                handle composition_surface{};
+                std::optional<bool> vsync{};
+            };
+
+            flip_present_info read_flip_present_info(const syscall_context& c, const emulator_object<EMU_D3DKMT_PRESENT> desc,
+                                                     const uint32_t flags)
+            {
+                if ((flags & d3dkmt_present_redirected_flip) == 0)
+                {
+                    return {};
+                }
+
+                constexpr uint32_t flip_model = 2;
+                constexpr size_t token_offset = offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, token);
+                const auto token = emulator_object<EMU_D3DKMT_FLIP_TOKEN_PREFIX>{c.emu, desc.value() + token_offset}.try_read();
+                if (!token || token->model != flip_model)
+                {
+                    return {};
+                }
+
+                // NtBindCompositionSurface exposes a single binding with ID zero.
+                return {.composition_surface = token->binding_id == 0 && token->present_limit_semaphore_id != 0
+                                                   ? make_handle(token->logical_surface)
+                                                   : handle{},
+                        .vsync = token->flip_interval != 0};
+            }
+        }
+
         NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, const emulator_object<EMU_D3DKMT_PRESENT> present_desc)
         {
             if (!present_desc)
@@ -7761,15 +7793,18 @@ namespace sogen
                 return STATUS_ACCESS_VIOLATION;
             }
 
+            const auto flip = read_flip_present_info(c, present_desc, present->Flags);
+
             const dxgk_state::present_request request{.window_handle = present->hWindow,
                                                       .source_handle = present->hSource,
                                                       .destination_handle = present->hDestination,
+                                                      .vsync = flip.vsync,
                                                       .flags = present->Flags,
                                                       .source_left = present->SrcRect.left,
                                                       .source_top = present->SrcRect.top,
                                                       .source_right = present->SrcRect.right,
                                                       .source_bottom = present->SrcRect.bottom};
-            const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request);
+            const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request, flip.composition_surface);
             if (status != STATUS_SUCCESS)
             {
                 return status;
@@ -8137,6 +8172,25 @@ namespace sogen
                 params.hSharedPrimary = k_dxgk_shared_primary_handle;
             });
 
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIConfigureSharedResource(const syscall_context& c,
+                                                          const emulator_object<EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE> request)
+        {
+            const auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            if (!c.proc.dxgk.has_device(params->device) || !c.proc.dxgk.has_resource(params->resource, params->device))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            dxgk_info(c, "NtGdiDdDDIConfigureSharedResource: Device=0x%X Resource=0x%X IsDwm=%u Process=0x%llX AllowAccess=%u",
+                      params->device, params->resource, params->is_dwm, params->process, params->allow_access);
             return STATUS_SUCCESS;
         }
 

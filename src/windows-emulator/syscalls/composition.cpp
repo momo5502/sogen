@@ -5,6 +5,12 @@
 namespace sogen
 {
 
+    void composition_surface::replace_binding(process_context& proc, composition_binding replacement)
+    {
+        proc.release_object(this->binding.present_limit_semaphore);
+        this->binding = std::move(replacement);
+    }
+
     namespace syscalls
     {
         namespace
@@ -25,10 +31,12 @@ namespace sogen
 
                 std::array<buffer_desc, 31> buffers{};
                 uint64_t window{};
+                handle present_limit_semaphore{};
             };
 
             static_assert(offsetof(flip_binding_desc, buffer_count) == 0x9C);
             static_assert(offsetof(flip_binding_desc, window) == 0x480);
+            static_assert(offsetof(flip_binding_desc, present_limit_semaphore) == 0x488);
         }
 
         NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, const handle surface_handle, const uint32_t flags,
@@ -63,6 +71,11 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
+            if (desc->present_limit_semaphore.bits != 0 && !c.proc.semaphores.get(desc->present_limit_semaphore))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
             std::vector<uint32_t> objects;
             for (uint32_t i = 0; i < desc->buffer_count; ++i)
             {
@@ -80,8 +93,10 @@ namespace sogen
                 return STATUS_ACCESS_VIOLATION;
             }
 
-            surface->window = desc->window;
-            surface->objects = std::move(objects);
+            surface->replace_binding(
+                c.proc, {.window = desc->window,
+                         .present_limit_semaphore = c.proc.retain_object(desc->present_limit_semaphore).value_or(object_reference{}),
+                         .objects = std::move(objects)});
             return STATUS_SUCCESS;
         }
 
@@ -112,9 +127,30 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            surface->window = 0;
-            surface->objects.clear();
+            surface->replace_binding(c.proc, {});
             return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtNotifyPresentToCompositionSurface(const syscall_context& c, const handle surface_handle,
+                                                            const emulator_pointer /*present_history_token*/)
+        {
+            return c.proc.composition_surfaces.get(surface_handle) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+        }
+
+        NTSTATUS handle_NtQueryCompositionSurfaceStatistics(const syscall_context& c, const handle surface_handle,
+                                                            const emulator_pointer statistics)
+        {
+            if (statistics == 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            constexpr std::array<std::byte, 0x50> empty_statistics{};
+            if (!c.emu.try_write_memory(statistics, empty_statistics.data(), empty_statistics.size()))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            return c.proc.composition_surfaces.get(surface_handle) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
         }
     }
 }

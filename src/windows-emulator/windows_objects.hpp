@@ -192,21 +192,33 @@ namespace sogen
         }
     };
 
-    struct composition_surface : ref_counted_object
+    struct process_context;
+
+    struct composition_binding
     {
         uint64_t window{};
+        object_reference present_limit_semaphore{};
         std::vector<uint32_t> objects{};
+    };
+
+    struct composition_surface : ref_counted_object
+    {
+        composition_binding binding{};
+
+        void replace_binding(process_context& proc, composition_binding replacement);
 
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
-            buffer.write(this->window);
-            buffer.write_vector(this->objects);
+            buffer.write(this->binding.window);
+            buffer.write(this->binding.present_limit_semaphore);
+            buffer.write_vector(this->binding.objects);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
-            buffer.read(this->window);
-            buffer.read_vector(this->objects);
+            buffer.read(this->binding.window);
+            buffer.read(this->binding.present_limit_semaphore);
+            buffer.read_vector(this->binding.objects);
         }
     };
 
