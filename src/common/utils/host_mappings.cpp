@@ -26,7 +26,7 @@ namespace sogen::utils
 
         for (auto line : maps | std::views::split('\n'))
         {
-            const auto dash = std::ranges::find(line, '-');
+            const auto* const dash = std::ranges::find(line, '-');
             if (dash == line.end())
             {
                 continue;
