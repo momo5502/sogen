@@ -19,8 +19,8 @@
 #include <Windows.h>
 #else
 #include <cpuid.h>
-#include <fstream>
 #include <x86intrin.h>
+#include <utils/host_mappings.hpp>
 #endif
 
 using umi_engine = struct umi_engine_;
@@ -57,6 +57,7 @@ extern "C"
     int32_t umi_reserve(const umi_engine*, uint64_t address, uint64_t size);
     void umi_release(const umi_engine*, uint64_t address, uint64_t size);
     bool umi_owns(const umi_engine*, uint64_t address);
+    void umi_owned_ranges(const umi_engine*, uint64_t lo, uint64_t hi, void (*f)(void*, uint64_t, uint64_t), void* user);
     bool umi_read(const umi_engine*, uint64_t address, void* data, size_t size);
     bool umi_write(const umi_engine*, uint64_t address, const void* data, size_t size);
 
@@ -68,6 +69,7 @@ extern "C"
     bool umi_vcpu_is_32bit(umi_vcpu*);
     void umi_vcpu_set_32bit(umi_vcpu*, bool is_32bit);
     void umi_vcpu_set_budget(umi_vcpu*, bool enabled, uint64_t count);
+    void umi_vcpu_set_guest_stack(umi_vcpu*, bool enabled, uint64_t base, uint64_t limit, uint64_t deallocation);
     void umi_vcpu_set_stoppable(umi_vcpu*, bool on);
     umi_stop_handle* umi_vcpu_stop_handle(umi_vcpu*);
     void umi_stop_handle_destroy(umi_stop_handle*);
@@ -125,7 +127,7 @@ namespace sogen::umi
 
         constexpr uint16_t selector_code32 = 0x23;
         constexpr uint16_t selector_code64 = 0x33;
-        constexpr size_t page_size = 0x1000;
+        [[maybe_unused]] constexpr size_t page_size = 0x1000;
         constexpr uint64_t dr6_single_step = 1ULL << 14;
 
         // The guest's KUSER_SHARED_DATA address holds the host's own, which this process cannot replace. The guest reads
@@ -519,6 +521,23 @@ namespace sogen::umi
         };
 
         const umi_engine* engine() const;
+
+        // Windows checks a faulting thread's stack pointer against its TEB's stack bounds while it dispatches the
+        // exception, and guest faults are taken on the guest's stack: give the host thread the bounds of the guest
+        // memory around it while the guest runs.
+        void publish_guest_stack()
+        {
+#ifdef _WIN32
+            std::pair<uint64_t, uint64_t> stack{};
+            const auto rsp = this->state().gpr[4];
+            umi_owned_ranges(
+                this->engine(), rsp, rsp + 1,
+                [](void* user, const uint64_t lo, const uint64_t hi) { *static_cast<std::pair<uint64_t, uint64_t>*>(user) = {lo, hi}; },
+                &stack);
+            umi_vcpu_set_guest_stack(this->vcpu_, stack.second > stack.first, stack.second, stack.first, stack.first);
+#endif
+        }
+
         const hook_list& hooks_of(hook_record::kind type) const;
         void apply_hooks();
 
@@ -1700,38 +1719,38 @@ namespace sogen::umi
                 address = region_end;
             }
 #else
-            std::ifstream maps("/proc/self/maps");
-            if (!maps)
+            const auto mappings = utils::read_host_mappings(start, end);
+            if (mappings.empty())
             {
-                throw std::runtime_error("The umi backend needs /proc/self/maps to find the host's mappings");
+                return ranges;
             }
 
-            std::string line{};
-            while (std::getline(maps, line))
+            std::vector<std::pair<uint64_t, uint64_t>> owned{};
+            umi_owned_ranges(
+                this->engine_, mappings.front().start, mappings.back().end,
+                [](void* user, const uint64_t lo, const uint64_t hi) {
+                    static_cast<std::vector<std::pair<uint64_t, uint64_t>>*>(user)->emplace_back(lo, hi);
+                },
+                &owned);
+
+            // The kernel merges adjacent mappings, so a mapping can hold host and guest memory: emit what of it lies
+            // outside the engine's own ranges.
+            auto next_owned = owned.begin();
+            for (const auto& mapping : mappings)
             {
-                uint64_t base{};
-                uint64_t region_end{};
-                if (sscanf(line.c_str(), "%" SCNx64 "-%" SCNx64, &base, &region_end) != 2)
+                auto position = mapping.start;
+                while (next_owned != owned.end() && next_owned->second <= position)
                 {
-                    continue;
+                    ++next_owned;
                 }
 
-                if (region_end <= start)
+                for (auto range = next_owned; range != owned.end() && range->first < mapping.end; ++range)
                 {
-                    continue;
+                    this->add_host_range(ranges, position, std::max(position, range->first), start, end);
+                    position = std::max(position, range->second);
                 }
 
-                if (base >= end)
-                {
-                    break;
-                }
-
-                // A VMA can span host and guest pages that the kernel merged: classify page by page.
-                for (auto page = std::max(base, start & ~static_cast<uint64_t>(page_size - 1)); page < std::min(region_end, end);
-                     page += page_size)
-                {
-                    this->add_host_range(ranges, page, page + page_size, start, end);
-                }
+                this->add_host_range(ranges, position, mapping.end, start, end);
             }
 #endif
             return ranges;
@@ -1822,6 +1841,7 @@ namespace sogen::umi
     void umi_cpu::start(const size_t count)
     {
         umi_vcpu_set_budget(this->vcpu_, count != 0, count);
+        this->publish_guest_stack();
         this->run_thread_ = std::this_thread::get_id();
         this->stop_requested_ = false;
         this->remote_stop_ = false;

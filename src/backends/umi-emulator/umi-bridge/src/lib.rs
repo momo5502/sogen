@@ -120,6 +120,21 @@ pub unsafe extern "C" fn umi_owns(e: *const UmiEngine, address: u64) -> bool {
     unsafe { engine(e) }.owns(address)
 }
 
+/// Calls `f(user, start, end)` for each host range the engine holds for guest memory that overlaps `[lo, hi)`,
+/// merged and in address order.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_owned_ranges(
+    e: *const UmiEngine,
+    lo: u64,
+    hi: u64,
+    f: extern "C" fn(*mut core::ffi::c_void, u64, u64),
+    user: *mut core::ffi::c_void,
+) {
+    for (start, end) in unsafe { engine(e) }.owned_ranges(lo, hi) {
+        f(user, start, end);
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umi_read(e: *const UmiEngine, address: u64, data: *mut u8, size: usize) -> bool {
     if size == 0 {
@@ -181,6 +196,12 @@ pub unsafe extern "C" fn umi_vcpu_is_32bit(v: *mut Vcpu) -> bool {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umi_vcpu_set_32bit(v: *mut Vcpu, is_32bit: bool) {
     unsafe { vcpu(v) }.set_mode(if is_32bit { Mode::X86 } else { Mode::X64 });
+}
+
+/// The guest stack's bounds for the host's per-thread stack checks (base, limit, deallocation base), or none.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_vcpu_set_guest_stack(v: *mut Vcpu, enabled: bool, base: u64, limit: u64, deallocation: u64) {
+    unsafe { vcpu(v) }.set_guest_stack(enabled.then_some((base, limit, deallocation)));
 }
 
 #[unsafe(no_mangle)]

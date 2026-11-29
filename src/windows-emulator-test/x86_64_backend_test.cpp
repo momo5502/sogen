@@ -49,6 +49,7 @@ namespace sogen::test
             const uint64_t code_address = base_address + 0x10000;
             const uint64_t data_address = base_address + 0x20000;
             const uint64_t stack_address = base_address + 0x30000;
+            static constexpr uint64_t stack_size = 0x10000;
             const uint64_t read_only_address = base_address + 0x40000;
             const uint64_t no_execute_address = base_address + 0x50000;
             const uint64_t unmapped_address = base_address + 0x60000;
@@ -57,9 +58,11 @@ namespace sogen::test
             {
                 ASSERT_TRUE(memory.allocate_memory(code_address, 0x1000, memory_permission::read_exec));
                 ASSERT_TRUE(memory.allocate_memory(data_address, 0x1000, memory_permission::read_write));
-                ASSERT_TRUE(memory.allocate_memory(stack_address, 0x1000, memory_permission::read_write));
+                // Backends that run the guest on the host CPU take its faults on its stack, with the host's whole
+                // extended state (several KiB with AVX-512).
+                ASSERT_TRUE(memory.allocate_memory(stack_address, stack_size, memory_permission::read_write));
                 machine->reg(x86_register::rip, code_address);
-                machine->reg(x86_register::rsp, stack_address + 0xFF0);
+                machine->reg(x86_register::rsp, stack_address + stack_size - 0x10);
             }
 
             template <size_t N>
