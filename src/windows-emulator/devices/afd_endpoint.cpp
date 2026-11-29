@@ -592,13 +592,78 @@ namespace sogen
                 return true;
             }
 
-            // Like AfdCleanupCore: the polls watching this socket complete with AFD_POLL_LOCAL_CLOSE before the requests
-            // still pending are cancelled.
+            // Like AfdCleanupCore: every poll watching this socket, whichever socket it was issued on, completes with
+            // AFD_POLL_LOCAL_CLOSE (AfdIndicatePollEvent) before the requests still pending on this one are cancelled.
             void cleanup(windows_emulator& win_emu) override
             {
-                this->s_.reset();
-                this->work_pending_polls(win_emu);
+                std::optional<object_reference> self{};
+                for (auto& [index, device] : win_emu.process.devices)
+                {
+                    if (device.template get_internal_device<afd_endpoint>() == this)
+                    {
+                        self = object_reference{.type = handle_types::device, .index = index};
+                    }
+                }
+
+                if (self)
+                {
+                    for (auto& [index, device] : win_emu.process.devices)
+                    {
+                        if (auto* endpoint = device.template get_internal_device<afd_endpoint>())
+                        {
+                            endpoint->complete_polls_watching(win_emu, *self);
+                        }
+                    }
+                }
+
                 this->cancel_io(win_emu, 0);
+            }
+
+            void complete_polls_watching(windows_emulator& win_emu, const object_reference& closed)
+            {
+                const auto is_closed = [&](const object_reference& socket) {
+                    return socket.type == closed.type && socket.index == closed.index;
+                };
+
+                for (auto it = this->pending_polls_.begin(); it != this->pending_polls_.end();)
+                {
+                    if (std::ranges::none_of(it->polled_sockets, is_closed))
+                    {
+                        ++it;
+                        continue;
+                    }
+
+                    constexpr auto info_size = offsetof(AFD_POLL_INFO<Traits>, Handles);
+                    const auto& c = it->context;
+                    const emulator_object<AFD_POLL_HANDLE_INFO<Traits>> handle_info_obj{win_emu.emu(), c.input_buffer + info_size};
+                    ULONG reported = 0;
+                    for (size_t index = 0; index < it->polled_sockets.size(); ++index)
+                    {
+                        if (!is_closed(it->polled_sockets[index]))
+                        {
+                            continue;
+                        }
+
+                        auto entry = handle_info_obj.read(index);
+                        entry.PollEvents = AFD_POLL_LOCAL_CLOSE;
+                        entry.Status = STATUS_SUCCESS;
+                        handle_info_obj.write(entry, reported++);
+                    }
+
+                    const emulator_object<AFD_POLL_INFO<Traits>> info_obj{win_emu.emu(), c.input_buffer};
+                    info_obj.access([&](AFD_POLL_INFO<Traits>& info) { info.NumberOfHandles = reported; });
+                    if (c.io_status_block)
+                    {
+                        status_block block{};
+                        block.Information = info_size + (sizeof(AFD_POLL_HANDLE_INFO<Traits>) * reported);
+                        c.io_status_block.write(block);
+                    }
+
+                    this->complete_io(win_emu, c, STATUS_SUCCESS);
+                    io_completion_wait::release_reference(win_emu.process, it->retained_event);
+                    io_completion_wait::release_reference(win_emu.process, it->retained_completion_port);
+                    it = this->pending_polls_.erase(it);
+                }
             }
 
             void release_references(process_context& process) override

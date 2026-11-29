@@ -186,7 +186,6 @@ namespace sogen
             return false;
         }
 
-        // The cleanup when the file's last handle closes.
         virtual void cleanup(windows_emulator& win_emu)
         {
             this->cancel_io(win_emu, 0);

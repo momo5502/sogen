@@ -3,6 +3,8 @@
 #include <devices/afd_types.hpp>
 #include <network/tcp_client_socket.hpp>
 
+#include <set>
+
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtClose(const syscall_context& c, handle h);
@@ -618,70 +620,85 @@ namespace sogen::test
         EXPECT_EQ(0, memcmp(received.data(), request.data(), request.size()));
     }
 
-    // A socket bound to a completion port, with a receive and a poll pending on it and a poll on another socket watching it,
-    // closed through a duplicate of its handle and then its own. Nothing completes until the last handle goes. Then the polls
-    // watching it report AFD_POLL_LOCAL_CLOSE and the receive is cancelled, each completing once, through the port.
-    TEST_F(AfdConnectTest, ClosingTheSocketsLastHandleCompletesWhatIsPendingOnIt)
+    TEST_F(AfdConnectTest, ClosingASocketsLastHandleCompletesThePollsWatchingItBeforeCancellingItsOwnRequests)
     {
-        ASSERT_EQ(STATUS_SUCCESS, this->bind());
-        ASSERT_EQ(STATUS_SUCCESS, this->super_connect(loopback(listener_port)));
-        network::address peer{};
-        const auto accepted = this->listener->accept(peer);
-        ASSERT_NE(accepted, nullptr);
-        const auto closing = this->endpoint;
-        this->open_endpoint();
-        const auto watcher = this->endpoint;
-        this->endpoint = closing;
-
         const syscall_context c{
             .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
-        constexpr uint64_t key = 0x5150;
         const auto port = this->emu->process.io_completions.store(io_completion{});
-        this->emu->memory.write_memory(this->storage + output_offset, port);
-        this->emu->memory.write_memory(this->storage + output_offset + 8, key);
-        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationFile(c, closing, this->status_block(), this->storage + output_offset, 16,
-                                                                        FileCompletionInformation));
+        const auto connect = [&](const uint64_t key) {
+            EXPECT_EQ(STATUS_SUCCESS, this->bind());
+            EXPECT_EQ(STATUS_SUCCESS, this->super_connect(loopback(listener_port)));
+            network::address peer{};
+            auto accepted = this->listener->accept(peer);
+            EXPECT_NE(accepted, nullptr);
+            this->emu->memory.write_memory(this->storage + output_offset, port);
+            this->emu->memory.write_memory(this->storage + output_offset + 8, key);
+            EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationFile(c, this->endpoint, this->status_block(),
+                                                                            this->storage + output_offset, 16, FileCompletionInformation));
+            return accepted;
+        };
+        constexpr uint64_t closing_key = 0x5150;
+        constexpr uint64_t watcher_key = 0x5151;
+        const auto closing_peer = connect(closing_key);
+        const auto closing = this->endpoint;
+        this->open_endpoint();
+        const auto watcher_peer = connect(watcher_key);
+        const auto watcher = this->endpoint;
+        this->endpoint = closing;
+        ASSERT_NE(closing_peer, nullptr);
+        ASSERT_NE(watcher_peer, nullptr);
 
-        constexpr uint64_t receive_status_offset = 0x900;
-        constexpr uint64_t poll_offset = 0x980;
-        constexpr uint64_t poll_status_offset = 0x9E0;
-        constexpr uint64_t watcher_poll_offset = 0xA00;
-        constexpr uint64_t watcher_status_offset = 0xA60;
         constexpr NTSTATUS not_completed = static_cast<NTSTATUS>(0xC0DE0000);
-        constexpr uint64_t receive_context = 0xA0;
-        constexpr uint64_t poll_context = 0xA1;
         const auto request = [&](const handle on, const uint64_t apc_context, const uint64_t status, const ULONG code, const uint64_t input,
                                  const ULONG input_length, const uint64_t output, const ULONG output_length) {
             this->emu->memory.write_memory(this->storage + status, not_completed);
             return syscalls::handle_NtDeviceIoControlFile(c, on, {}, 0, apc_context, {this->emu->memory, this->storage + status}, code,
                                                           input, input_length, output, output_length);
         };
-        const auto poll_for_receive = [&](const handle on, const uint64_t apc_context, const uint64_t offset, const uint64_t status) {
+        const auto poll_for_receive = [&](const handle on, const handle target, const uint64_t apc_context, const uint64_t offset,
+                                          const uint64_t status) {
             AFD_POLL_INFO<EmulatorTraits<Emu64>> poll{};
             poll.Timeout.QuadPart = std::numeric_limits<LONGLONG>::max();
             poll.NumberOfHandles = 1;
-            poll.Handles[0].Handle = closing.bits;
+            poll.Handles[0].Handle = target.bits;
             poll.Handles[0].PollEvents = AFD_POLL_RECEIVE;
             this->emu->memory.write_memory(this->storage + offset, &poll, sizeof(poll));
             return request(on, apc_context, status, ioctl_afd_poll, this->storage + offset, sizeof(poll), this->storage + offset,
                            sizeof(poll));
         };
 
+        // On the closing socket: a receive, a poll watching it and a poll watching the other socket. On the other socket: a
+        // poll watching the closing one.
+        constexpr uint64_t receive_status = 0x900;
+        constexpr uint64_t own_poll = 0x980;
+        constexpr uint64_t own_poll_status = 0x9E0;
+        constexpr uint64_t other_poll = 0xA00;
+        constexpr uint64_t other_poll_status = 0xA60;
+        constexpr uint64_t watcher_poll = 0xA80;
+        constexpr uint64_t watcher_poll_status = 0xAE0;
+        constexpr uint64_t receive_context = 0xA0;
+        constexpr uint64_t own_poll_context = 0xA1;
+        constexpr uint64_t other_poll_context = 0xA2;
+        constexpr uint64_t watcher_poll_context = 0xA3;
         this->write_receive_descriptor(data_offset);
         const auto receive_length = this->write_receive_info(input_offset);
-        ASSERT_EQ(STATUS_PENDING, request(closing, receive_context, receive_status_offset, ioctl_afd_receive, this->storage + input_offset,
-                                          receive_length, 0, 0));
-        ASSERT_EQ(STATUS_PENDING, poll_for_receive(closing, poll_context, poll_offset, poll_status_offset));
-        ASSERT_EQ(STATUS_PENDING, poll_for_receive(watcher, 0, watcher_poll_offset, watcher_status_offset));
+        ASSERT_EQ(STATUS_PENDING,
+                  request(closing, receive_context, receive_status, ioctl_afd_receive, this->storage + input_offset, receive_length, 0, 0));
+        ASSERT_EQ(STATUS_PENDING, poll_for_receive(closing, closing, own_poll_context, own_poll, own_poll_status));
+        ASSERT_EQ(STATUS_PENDING, poll_for_receive(closing, watcher, other_poll_context, other_poll, other_poll_status));
+        ASSERT_EQ(STATUS_PENDING, poll_for_receive(watcher, closing, watcher_poll_context, watcher_poll, watcher_poll_status));
 
-        const auto packets = [&] {
-            std::map<uint64_t, io_completion_message> by_context{};
+        // The other socket becomes readable, which the poll watching it must not report: it is the closing socket's request.
+        constexpr std::string_view data = "SOGEN";
+        ASSERT_EQ(static_cast<sent_size>(data.size()), watcher_peer->send(std::as_bytes(std::span{data})));
+
+        const auto next_packet = [&]() -> std::optional<io_completion_message> {
             io_completion_message message{};
-            while (this->emu->process.io_completions.get(port)->dequeue(message))
+            if (!this->emu->process.io_completions.get(port)->dequeue(message))
             {
-                EXPECT_TRUE(by_context.emplace(message.apc_context, message).second) << "completed twice: " << message.apc_context;
+                return std::nullopt;
             }
-            return by_context;
+            return message;
         };
         const auto status = [&](const uint64_t offset) { return this->emu->memory.read_memory<NTSTATUS>(this->storage + offset); };
         const auto reported_close = [&](const uint64_t offset) {
@@ -693,28 +710,44 @@ namespace sogen::test
         const emulator_object<handle> duplicate{this->emu->memory, this->storage + output_offset};
         ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDuplicateObject(c, CURRENT_PROCESS, closing, CURRENT_PROCESS, duplicate, 0, 0, 0x2));
         ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, closing));
-        this->emu->process.devices.get(watcher)->work(*this->emu);
-        EXPECT_TRUE(packets().empty());
-        for (const auto offset : {receive_status_offset, poll_status_offset, watcher_status_offset})
+        EXPECT_FALSE(next_packet());
+        for (const auto offset : {receive_status, own_poll_status, other_poll_status, watcher_poll_status})
         {
             EXPECT_TRUE(status(offset) == not_completed || status(offset) == STATUS_PENDING) << std::hex << status(offset);
         }
 
         ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, duplicate.read()));
-        this->emu->process.devices.get(watcher)->work(*this->emu);
-        const auto completed = packets();
-        ASSERT_EQ(2u, completed.size());
-        ASSERT_TRUE(completed.contains(receive_context));
-        ASSERT_TRUE(completed.contains(poll_context));
-        EXPECT_EQ(key, completed.at(receive_context).key_context);
-        EXPECT_EQ(key, completed.at(poll_context).key_context);
-        EXPECT_EQ(STATUS_CANCELLED, completed.at(receive_context).io_status_block.Status);
-        EXPECT_EQ(STATUS_SUCCESS, completed.at(poll_context).io_status_block.Status);
-        EXPECT_EQ(STATUS_CANCELLED, status(receive_status_offset));
-        EXPECT_EQ(STATUS_SUCCESS, status(poll_status_offset));
-        EXPECT_TRUE(reported_close(poll_offset));
-        EXPECT_EQ(STATUS_SUCCESS, status(watcher_status_offset));
-        EXPECT_TRUE(reported_close(watcher_poll_offset));
+        std::vector<io_completion_message> completed{};
+        while (auto packet = next_packet())
+        {
+            completed.push_back(*packet);
+        }
+        ASSERT_EQ(4u, completed.size());
+
+        // The polls watching the closed socket first, in either order, then the closed socket's own requests.
+        const auto contexts = [&](const size_t first, const size_t count) {
+            std::set<uint64_t> out{};
+            for (size_t i = first; i < first + count; ++i)
+            {
+                out.insert(completed[i].apc_context);
+            }
+            return out;
+        };
+        EXPECT_EQ((std::set<uint64_t>{own_poll_context, watcher_poll_context}), contexts(0, 2));
+        EXPECT_EQ((std::set<uint64_t>{receive_context, other_poll_context}), contexts(2, 2));
+        for (const auto& packet : completed)
+        {
+            SCOPED_TRACE(packet.apc_context);
+            const bool reports_close = packet.apc_context == own_poll_context || packet.apc_context == watcher_poll_context;
+            EXPECT_EQ(packet.apc_context == watcher_poll_context ? watcher_key : closing_key, packet.key_context);
+            EXPECT_EQ(reports_close ? STATUS_SUCCESS : STATUS_CANCELLED, packet.io_status_block.Status);
+        }
+        EXPECT_TRUE(reported_close(own_poll));
+        EXPECT_TRUE(reported_close(watcher_poll));
+        EXPECT_EQ(STATUS_SUCCESS, status(own_poll_status));
+        EXPECT_EQ(STATUS_SUCCESS, status(watcher_poll_status));
+        EXPECT_EQ(STATUS_CANCELLED, status(receive_status));
+        EXPECT_EQ(STATUS_CANCELLED, status(other_poll_status));
     }
 
     TEST_F(AfdConnectTest, PendedReceiveFillsTheBuffersItWasGiven)
