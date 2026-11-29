@@ -323,6 +323,38 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            if (info_class == FileStorageReserveIdInformation)
+            {
+                if (length < sizeof(FILE_STORAGE_RESERVE_ID_INFORMATION))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                if (!(f->access_mask & (FILE_WRITE_ATTRIBUTES | GENERIC_WRITE | GENERIC_ALL)))
+                {
+                    return STATUS_ACCESS_DENIED;
+                }
+
+                const auto info = emulator_object<FILE_STORAGE_RESERVE_ID_INFORMATION>{c.emu, file_information}.try_read();
+                if (!info)
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                if (info->StorageReserveId >= StorageReserveIdMax)
+                {
+                    constexpr NTSTATUS storage_reserve_id_invalid{0xC00004AD};
+                    return storage_reserve_id_invalid;
+                }
+
+                if (io_status_block && !io_status_block.try_write({}))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                return STATUS_SUCCESS;
+            }
+
             if (info_class == FileRenameInformation)
             {
                 if (length < sizeof(FILE_RENAME_INFORMATION))
@@ -994,6 +1026,17 @@ namespace sogen
 
                 c.emu.write_memory(file_information, FILE_CASE_SENSITIVE_INFORMATION{});
                 return ret(STATUS_SUCCESS, required_length);
+            }
+
+            if (info_class == FileStorageReserveIdInformation)
+            {
+                if (!(f->access_mask & (FILE_READ_ATTRIBUTES | GENERIC_READ | GENERIC_ALL)))
+                {
+                    return ret(STATUS_ACCESS_DENIED);
+                }
+
+                const FILE_STORAGE_RESERVE_ID_INFORMATION info{StorageReserveIdNone};
+                return write_information(file_information, &info, sizeof(info));
             }
 
             if (info_class == FileCompressionInformation)

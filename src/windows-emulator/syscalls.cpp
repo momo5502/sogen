@@ -1092,6 +1092,12 @@ namespace sogen
         NTSTATUS handle_NtGdiDdDDICloseAdapter();
         NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query_adapter);
         NTSTATUS handle_NtGdiDdDDICreateDevice(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATEDEVICE> device_desc);
+        NTSTATUS handle_NtGdiDdDDISetQueuedLimit(const syscall_context& c, emulator_pointer request);
+        NTSTATUS handle_NtGdiDdDDISetContextInProcessSchedulingPriority(const syscall_context& c, emulator_pointer request);
+        NTSTATUS handle_NtGdiDdDDIMakeResident(const syscall_context& c, emulator_pointer request);
+        NTSTATUS handle_NtGdiDdDDIShareObjects(const syscall_context& c, uint32_t object_count, emulator_pointer object_handles,
+                                               emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                               ACCESS_MASK desired_access, emulator_object<handle> shared_handle);
         NTSTATUS handle_NtGdiDdDDICreatePagingQueue(const syscall_context& c,
                                                     emulator_object<EMU_D3DKMT_CREATEPAGINGQUEUE> paging_queue_desc);
         NTSTATUS handle_NtGdiDdDDIDestroyPagingQueue(const syscall_context& c, emulator_object<UINT32> paging_queue_handle);
@@ -1143,7 +1149,12 @@ namespace sogen
             const syscall_context& c, emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU> signal_desc);
 
         // syscalls/composition.cpp:
-        NTSTATUS handle_NtUnBindCompositionSurface();
+        NTSTATUS handle_NtCreateCompositionSurfaceHandle(const syscall_context& c,
+                                                         emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                                         ACCESS_MASK desired_access, emulator_object<handle> surface_handle);
+        NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
+                                                 uint8_t bind_flags, emulator_pointer binding_version, emulator_pointer binding_desc);
+        NTSTATUS handle_NtUnBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags);
 
         // syscalls/trace.cpp:
         NTSTATUS handle_NtTraceControl(const syscall_context& c, ULONG function_code, uint64_t input_buffer, ULONG input_buffer_length,
@@ -2391,6 +2402,10 @@ namespace sogen
         add_handler(NtGdiDdDDICloseAdapter);
         add_handler(NtGdiDdDDIQueryAdapterInfo);
         add_handler(NtGdiDdDDICreateDevice);
+        add_handler(NtGdiDdDDISetQueuedLimit);
+        add_handler(NtGdiDdDDISetContextInProcessSchedulingPriority);
+        add_handler(NtGdiDdDDIMakeResident);
+        add_handler(NtGdiDdDDIShareObjects);
         add_handler(NtGdiDdDDICreatePagingQueue);
         add_handler(NtGdiDdDDIDestroyPagingQueue);
         add_handler(NtGdiDdDDICreateContextVirtual);
@@ -2431,6 +2446,8 @@ namespace sogen
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromGpu);
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromGpu2);
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromCpu);
+        add_handler(NtCreateCompositionSurfaceHandle);
+        add_handler(NtBindCompositionSurface);
         add_handler(NtUnBindCompositionSurface);
         add_handler(NtGdiSelectFont);
         add_handler(NtGdiFillRgn);
