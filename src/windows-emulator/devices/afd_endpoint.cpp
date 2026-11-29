@@ -592,6 +592,15 @@ namespace sogen
                 return true;
             }
 
+            // Like AfdCleanupCore: the polls watching this socket complete with AFD_POLL_LOCAL_CLOSE before the requests
+            // still pending are cancelled.
+            void cleanup(windows_emulator& win_emu) override
+            {
+                this->s_.reset();
+                this->work_pending_polls(win_emu);
+                this->cancel_io(win_emu, 0);
+            }
+
             void release_references(process_context& process) override
             {
                 io_completion_wait::release_reference(process, this->retained_event_);
@@ -1806,7 +1815,7 @@ namespace sogen
                 {
                     if (!endpoints[index])
                     {
-                        afd_events[index] = handles[index].PollEvents & AFD_POLL_LOCAL_CLOSE;
+                        afd_events[index] = AFD_POLL_LOCAL_CLOSE;
                     }
                 }
 

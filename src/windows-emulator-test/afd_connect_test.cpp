@@ -255,6 +255,30 @@ namespace sogen::test
                     u"Afd\\Endpoint", *this->emu, {.buffer = this->storage + creation_offset, .length = sizeof(creation)}});
             }
 
+            // WSABUF: len, then the buffer pointer at 8.
+            void write_receive_descriptor(const uint64_t buffer_offset) const
+            {
+                std::array<std::byte, 16> wsabuf{};
+                memcpy(wsabuf.data(), &receive_buffer_length, sizeof(receive_buffer_length));
+                const auto buffer = this->storage + buffer_offset;
+                memcpy(wsabuf.data() + 8, &buffer, sizeof(buffer));
+                this->emu->memory.write_memory(this->storage + descriptors_offset, wsabuf.data(), wsabuf.size());
+            }
+
+            // AFD_RECV_INFO: the WSABUF array, its count and the AFD and TDI flags.
+            ULONG write_receive_info(const uint64_t request_offset) const
+            {
+                std::array<std::byte, 24> info{};
+                const auto descriptors = this->storage + descriptors_offset;
+                constexpr ULONG count = 1;
+                constexpr ULONG tdi_receive_normal = 0x20;
+                memcpy(info.data(), &descriptors, sizeof(descriptors));
+                memcpy(info.data() + 8, &count, sizeof(count));
+                memcpy(info.data() + 16, &tdi_receive_normal, sizeof(tdi_receive_normal));
+                this->emu->memory.write_memory(this->storage + request_offset, info.data(), info.size());
+                return static_cast<ULONG>(info.size());
+            }
+
             emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> status_block() const
             {
                 return {this->emu->memory, this->storage + status_offset};
@@ -339,6 +363,8 @@ namespace sogen::test
                 return this->listener->accept(peer) != nullptr;
             }
 
+            static constexpr uint64_t descriptors_offset = 0x600;
+            static constexpr ULONG receive_buffer_length = 16;
             static constexpr uint64_t creation_offset = 0x000;
             static constexpr uint64_t status_offset = 0x100;
             static constexpr uint64_t input_offset = 0x200;
@@ -592,16 +618,20 @@ namespace sogen::test
         EXPECT_EQ(0, memcmp(received.data(), request.data(), request.size()));
     }
 
-    // A socket bound to a completion port, with a receive and a poll pending on it, closed through a duplicate of its handle
-    // and then its own: the requests stay pending until the last handle goes, then complete cancelled, once each, through
-    // the port.
-    TEST_F(AfdConnectTest, ClosingTheSocketsLastHandleCancelsItsPendingRequestsThroughItsPort)
+    // A socket bound to a completion port, with a receive and a poll pending on it and a poll on another socket watching it,
+    // closed through a duplicate of its handle and then its own. Nothing completes until the last handle goes. Then the polls
+    // watching it report AFD_POLL_LOCAL_CLOSE and the receive is cancelled, each completing once, through the port.
+    TEST_F(AfdConnectTest, ClosingTheSocketsLastHandleCompletesWhatIsPendingOnIt)
     {
         ASSERT_EQ(STATUS_SUCCESS, this->bind());
         ASSERT_EQ(STATUS_SUCCESS, this->super_connect(loopback(listener_port)));
         network::address peer{};
         const auto accepted = this->listener->accept(peer);
         ASSERT_NE(accepted, nullptr);
+        const auto closing = this->endpoint;
+        this->open_endpoint();
+        const auto watcher = this->endpoint;
+        this->endpoint = closing;
 
         const syscall_context c{
             .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
@@ -609,48 +639,40 @@ namespace sogen::test
         const auto port = this->emu->process.io_completions.store(io_completion{});
         this->emu->memory.write_memory(this->storage + output_offset, port);
         this->emu->memory.write_memory(this->storage + output_offset + 8, key);
-        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationFile(c, this->endpoint, this->status_block(),
-                                                                        this->storage + output_offset, 16, FileCompletionInformation));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationFile(c, closing, this->status_block(), this->storage + output_offset, 16,
+                                                                        FileCompletionInformation));
 
         constexpr uint64_t receive_status_offset = 0x900;
         constexpr uint64_t poll_offset = 0x980;
         constexpr uint64_t poll_status_offset = 0x9E0;
+        constexpr uint64_t watcher_poll_offset = 0xA00;
+        constexpr uint64_t watcher_status_offset = 0xA60;
+        constexpr NTSTATUS not_completed = static_cast<NTSTATUS>(0xC0DE0000);
         constexpr uint64_t receive_context = 0xA0;
         constexpr uint64_t poll_context = 0xA1;
-        const auto request = [&](const uint64_t apc_context, const uint64_t status, const ULONG code, const uint64_t input,
+        const auto request = [&](const handle on, const uint64_t apc_context, const uint64_t status, const ULONG code, const uint64_t input,
                                  const ULONG input_length, const uint64_t output, const ULONG output_length) {
-            return syscalls::handle_NtDeviceIoControlFile(c, this->endpoint, {}, 0, apc_context,
-                                                          {this->emu->memory, this->storage + status}, code, input, input_length, output,
-                                                          output_length);
+            this->emu->memory.write_memory(this->storage + status, not_completed);
+            return syscalls::handle_NtDeviceIoControlFile(c, on, {}, 0, apc_context, {this->emu->memory, this->storage + status}, code,
+                                                          input, input_length, output, output_length);
+        };
+        const auto poll_for_receive = [&](const handle on, const uint64_t apc_context, const uint64_t offset, const uint64_t status) {
+            AFD_POLL_INFO<EmulatorTraits<Emu64>> poll{};
+            poll.Timeout.QuadPart = std::numeric_limits<LONGLONG>::max();
+            poll.NumberOfHandles = 1;
+            poll.Handles[0].Handle = closing.bits;
+            poll.Handles[0].PollEvents = AFD_POLL_RECEIVE;
+            this->emu->memory.write_memory(this->storage + offset, &poll, sizeof(poll));
+            return request(on, apc_context, status, ioctl_afd_poll, this->storage + offset, sizeof(poll), this->storage + offset,
+                           sizeof(poll));
         };
 
-        // WSABUF: len, then the buffer pointer at 8. AFD_RECV_INFO: the WSABUF array, its count and the AFD and TDI flags.
-        constexpr uint64_t descriptors_offset = 0x600;
-        constexpr ULONG buffer_length = 16;
-        std::array<std::byte, 16> wsabuf{};
-        memcpy(wsabuf.data(), &buffer_length, sizeof(buffer_length));
-        const auto buffer = this->storage + data_offset;
-        memcpy(wsabuf.data() + 8, &buffer, sizeof(buffer));
-        this->emu->memory.write_memory(this->storage + descriptors_offset, wsabuf.data(), wsabuf.size());
-        std::array<std::byte, 24> receive{};
-        const auto descriptors = this->storage + descriptors_offset;
-        constexpr ULONG count = 1;
-        constexpr ULONG tdi_receive_normal = 0x20;
-        memcpy(receive.data(), &descriptors, sizeof(descriptors));
-        memcpy(receive.data() + 8, &count, sizeof(count));
-        memcpy(receive.data() + 16, &tdi_receive_normal, sizeof(tdi_receive_normal));
-        this->emu->memory.write_memory(this->storage + input_offset, receive.data(), receive.size());
-        ASSERT_EQ(STATUS_PENDING, request(receive_context, receive_status_offset, ioctl_afd_receive, this->storage + input_offset,
-                                          static_cast<ULONG>(receive.size()), 0, 0));
-
-        AFD_POLL_INFO<EmulatorTraits<Emu64>> poll{};
-        poll.Timeout.QuadPart = std::numeric_limits<LONGLONG>::max();
-        poll.NumberOfHandles = 1;
-        poll.Handles[0].Handle = this->endpoint.bits;
-        poll.Handles[0].PollEvents = AFD_POLL_RECEIVE;
-        this->emu->memory.write_memory(this->storage + poll_offset, &poll, sizeof(poll));
-        ASSERT_EQ(STATUS_PENDING, request(poll_context, poll_status_offset, ioctl_afd_poll, this->storage + poll_offset, sizeof(poll),
-                                          this->storage + poll_offset, sizeof(poll)));
+        this->write_receive_descriptor(data_offset);
+        const auto receive_length = this->write_receive_info(input_offset);
+        ASSERT_EQ(STATUS_PENDING, request(closing, receive_context, receive_status_offset, ioctl_afd_receive, this->storage + input_offset,
+                                          receive_length, 0, 0));
+        ASSERT_EQ(STATUS_PENDING, poll_for_receive(closing, poll_context, poll_offset, poll_status_offset));
+        ASSERT_EQ(STATUS_PENDING, poll_for_receive(watcher, 0, watcher_poll_offset, watcher_status_offset));
 
         const auto packets = [&] {
             std::map<uint64_t, io_completion_message> by_context{};
@@ -662,27 +684,37 @@ namespace sogen::test
             return by_context;
         };
         const auto status = [&](const uint64_t offset) { return this->emu->memory.read_memory<NTSTATUS>(this->storage + offset); };
+        const auto reported_close = [&](const uint64_t offset) {
+            const auto info = this->emu->memory.read_memory<AFD_POLL_INFO<EmulatorTraits<Emu64>>>(this->storage + offset);
+            return info.NumberOfHandles == 1 && info.Handles[0].Handle == closing.bits &&
+                   info.Handles[0].PollEvents == AFD_POLL_LOCAL_CLOSE;
+        };
 
         const emulator_object<handle> duplicate{this->emu->memory, this->storage + output_offset};
-        ASSERT_EQ(STATUS_SUCCESS,
-                  syscalls::handle_NtDuplicateObject(c, CURRENT_PROCESS, this->endpoint, CURRENT_PROCESS, duplicate, 0, 0, 0x2));
-        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, this->endpoint));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDuplicateObject(c, CURRENT_PROCESS, closing, CURRENT_PROCESS, duplicate, 0, 0, 0x2));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, closing));
+        this->emu->process.devices.get(watcher)->work(*this->emu);
         EXPECT_TRUE(packets().empty());
-        EXPECT_NE(STATUS_CANCELLED, status(receive_status_offset));
-        EXPECT_NE(STATUS_CANCELLED, status(poll_status_offset));
+        for (const auto offset : {receive_status_offset, poll_status_offset, watcher_status_offset})
+        {
+            EXPECT_TRUE(status(offset) == not_completed || status(offset) == STATUS_PENDING) << std::hex << status(offset);
+        }
 
         ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, duplicate.read()));
+        this->emu->process.devices.get(watcher)->work(*this->emu);
         const auto completed = packets();
         ASSERT_EQ(2u, completed.size());
-        for (const auto context : {receive_context, poll_context})
-        {
-            SCOPED_TRACE(context);
-            ASSERT_TRUE(completed.contains(context));
-            EXPECT_EQ(key, completed.at(context).key_context);
-            EXPECT_EQ(STATUS_CANCELLED, completed.at(context).io_status_block.Status);
-        }
+        ASSERT_TRUE(completed.contains(receive_context));
+        ASSERT_TRUE(completed.contains(poll_context));
+        EXPECT_EQ(key, completed.at(receive_context).key_context);
+        EXPECT_EQ(key, completed.at(poll_context).key_context);
+        EXPECT_EQ(STATUS_CANCELLED, completed.at(receive_context).io_status_block.Status);
+        EXPECT_EQ(STATUS_SUCCESS, completed.at(poll_context).io_status_block.Status);
         EXPECT_EQ(STATUS_CANCELLED, status(receive_status_offset));
-        EXPECT_EQ(STATUS_CANCELLED, status(poll_status_offset));
+        EXPECT_EQ(STATUS_SUCCESS, status(poll_status_offset));
+        EXPECT_TRUE(reported_close(poll_offset));
+        EXPECT_EQ(STATUS_SUCCESS, status(watcher_status_offset));
+        EXPECT_TRUE(reported_close(watcher_poll_offset));
     }
 
     TEST_F(AfdConnectTest, PendedReceiveFillsTheBuffersItWasGiven)
@@ -693,38 +725,20 @@ namespace sogen::test
         const auto accepted = this->listener->accept(peer);
         ASSERT_NE(accepted, nullptr);
 
-        constexpr uint64_t descriptors_offset = 0x600;
         constexpr uint64_t second_request_offset = 0x680;
         constexpr uint64_t first_buffer_offset = 0x700;
         constexpr uint64_t second_buffer_offset = 0x800;
-        constexpr ULONG buffer_length = 16;
-
-        // WSABUF: len, then the buffer pointer at 8. AFD_RECV_INFO: the WSABUF array, its count and the AFD and TDI flags.
-        const auto write_descriptor = [&](const uint64_t buffer_offset) {
-            std::array<std::byte, 16> wsabuf{};
-            memcpy(wsabuf.data(), &buffer_length, sizeof(buffer_length));
-            const auto buffer = this->storage + buffer_offset;
-            memcpy(wsabuf.data() + 8, &buffer, sizeof(buffer));
-            this->emu->memory.write_memory(this->storage + descriptors_offset, wsabuf.data(), wsabuf.size());
-        };
         const auto receive = [&](const uint64_t request_offset) {
-            std::array<std::byte, 24> info{};
-            const auto descriptors = this->storage + descriptors_offset;
-            constexpr ULONG count = 1;
-            constexpr ULONG tdi_receive_normal = 0x20;
-            memcpy(info.data(), &descriptors, sizeof(descriptors));
-            memcpy(info.data() + 8, &count, sizeof(count));
-            memcpy(info.data() + 16, &tdi_receive_normal, sizeof(tdi_receive_normal));
-            this->emu->memory.write_memory(this->storage + request_offset, info.data(), info.size());
-            return this->ioctl(ioctl_afd_receive, this->storage + request_offset, static_cast<ULONG>(info.size()), 0, 0);
+            const auto length = this->write_receive_info(request_offset);
+            return this->ioctl(ioctl_afd_receive, this->storage + request_offset, length, 0, 0);
         };
 
-        write_descriptor(first_buffer_offset);
+        this->write_receive_descriptor(first_buffer_offset);
         ASSERT_EQ(STATUS_PENDING, receive(input_offset));
 
         // The caller's descriptor array is gone once the receive pends; its memory now describes another buffer, which a
         // second receive hands in while the first is still pending.
-        write_descriptor(second_buffer_offset);
+        this->write_receive_descriptor(second_buffer_offset);
         (void)receive(second_request_offset);
 
         constexpr std::string_view data = "SOGEN-RECEIVE";

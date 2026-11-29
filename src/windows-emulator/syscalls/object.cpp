@@ -121,8 +121,7 @@ namespace sogen
                 auto* device = c.proc.devices.get(h);
                 if (device && device->ref_count == 1 && device->is_last_file_reference())
                 {
-                    // The file's cleanup: its pending requests complete as cancelled, through its completion port too.
-                    device->cancel_io(c.win_emu, 0);
+                    device->cleanup(c.win_emu);
                     if (const auto* pipe = device->get_internal_device<named_pipe>())
                     {
                         pipe->complete_waits_if_last_server_end(c.win_emu);
