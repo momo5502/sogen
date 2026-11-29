@@ -12,7 +12,8 @@ namespace sogen
                                                              0x9a, 0xf1, 0x00, 0x20, 0xaf, 0x6e, 0x72, 0xf4};
         constexpr std::array<uint8_t, 16> endpoint_mapper_interface{0x08, 0x83, 0xaf, 0xe1, 0x1f, 0x5d, 0xc9, 0x11,
                                                                     0x91, 0xa4, 0x08, 0x00, 0x2b, 0x14, 0xa0, 0xfa};
-        constexpr std::array<uint32_t, 3> endpoint_mapper_map_procedures{3, 7, 8};
+        constexpr uint32_t endpoint_mapper_map = 3;
+        constexpr std::array<uint32_t, 3> endpoint_mapper_map_procedures{endpoint_mapper_map, 7, 8};
         constexpr uint32_t endpoint_not_registered = 0x16c9a0d6;
         constexpr uint32_t maximum_reserved_ids = 0x20000;
         constexpr uint32_t maximum_object_ids = 0x100000;
@@ -261,16 +262,18 @@ namespace sogen
                     return STATUS_NOT_SUPPORTED;
                 }
 
-                // Every map procedure starts with the [unique] object UUID and the [unique] lookup tower (a conformant twr_t:
-                // its conformance, its length and its octets). Some add parameters before the entry handle; max_towers is
-                // always the last argument.
-                if (reader.pointer() != 0)
+                // Every map procedure starts with the object UUID and the lookup tower (a conformant twr_t: its conformance, its
+                // length and its octets). ept_map passes both as full pointers; the authenticated map procedures that rpcrt4
+                // uses to resolve endpoints pass both by reference, inline. Some add parameters before the entry handle;
+                // max_towers is always the last argument.
+                const bool by_reference = procedure != endpoint_mapper_map;
+                if (by_reference || reader.pointer() != 0)
                 {
                     (void)reader.read<std::array<uint32_t, 4>>();
                 }
 
                 std::span<const uint8_t> lookup_tower{};
-                if (reader.pointer() != 0)
+                if (by_reference || reader.pointer() != 0)
                 {
                     (void)reader.pointer();
                     const auto tower_length = reader.read<uint32_t>();
