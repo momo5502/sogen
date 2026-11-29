@@ -598,6 +598,11 @@ namespace sogen
         return this->memory_->host_placement_address(address);
     }
 
+    void memory_manager::release_placed_host_range(const uint64_t address, const uint64_t size)
+    {
+        this->memory_->release_placed_host_range(address, size);
+    }
+
     void memory_manager::reserve_host_memory_ranges()
     {
         for (const auto& range : this->memory_->reserved_host_ranges())

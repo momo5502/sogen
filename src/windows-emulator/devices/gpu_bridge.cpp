@@ -2871,6 +2871,7 @@ namespace sogen
                 {
                     this->vulkan_.unmap_memory(mapping.device, memory);
                     win_emu.memory.release_memory(mapping.guest_address, static_cast<size_t>(mapping.size));
+                    win_emu.memory.release_placed_host_range(mapping.guest_address, mapping.size);
                 }
                 else
                 {

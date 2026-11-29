@@ -246,7 +246,6 @@ namespace sogen::test
 #ifdef _WIN32
         LARGE_INTEGER after{};
         QueryPerformanceCounter(&after);
-        // ntdll takes the frequency from the page, not from this call: the counter has to be the host's too.
         const auto guest_counter = emu.memory.read_memory<int64_t>(counter);
         EXPECT_GE(guest_counter, before.QuadPart);
         EXPECT_LE(guest_counter, after.QuadPart);

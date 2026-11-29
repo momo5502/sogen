@@ -122,6 +122,11 @@ pub unsafe extern "C" fn umi_release(e: *const UmiEngine, address: u64, size: u6
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_reclaim(e: *const UmiEngine, address: u64, size: u64) -> i32 {
+    result(unsafe { engine(e) }.reclaim(address, size))
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn umi_owns(e: *const UmiEngine, address: u64) -> bool {
     unsafe { engine(e) }.owns(address)
 }

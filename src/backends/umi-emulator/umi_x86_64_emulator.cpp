@@ -57,6 +57,7 @@ extern "C"
     int32_t umi_protect(const umi_engine*, uint64_t address, uint64_t size, uint8_t permissions);
     int32_t umi_reserve(const umi_engine*, uint64_t address, uint64_t size);
     void umi_release(const umi_engine*, uint64_t address, uint64_t size);
+    int32_t umi_reclaim(const umi_engine*, uint64_t address, uint64_t size);
     bool umi_owns(const umi_engine*, uint64_t address);
     void umi_owned_ranges(const umi_engine*, uint64_t lo, uint64_t hi, void (*f)(void*, uint64_t, uint64_t), void* user);
     bool umi_read(const umi_engine*, uint64_t address, void* data, size_t size);
@@ -1491,6 +1492,11 @@ namespace sogen::umi
         void release_guest_address_range(const uint64_t address, const uint64_t size) override
         {
             umi_release(this->engine_, address, size);
+        }
+
+        void release_placed_host_range(const uint64_t address, const uint64_t size) override
+        {
+            umi_reclaim(this->engine_, address, size);
         }
 
         emulator_hook* hook_instruction(const int instruction_type, instruction_hook_callback callback) override

@@ -137,6 +137,7 @@ namespace sogen
         bool allocate_placed_host_memory_at(uint64_t address, size_t size, nt_memory_permission permissions,
                                             const std::function<bool(void* host_address)>& place);
         uint64_t host_placement_address(uint64_t address) const override;
+        void release_placed_host_range(uint64_t address, uint64_t size) override;
 
         // Backend coherency hooks for host-aliased memory (see memory_interface). Device emulation such as
         // the GPU bridge uses these to make guest writes visible to the host GPU on backends (e.g. KVM) that
