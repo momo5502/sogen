@@ -404,6 +404,35 @@ namespace sogen
             constexpr uint32_t k_dxgk_open_resource_total_private_size =
                 k_dxgk_open_resource_allocation_private_size + k_dxgk_open_resource_descriptor_size;
 
+            struct dxgk_queued_limit_request
+            {
+                uint32_t device;
+                uint32_t type;
+                uint32_t limit[2];
+            };
+
+            struct dxgk_context_priority_request
+            {
+                uint32_t context;
+                int32_t priority;
+            };
+
+            struct dxgk_make_resident_request
+            {
+                uint32_t paging_queue;
+                uint32_t allocation_count;
+                uint64_t allocations;
+                uint64_t priorities;
+                uint32_t flags;
+                uint64_t paging_fence_value;
+                uint64_t bytes_to_trim;
+            };
+
+            static_assert(sizeof(dxgk_queued_limit_request) == 0x10);
+            static_assert(sizeof(dxgk_context_priority_request) == 0x8);
+            static_assert(sizeof(dxgk_make_resident_request) == 0x30);
+            static_assert(offsetof(dxgk_make_resident_request, paging_fence_value) == 0x20);
+
             struct emu_dxgk_query_statistics_adapter_information
             {
                 UINT32 NbSegments;
@@ -3038,7 +3067,7 @@ namespace sogen
 
                 if (kind == 1)
                 {
-                    return width_or_size != 0 && pitch == byte_size ? byte_size : 0;
+                    return width_or_size != 0 && pitch >= width_or_size && byte_size >= pitch ? byte_size : 0;
                 }
 
                 if (kind == 3)
@@ -7157,21 +7186,13 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            NTSTATUS status = STATUS_SUCCESS;
             device_desc.access([&](EMU_D3DKMT_CREATEDEVICE& create_device) {
                 if (!is_warp_dxgk_adapter(create_device.hAdapter))
                 {
                     dxgk_warn(c, "NtGdiDdDDICreateDevice: Invalid Adapter Handle 0x%X", create_device.hAdapter);
                 }
 
-                const auto handle = c.proc.dxgk.create_device();
-                if (handle == 0)
-                {
-                    status = STATUS_NOT_SUPPORTED;
-                    return;
-                }
-
-                create_device.hDevice = handle;
+                create_device.hDevice = c.proc.dxgk.create_device();
                 create_device.pCommandBuffer = 0;
                 create_device.CommandBufferSize = 0;
                 create_device.pAllocationList = 0;
@@ -7183,7 +7204,98 @@ namespace sogen
                           create_device.hAdapter);
             });
 
-            return status;
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDISetQueuedLimit(const syscall_context& c, const emulator_pointer request)
+        {
+            const auto params = emulator_object<dxgk_queued_limit_request>{c.emu, request}.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (!c.proc.dxgk.has_device(params->device))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            constexpr uint32_t set_present_limit = 1;
+            return params->type == set_present_limit ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+        }
+
+        NTSTATUS handle_NtGdiDdDDISetContextInProcessSchedulingPriority(const syscall_context& c, const emulator_pointer request)
+        {
+            const auto params = emulator_object<dxgk_context_priority_request>{c.emu, request}.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            return c.proc.dxgk.has_context(params->context) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIMakeResident(const syscall_context& c, const emulator_pointer request)
+        {
+            const emulator_object<dxgk_make_resident_request> descriptor{c.emu, request};
+            auto params = descriptor.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (params->allocation_count > 0x10000)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            std::vector<uint32_t> allocations(params->allocation_count);
+            if (!allocations.empty() &&
+                !c.emu.try_read_memory(params->allocations, allocations.data(), allocations.size() * sizeof(uint32_t)))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto status = c.proc.dxgk.make_resident(params->paging_queue, allocations);
+            if (status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            params->paging_fence_value = 0;
+            params->bytes_to_trim = 0;
+            return descriptor.try_write(*params) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIShareObjects(const syscall_context& c, const uint32_t object_count, const emulator_pointer object_handles,
+                                               const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                               const ACCESS_MASK /*desired_access*/, const emulator_object<handle> shared_handle)
+        {
+            std::array<uint32_t, 3> handles{};
+            if (object_count == 0 || object_count > handles.size())
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if ((object_attributes && !object_attributes.try_read()) ||
+                !c.emu.try_read_memory(object_handles, handles.data(), object_count * sizeof(handles[0])))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto objects = std::span(handles).first(object_count);
+            if (!std::ranges::all_of(objects, [&](const uint32_t object) {
+                    return c.proc.dxgk.can_share(object) || object == k_dxgk_shared_primary_handle;
+                }))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            dxgk_shared_object object{};
+            object.objects.assign(objects.begin(), objects.end());
+            const auto shared = c.proc.dxgk_shared_objects.store(std::move(object));
+            if (!shared_handle.try_write(shared))
+            {
+                c.proc.dxgk_shared_objects.erase(shared);
+                return STATUS_ACCESS_VIOLATION;
+            }
+            return STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtGdiDdDDICreatePagingQueue(const syscall_context& c,
@@ -7200,7 +7312,7 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            const auto queue = c.proc.dxgk.create_paging_queue(c.win_emu.memory);
+            const auto queue = c.proc.dxgk.create_paging_queue(c.win_emu.memory, request.hDevice);
             if (queue.handle == 0)
             {
                 return STATUS_NO_MEMORY;
@@ -7451,7 +7563,7 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            request.hContext = c.proc.dxgk.create_context(c.win_emu.memory, false);
+            request.hContext = c.proc.dxgk.create_context(c.win_emu.memory, request.hDevice, false);
             context_desc.write(request);
             dxgk_info(c, "NtGdiDdDDICreateContextVirtual: Created Context 0x%X on Device 0x%X", request.hContext, request.hDevice);
 
@@ -7475,8 +7587,9 @@ namespace sogen
             if (request.Info.Type == k_dxgk_monitored_fence_type)
             {
                 auto& fence = request.Info.Value.MonitoredFence;
-                request.hSyncObject = c.proc.dxgk.create_monitored_fence(
-                    c.win_emu.memory, fence.InitialFenceValue, fence.FenceValueCPUVirtualAddress, fence.FenceValueGPUVirtualAddress);
+                request.hSyncObject =
+                    c.proc.dxgk.create_monitored_fence(c.win_emu.memory, request.hDevice, fence.InitialFenceValue,
+                                                       fence.FenceValueCPUVirtualAddress, fence.FenceValueGPUVirtualAddress);
                 if (request.hSyncObject == 0)
                 {
                     return STATUS_NO_MEMORY;
@@ -7523,7 +7636,7 @@ namespace sogen
                     return;
                 }
 
-                create_context.hContext = c.proc.dxgk.create_context(c.win_emu.memory, true);
+                create_context.hContext = c.proc.dxgk.create_context(c.win_emu.memory, create_context.hDevice, true);
                 const auto& buffers = *c.proc.dxgk.get_submission_buffers(create_context.hContext);
 
                 create_context.pCommandBuffer = buffers.command_buffer.address;
@@ -7704,7 +7817,7 @@ namespace sogen
                     const auto size =
                         infer_warp_allocation_size_from_private_data(c, info.pPrivateDriverData, info.PrivateDriverDataSize, surface);
                     auto& handle = allocations.emplace_back();
-                    handle = dxgk.create_allocation(memory, request.hResource, size, surface);
+                    handle = dxgk.create_allocation(memory, request.hDevice, request.hResource, size, surface);
                     if (handle == 0)
                     {
                         return STATUS_NO_MEMORY;
@@ -7832,7 +7945,7 @@ namespace sogen
             });
 
             open_resource.access([&](EMU_D3DKMT_OPENRESOURCE& params) {
-                if (params.hDevice != 0 && !c.proc.dxgk.has_device(params.hDevice))
+                if (!c.proc.dxgk.has_device(params.hDevice))
                 {
                     status = STATUS_INVALID_HANDLE;
                     return;
@@ -7864,7 +7977,7 @@ namespace sogen
                     for (uint32_t index = 0; index < params.NumAllocations; ++index)
                     {
                         auto& handle = allocations.emplace_back();
-                        handle = dxgk.create_allocation(memory, resource, backing_size, {});
+                        handle = dxgk.create_allocation(memory, params.hDevice, resource, backing_size, {});
                         if (handle == 0)
                         {
                             status = STATUS_NO_MEMORY;
@@ -8346,7 +8459,7 @@ namespace sogen
             }
 
             handle internal_event{};
-            const auto status = c.proc.dxgk.wait_from_cpu(c.win_emu, std::move(*points), (wait->Flags & dxgk_wait_any) != 0,
+            const auto status = c.proc.dxgk.wait_from_cpu(c.win_emu, wait->hDevice, std::move(*points), (wait->Flags & dxgk_wait_any) != 0,
                                                           handle{.bits = wait->hAsyncEvent}, internal_event);
             return status == STATUS_SUCCESS ? wait_for_dxgk_event(c, internal_event) : status;
         }

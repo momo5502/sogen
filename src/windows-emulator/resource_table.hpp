@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -58,6 +59,13 @@ namespace sogen
             return it != this->entries_.end() && it->second.open ? &it->second.resource : nullptr;
         }
 
+        template <typename Predicate>
+        bool any_open(Predicate predicate) const
+        {
+            return std::ranges::any_of(this->entries_,
+                                       [&](const auto& entry) { return entry.second.open && predicate(entry.second.resource); });
+        }
+
         const T* find_queued(const std::uint32_t handle) const
         {
             const auto it = this->entries_.find(handle);
@@ -83,7 +91,7 @@ namespace sogen
             for (auto it = this->entries_.begin(); it != this->entries_.end();)
             {
                 const auto current = it++;
-                if (current->second.open && predicate(current->second.resource))
+                if (current->second.open && predicate(current->first, current->second.resource))
                 {
                     current->second.open = false;
                     this->remove_if_unused(memory, current);

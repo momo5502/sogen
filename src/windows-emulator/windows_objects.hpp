@@ -177,6 +177,39 @@ namespace sogen
         }
     };
 
+    struct dxgk_shared_object : ref_counted_object
+    {
+        std::vector<uint32_t> objects{};
+
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write_vector(this->objects);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read_vector(this->objects);
+        }
+    };
+
+    struct composition_surface : ref_counted_object
+    {
+        uint64_t window{};
+        std::vector<uint32_t> objects{};
+
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write(this->window);
+            buffer.write_vector(this->objects);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read(this->window);
+            buffer.read_vector(this->objects);
+        }
+    };
+
     struct event : ref_counted_object
     {
         EVENT_TYPE type{};

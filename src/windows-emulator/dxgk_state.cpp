@@ -20,6 +20,7 @@ namespace sogen
             constexpr uint32_t blt = 0x1;
             constexpr uint32_t src_rect_valid = 0x80;
             constexpr uint32_t present_count_valid = 0x1000;
+            constexpr uint32_t redirected_flip = 0x8000;
             constexpr uint32_t redirected_blt = 0x10000;
             if (present.source_handle != 0 && !allocation)
             {
@@ -27,8 +28,9 @@ namespace sogen
             }
 
             const auto* win = proc.windows.get(present.window_handle);
-            const bool redirected_present = (present.flags & (blt | redirected_blt)) == (blt | redirected_blt);
-            constexpr uint32_t supported_flags = blt | src_rect_valid | present_count_valid | redirected_blt;
+            const bool redirected_present =
+                (present.flags & redirected_flip) != 0 || (present.flags & (blt | redirected_blt)) == (blt | redirected_blt);
+            constexpr uint32_t supported_flags = blt | src_rect_valid | present_count_valid | redirected_flip | redirected_blt;
             if (!allocation || allocation->surface.pitch == 0 || !win || !win->host_surface_window || !proc.is_surface_root(*win) ||
                 present.destination_handle != 0 || !redirected_present || (present.flags & ~supported_flags) != 0)
             {
@@ -85,65 +87,89 @@ namespace sogen
 
     uint32_t dxgk_state::create_device()
     {
-        if (this->device_handle != 0)
-        {
-            return 0;
-        }
-        this->device_handle = this->next_device_handle;
+        const auto handle = this->next_device_handle;
+        this->devices.try_emplace(handle);
         this->next_device_handle += 0x40;
-        return this->device_handle;
+        return handle;
     }
 
     bool dxgk_state::has_device(const uint32_t handle) const
     {
-        return this->device_handle != 0 && this->device_handle == handle;
+        return this->devices.contains(handle);
     }
 
     bool dxgk_state::destroy_device(windows_emulator& win_emu, const uint32_t handle)
     {
-        if (!this->has_device(handle))
+        auto device = this->devices.extract(handle);
+        if (device.empty())
         {
             return false;
         }
-        this->device_handle = 0;
-        auto device_contexts = std::exchange(this->contexts, {});
-        for (auto& [context_handle, context] : device_contexts)
-        {
-            this->discard_context(win_emu, context);
-        }
-        for (auto& [id, signal] : this->gpu_signals)
-        {
-            this->release_signal(win_emu, signal);
-        }
-        this->gpu_signals.clear();
-        for (auto& wait : this->fence_waits)
-        {
-            this->complete_fence_wait(win_emu, wait);
-        }
-        this->fence_waits.clear();
 
-        for (const auto fence : this->paging_fences)
+        for (auto it = this->contexts.begin(); it != this->contexts.end();)
+        {
+            const auto current = it++;
+            if (current->second.device == handle)
+            {
+                auto closing = this->contexts.extract(current);
+                this->discard_context(win_emu, closing.mapped());
+            }
+        }
+        for (auto& [context_handle, context] : this->contexts)
+        {
+            context.queue.remove_if([&](const auto& operation) {
+                const auto* signal = std::get_if<uint64_t>(&operation.value);
+                return signal && !this->gpu_signals.contains(*signal);
+            });
+        }
+
+        std::erase_if(this->fence_waits, [&](auto& wait) {
+            if (wait.device != handle)
+            {
+                return false;
+            }
+
+            this->complete_fence_wait(win_emu, wait);
+            return true;
+        });
+
+        std::erase_if(this->paging_queues,
+                      [&](const auto& queue) { return this->monitored_fences.find_queued(queue.second)->device == handle; });
+        for (const auto fence : device.mapped().paging_fences)
         {
             this->monitored_fences.release(win_emu.memory, fence);
         }
-        this->paging_fences.clear();
-        this->paging_queues.clear();
-        this->monitored_fences.close_if(win_emu.memory, [](const monitored_fence&) { return true; });
-        this->allocations.close_if(win_emu.memory, [](const dxgk_allocation&) { return true; });
+        std::vector<uint32_t> closed_fences;
+        this->monitored_fences.close_if(win_emu.memory, [&](const uint32_t fence_handle, const monitored_fence& fence) {
+            if (fence.device != handle)
+            {
+                return false;
+            }
+
+            closed_fences.push_back(fence_handle);
+            return true;
+        });
+        for (const auto fence : closed_fences)
+        {
+            this->complete_fence_waits(win_emu, fence);
+        }
+        this->allocations.close_if(win_emu.memory,
+                                   [handle](const uint32_t, const dxgk_allocation& allocation) { return allocation.device == handle; });
         return true;
     }
 
-    dxgk_state::paging_queue dxgk_state::create_paging_queue(memory_manager& memory)
+    dxgk_state::paging_queue dxgk_state::create_paging_queue(memory_manager& memory, const uint32_t device)
     {
         const auto handle = this->next_paging_queue_handle;
         auto& fence = this->paging_queues.try_emplace(handle).first->second;
         auto erase_queue = utils::finally([&] { this->paging_queues.erase(handle); });
-        auto& backing = this->paging_fences.emplace_back();
-        auto erase_backing = utils::finally([&] { this->paging_fences.pop_back(); });
+        auto& paging_fences = this->devices.at(device).paging_fences;
+        auto& backing = paging_fences.emplace_back();
+        auto erase_backing = utils::finally([&] { paging_fences.pop_back(); });
 
         uint64_t cpu_address{};
         uint64_t gpu_address{};
-        fence = this->create_monitored_fence(memory, 0, cpu_address, gpu_address);
+        fence = this->create_monitored_fence(memory, device, 0, cpu_address, gpu_address);
         if (fence == 0)
         {
             return {};
@@ -156,6 +182,29 @@ namespace sogen
         erase_queue.cancel();
         this->next_paging_queue_handle += 0x40;
         return {handle, fence, cpu_address};
+    }
+
+    NTSTATUS dxgk_state::make_resident(const uint32_t queue, const std::span<const uint32_t> handles) const
+    {
+        const auto paging = this->paging_queues.find(queue);
+        if (paging == this->paging_queues.end())
+        {
+            return STATUS_INVALID_HANDLE;
+        }
+
+        const auto device = this->monitored_fences.find_queued(paging->second)->device;
+        const auto valid = std::ranges::all_of(handles, [&](const uint32_t handle) {
+            const auto* allocation = this->allocations.find_open(handle);
+            return allocation && allocation->device == device;
+        });
+        return valid ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+    }
+
+    bool dxgk_state::can_share(const uint32_t handle) const
+    {
+        return this->monitored_fences.find_open(handle) || this->allocations.find_open(handle) ||
+               (handle != 0 &&
+                this->allocations.any_open([handle](const auto& allocation) { return allocation.resource_handle == handle; }));
     }
 
     bool dxgk_state::destroy_paging_queue(windows_emulator& win_emu, const uint32_t handle)
@@ -220,8 +269,8 @@ namespace sogen
         return wait.wait_any ? std::ranges::any_of(wait.fences, reached) : std::ranges::all_of(wait.fences, reached);
     }
 
-    NTSTATUS dxgk_state::wait_from_cpu(windows_emulator& win_emu, std::vector<fence_point> points, const bool wait_any, handle notification,
-                                       handle& internal_event)
+    NTSTATUS dxgk_state::wait_from_cpu(windows_emulator& win_emu, const uint32_t device, std::vector<fence_point> points,
+                                       const bool wait_any, handle notification, handle& internal_event)
     {
         internal_event = {};
         if (!this->valid_fence_points(points))
@@ -236,7 +285,7 @@ namespace sogen
             return STATUS_INVALID_HANDLE;
         }
 
-        fence_wait wait{.fences = std::move(points), .wait_any = wait_any};
+        fence_wait wait{.device = device, .fences = std::move(points), .wait_any = wait_any};
         if (this->wait_satisfied(win_emu.memory, wait, false))
         {
             if (entry)
@@ -650,16 +699,22 @@ namespace sogen
         }));
     }
 
-    uint32_t dxgk_state::create_context(memory_manager& memory, const bool legacy)
+    uint32_t dxgk_state::create_context(memory_manager& memory, const uint32_t device, const bool legacy)
     {
         const auto handle = this->next_context_handle;
-        this->contexts.try_emplace(handle);
+        this->contexts.try_emplace(handle, context{.device = device});
         this->next_context_handle += 0x40;
         if (legacy)
         {
             this->reserve_submission_buffers(memory, handle, default_command_size, default_list_count, default_list_count);
         }
         return handle;
+    }
+
+    bool dxgk_state::has_context(const uint32_t handle) const
+    {
+        const auto context = this->contexts.find(handle);
+        return context != this->contexts.end() && !context->second.close_notification;
     }
 
     bool dxgk_state::destroy_context(windows_emulator& win_emu, const uint32_t context_handle, handle& completion)
@@ -702,6 +757,10 @@ namespace sogen
             else if (const auto* present = std::get_if<present_request>(&operation.value))
             {
                 this->allocations.release(win_emu.memory, present->source_handle);
+            }
+            else if (auto signal = this->gpu_signals.extract(std::get<uint64_t>(operation.value)); !signal.empty())
+            {
+                this->release_signal(win_emu, signal.mapped());
             }
         }
 
@@ -769,10 +828,10 @@ namespace sogen
         return ++this->next_resource_handle;
     }
 
-    uint32_t dxgk_state::create_monitored_fence(memory_manager& memory, const uint64_t initial_value, uint64_t& cpu_address,
-                                                uint64_t& gpu_address)
+    uint32_t dxgk_state::create_monitored_fence(memory_manager& memory, const uint32_t device, const uint64_t initial_value,
+                                                uint64_t& cpu_address, uint64_t& gpu_address)
     {
-        monitored_fence fence{};
+        monitored_fence fence{.device = device};
         reserve_buffer(memory, fence.value, sizeof(initial_value));
         if (fence.value.address == 0)
         {
@@ -792,8 +851,8 @@ namespace sogen
         return handle;
     }
 
-    uint32_t dxgk_state::create_allocation(memory_manager& memory, const uint32_t resource_handle, uint64_t backing_size,
-                                           const surface_layout surface)
+    uint32_t dxgk_state::create_allocation(memory_manager& memory, const uint32_t device, const uint32_t resource_handle,
+                                           uint64_t backing_size, const surface_layout surface)
     {
         if (backing_size == 0)
         {
@@ -818,6 +877,7 @@ namespace sogen
         const uint32_t handle = ++this->next_allocation_handle;
 
         this->allocations.insert(handle, {
+                                             .device = device,
                                              .resource_handle = resource_handle,
                                              .backing_memory = backing_memory,
                                              .backing_size = aligned_size,
@@ -840,8 +900,9 @@ namespace sogen
 
     size_t dxgk_state::destroy_resource_allocations(memory_manager& memory, const uint32_t resource_handle)
     {
-        return this->allocations.close_if(
-            memory, [resource_handle](const dxgk_allocation& allocation) { return allocation.resource_handle == resource_handle; });
+        return this->allocations.close_if(memory, [resource_handle](const uint32_t, const dxgk_allocation& allocation) {
+            return allocation.resource_handle == resource_handle;
+        });
     }
 
     void dxgk_state::serialize(utils::buffer_serializer& buffer) const
@@ -853,7 +914,7 @@ namespace sogen
         buffer.write(this->next_context_handle);
         buffer.write(this->next_device_handle);
         buffer.write(this->next_paging_queue_handle);
-        buffer.write(this->device_handle);
+        buffer.write_map(this->devices);
         buffer.write(this->next_signal_id);
         buffer.write(this->properties_set);
         buffer.write(this->allocations);
@@ -862,7 +923,6 @@ namespace sogen
         buffer.write_map(this->gpu_signals);
         buffer.write_vector(this->fence_waits);
         buffer.write_map(this->paging_queues);
-        buffer.write_vector(this->paging_fences);
     }
 
     void dxgk_state::deserialize(utils::buffer_deserializer& buffer)
@@ -874,7 +934,7 @@ namespace sogen
         buffer.read(this->next_context_handle);
         buffer.read(this->next_device_handle);
         buffer.read(this->next_paging_queue_handle);
-        buffer.read(this->device_handle);
+        buffer.read_map(this->devices);
         buffer.read(this->next_signal_id);
         buffer.read(this->properties_set);
         buffer.read(this->allocations);
@@ -883,6 +943,5 @@ namespace sogen
         buffer.read_map(this->gpu_signals);
         buffer.read_vector(this->fence_waits);
         buffer.read_map(this->paging_queues);
-        buffer.read_vector(this->paging_fences);
     }
 }

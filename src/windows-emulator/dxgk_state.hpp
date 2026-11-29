@@ -32,6 +32,7 @@ namespace sogen
 
         struct dxgk_allocation
         {
+            uint32_t device{};
             uint32_t resource_handle{};
             uint64_t backing_memory{};
             uint64_t backing_size{};
@@ -41,6 +42,7 @@ namespace sogen
 
             void serialize(utils::buffer_serializer& buffer) const
             {
+                buffer.write(this->device);
                 buffer.write(this->resource_handle);
                 buffer.write(this->backing_memory);
                 buffer.write(this->backing_size);
@@ -51,6 +53,7 @@ namespace sogen
 
             void deserialize(utils::buffer_deserializer& buffer)
             {
+                buffer.read(this->device);
                 buffer.read(this->resource_handle);
                 buffer.read(this->backing_memory);
                 buffer.read(this->backing_size);
@@ -145,7 +148,8 @@ namespace sogen
         uint32_t create_device();
         bool has_device(uint32_t handle) const;
         bool destroy_device(windows_emulator& win_emu, uint32_t handle);
-        uint32_t create_context(memory_manager& memory, bool legacy);
+        uint32_t create_context(memory_manager& memory, uint32_t device, bool legacy);
+        bool has_context(uint32_t handle) const;
         bool destroy_context(windows_emulator& win_emu, uint32_t context_handle, handle& completion);
         const submission_buffers* get_submission_buffers(uint32_t context_handle) const;
         const submission_buffers& reserve_submission_buffers(memory_manager& memory, uint32_t context_handle, uint32_t command_size,
@@ -157,17 +161,21 @@ namespace sogen
         NTSTATUS signal_from_gpu(windows_emulator& win_emu, std::span<const uint32_t> context_handles, std::vector<fence_point> points,
                                  handle notification, bool at_submission, bool allow_rewind);
         NTSTATUS signal_from_cpu(windows_emulator& win_emu, const std::vector<fence_point>& points, bool allow_rewind);
-        NTSTATUS wait_from_cpu(windows_emulator& win_emu, std::vector<fence_point> points, bool wait_any, handle notification,
-                               handle& internal_event);
+        NTSTATUS wait_from_cpu(windows_emulator& win_emu, uint32_t device, std::vector<fence_point> points, bool wait_any,
+                               handle notification, handle& internal_event);
         void advance(windows_emulator& win_emu);
         void notify_event_signal(process_context& proc, event& entry);
 
-        paging_queue create_paging_queue(memory_manager& memory);
+        paging_queue create_paging_queue(memory_manager& memory, uint32_t device);
+        NTSTATUS make_resident(uint32_t queue, std::span<const uint32_t> allocations) const;
+        bool can_share(uint32_t handle) const;
         bool destroy_paging_queue(windows_emulator& win_emu, uint32_t handle);
         bool destroy_monitored_fence(windows_emulator& win_emu, uint32_t fence_handle);
         uint32_t create_resource();
-        uint32_t create_monitored_fence(memory_manager& memory, uint64_t initial_value, uint64_t& cpu_address, uint64_t& gpu_address);
-        uint32_t create_allocation(memory_manager& memory, uint32_t resource_handle, uint64_t backing_size, surface_layout surface);
+        uint32_t create_monitored_fence(memory_manager& memory, uint32_t device, uint64_t initial_value, uint64_t& cpu_address,
+                                        uint64_t& gpu_address);
+        uint32_t create_allocation(memory_manager& memory, uint32_t device, uint32_t resource_handle, uint64_t backing_size,
+                                   surface_layout surface);
         const dxgk_allocation* get_allocation(uint32_t handle) const;
         bool destroy_allocation(memory_manager& memory, uint32_t handle);
         size_t destroy_resource_allocations(memory_manager& memory, uint32_t resource_handle);
@@ -178,6 +186,7 @@ namespace sogen
       private:
         struct monitored_fence
         {
+            uint32_t device{};
             dxgk_buffer value{};
             uint64_t gpu_address{};
 
@@ -187,12 +196,14 @@ namespace sogen
             {
                 buffer.write(this->value);
                 buffer.write(this->gpu_address);
+                buffer.write(this->device);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
             {
                 buffer.read(this->value);
                 buffer.read(this->gpu_address);
+                buffer.read(this->device);
             }
         };
 
@@ -234,12 +245,14 @@ namespace sogen
 
         struct context
         {
+            uint32_t device{};
             std::list<queued_operation> queue{};
             submission_buffers buffers{};
             object_reference close_notification{};
 
             void serialize(utils::buffer_serializer& buffer) const
             {
+                buffer.write(this->device);
                 buffer.write_list(this->queue);
                 buffer.write(this->close_notification);
                 buffer.write(this->buffers.command_buffer);
@@ -249,6 +262,7 @@ namespace sogen
 
             void deserialize(utils::buffer_deserializer& buffer)
             {
+                buffer.read(this->device);
                 buffer.read_list(this->queue);
                 buffer.read(this->close_notification);
                 buffer.read(this->buffers.command_buffer);
@@ -286,12 +300,14 @@ namespace sogen
 
         struct fence_wait
         {
+            uint32_t device{};
             object_reference notification{};
             std::vector<fence_point> fences{};
             bool wait_any{};
 
             void serialize(utils::buffer_serializer& buffer) const
             {
+                buffer.write(this->device);
                 buffer.write(this->notification);
                 buffer.write_vector(this->fences);
                 buffer.write(this->wait_any);
@@ -299,9 +315,25 @@ namespace sogen
 
             void deserialize(utils::buffer_deserializer& buffer)
             {
+                buffer.read(this->device);
                 buffer.read(this->notification);
                 buffer.read_vector(this->fences);
                 buffer.read(this->wait_any);
+            }
+        };
+
+        struct device_state
+        {
+            std::vector<uint32_t> paging_fences{};
+
+            void serialize(utils::buffer_serializer& buffer) const
+            {
+                buffer.write_vector(this->paging_fences);
+            }
+
+            void deserialize(utils::buffer_deserializer& buffer)
+            {
+                buffer.read_vector(this->paging_fences);
             }
         };
 
@@ -312,9 +344,8 @@ namespace sogen
         uint32_t next_context_handle{0x41000000};
         uint32_t next_device_handle{0x42000000};
         uint32_t next_paging_queue_handle{0x43000000};
-        uint32_t device_handle{};
+        std::map<uint32_t, device_state> devices{};
         std::map<uint32_t, uint32_t> paging_queues{};
-        std::vector<uint32_t> paging_fences{};
         uint64_t next_signal_id{1};
         resource_table<dxgk_allocation> allocations{};
         resource_table<monitored_fence> monitored_fences{};
