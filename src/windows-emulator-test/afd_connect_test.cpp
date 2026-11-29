@@ -667,8 +667,6 @@ namespace sogen::test
                            sizeof(poll));
         };
 
-        // On the closing socket: a receive, a poll watching it and a poll watching the other socket. On the other socket: a
-        // poll watching the closing one.
         constexpr uint64_t receive_status = 0x900;
         constexpr uint64_t own_poll = 0x980;
         constexpr uint64_t own_poll_status = 0x9E0;
@@ -724,7 +722,6 @@ namespace sogen::test
         }
         ASSERT_EQ(4u, completed.size());
 
-        // The polls watching the closed socket first, in either order, then the closed socket's own requests.
         const auto contexts = [&](const size_t first, const size_t count) {
             std::set<uint64_t> out{};
             for (size_t i = first; i < first + count; ++i)
