@@ -8476,7 +8476,7 @@ namespace sogen
             } internal_path{};
 
             internal_path.flags = 0x2000000000020003ULL;
-            internal_path.adapterId = {.LowPart = 0x1000, .HighPart = 0};
+            internal_path.adapterId = dxgk_state::warp_adapter_luid;
             internal_path.sourceId = 0;
             internal_path.targetId = 0;
             internal_path.targetSignalInfo.pixelRate = 148500000;
@@ -8565,7 +8565,7 @@ namespace sogen
                 const emulator_object<EMU_DISPLAYCONFIG_GET_SOURCE_FROM_HASH> source_from_hash{c.emu, packet};
 
                 source_from_hash.access([](EMU_DISPLAYCONFIG_GET_SOURCE_FROM_HASH& req) {
-                    req.adapterId = {.LowPart = 0x1000, .HighPart = 0}; // Must match k_dxgk_adapter_luid!
+                    req.adapterId = dxgk_state::warp_adapter_luid;
                     req.sourceId = 0;
                 });
 
@@ -8581,8 +8581,8 @@ namespace sogen
                 const emulator_object<EMU_GET_DISPLAY_INFO> display_info{c.emu, packet};
 
                 display_info.access([](EMU_GET_DISPLAY_INFO& info) {
-                    const bool known_adapter =
-                        info.adapterId.LowPart == 0x1000 && info.adapterId.HighPart == 0; // Must match k_dxgk_adapter_luid!
+                    const bool known_adapter = info.adapterId.LowPart == dxgk_state::warp_adapter_luid.LowPart &&
+                                               info.adapterId.HighPart == dxgk_state::warp_adapter_luid.HighPart;
 
                     if (!known_adapter)
                     {
@@ -8618,8 +8618,8 @@ namespace sogen
                 const emulator_object<EMU_GET_DISPLAY_INFO_EX> display_info{c.emu, packet};
 
                 display_info.access([&](EMU_GET_DISPLAY_INFO_EX& info) {
-                    const bool known_adapter =
-                        info.adapterId.LowPart == 0x1000 && info.adapterId.HighPart == 0; // Must match k_dxgk_adapter_luid!
+                    const bool known_adapter = info.adapterId.LowPart == dxgk_state::warp_adapter_luid.LowPart &&
+                                               info.adapterId.HighPart == dxgk_state::warp_adapter_luid.HighPart;
                     const bool known_source = info.sourceId == 0 || info.sourceId == std::numeric_limits<UINT32>::max();
 
                     info.FailurePoint = 0;
@@ -11105,15 +11105,13 @@ namespace sogen
             const auto surface_id = static_cast<uint32_t>(window);
             const auto shared_surface_handle = static_cast<uint64_t>(kSharedSurfaceHandleTag | (surface_id & 0x7FFFFFFFu));
 
-            return info.try_write({
-                       .format = kDxgiFormatB8G8R8A8Unorm,
-                       .flags = 8,
-                       .surface_context = 0,
-                       .surface_id = window,
-                       .shared_surface_handle = shared_surface_handle,
-                   })
-                       ? TRUE
-                       : FALSE;
+            return static_cast<BOOL>(info.try_write({
+                .format = kDxgiFormatB8G8R8A8Unorm,
+                .flags = 8,
+                .surface_context = 0,
+                .surface_id = window,
+                .shared_surface_handle = shared_surface_handle,
+            }));
         }
 
         BOOL handle_NtUserEnableNonClientDpiScaling()

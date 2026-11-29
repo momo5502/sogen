@@ -43,12 +43,6 @@ namespace sogen
         rgba8,
     };
 
-    struct ui_present_options
-    {
-        std::optional<bool> vsync{};
-        std::function<void()> completion{};
-    };
-
     struct ui_surface_desc
     {
         int width{};
@@ -63,6 +57,13 @@ namespace sogen
         bool layered{};
         bool premultiplied_alpha{};
         uint8_t constant_alpha{255};
+    };
+
+    struct ui_present_request
+    {
+        ui_surface_desc surface{};
+        std::optional<bool> vsync{};
+        std::function<void()> completion{};
     };
 
     struct ui_extent
@@ -160,11 +161,16 @@ namespace sogen
         {
         }
 
-        virtual void present_surface(const hwnd /*window*/, const ui_surface_desc& /*surface*/, ui_present_options options = {})
+        void present_surface(const hwnd window, const ui_surface_desc& surface)
         {
-            if (options.completion)
+            this->present_surface(window, ui_present_request{.surface = surface});
+        }
+
+        virtual void present_surface(const hwnd /*window*/, const ui_present_request& request)
+        {
+            if (request.completion)
             {
-                options.completion();
+                request.completion();
             }
         }
 
