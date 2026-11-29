@@ -52,7 +52,7 @@ Direct3D 8/9/10/11 titles run through [DXVK](https://github.com/doitsujin/dxvk),
 
 Each backend trades off three properties:
 
-- **Security**: whether guest memory is isolated from the Sogen host process. Host file and network bridges (mounts, `--network live`) are separate and apply to every backend.
+- **Security**: whether guest memory is isolated from the Sogen host process.
 - **Speed**: how guest code is executed.
 - **Analysis**: suitability for fine-grained instrumentation that the guest cannot observe. Hook availability alone does not imply transparency: hypervisor backends rely on traps and page protection that the guest can notice.
 
