@@ -648,12 +648,13 @@ namespace sogen
 
         // process_context::handle_count() adds up these kernel object stores by hand: a store added here has to be added there too.
         handle_store<handle_types::event, event> events{};
-        handle_store<handle_types::dxgk_shared_object, dxgk_shared_object> dxgk_shared_objects{};
-        handle_store<handle_types::composition_surface, composition_surface> composition_surfaces{};
         handle_store<handle_types::file, file> files{};
         utils::insensitive_u16string_map<file_lock_ranges> file_locks{};
         handle_store<handle_types::section, section> sections{};
         handle_store<handle_types::device, io_device_container> devices{};
+
+        handle_store<handle_types::dxgk_shared_object, dxgk_shared_object> dxgk_shared_objects{};
+        handle_store<handle_types::composition_surface, composition_surface> composition_surfaces{};
 
         struct working_device
         {

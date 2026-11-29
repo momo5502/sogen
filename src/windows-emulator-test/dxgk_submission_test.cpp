@@ -7,6 +7,10 @@ namespace sogen::syscalls
     NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state);
     NTSTATUS handle_NtGdiDdDDIDestroyDevice(const syscall_context& c, emulator_object<uint32_t> device_desc);
     NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query);
+    NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters);
+    NTSTATUS handle_NtGdiDdDDIEnumAdapters2(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS2> enum_adapters);
+    NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
+                                             uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
 }
 
 namespace sogen::test
@@ -16,6 +20,8 @@ namespace sogen::test
         class delayed_present_ui final : public ui_backend
         {
           public:
+            using ui_backend::present_surface;
+
             void set_event_sink(event_sink /*sink*/) override
             {
             }
@@ -24,21 +30,21 @@ namespace sogen::test
             {
             }
 
-            void present_surface(const hwnd /*window*/, const ui_surface_desc& /*surface*/, ui_present_options options) override
+            void present_surface(const hwnd /*window*/, const ui_present_request& request) override
             {
-                this->presentations.push_back(std::move(options));
+                this->presentations.push_back(std::move(request));
             }
 
             void complete_present()
             {
                 ASSERT_FALSE(this->presentations.empty());
-                auto options = std::move(this->presentations.front());
+                auto request = std::move(this->presentations.front());
                 this->presentations.pop_front();
-                ASSERT_TRUE(options.completion);
-                options.completion();
+                ASSERT_TRUE(request.completion);
+                request.completion();
             }
 
-            std::deque<ui_present_options> presentations{};
+            std::deque<ui_present_request> presentations{};
         };
 
         windows_emulator make_emulator(std::unique_ptr<ui_backend> ui = std::make_unique<null_ui_backend>())
@@ -216,7 +222,8 @@ namespace sogen::test
         const std::array contexts{context};
         const auto start = proc.events.store(event{});
         const auto finish = proc.events.store(event{});
-        const auto allocation = dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {1, 1, 4});
+        const auto allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 1, .height = 1, .pitch = 4});
         ASSERT_NE(0u, allocation);
         const auto backing = dxgk.get_allocation(allocation)->backing_memory;
 
@@ -261,7 +268,7 @@ namespace sogen::test
         const auto device = dxgk.create_device();
         const auto context = dxgk.create_context(win_emu.memory, device, false);
         const auto resource = dxgk.create_resource();
-        const auto allocation = dxgk.create_allocation(win_emu.memory, device, resource, 0x1000, {1, 1, 4});
+        const auto allocation = dxgk.create_allocation(win_emu.memory, device, resource, 0x1000, {.width = 1, .height = 1, .pitch = 4});
         ASSERT_NE(0u, allocation);
 
         semaphore present_limit{};
@@ -274,11 +281,23 @@ namespace sogen::test
         win.handle = static_cast<hwnd>(window_handle.bits);
         win.host_surface_window = true;
 
-        composition_surface bound_surface{};
-        bound_surface.binding.window = window_handle.bits;
-        bound_surface.binding.present_limit_semaphore = *proc.retain_object(semaphore_handle);
-        bound_surface.binding.objects.push_back(resource);
-        const auto composition = proc.composition_surfaces.store(std::move(bound_surface));
+        dxgk_shared_object shared_resource{};
+        shared_resource.objects.push_back(resource);
+        const auto shared_handle = proc.dxgk_shared_objects.store(std::move(shared_resource));
+        const auto composition = proc.composition_surfaces.store(composition_surface{});
+        const syscall_context syscall{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = proc};
+        const auto binding_info = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, binding_info);
+        const emulator_object<uint64_t> binding_id{syscall.emu, binding_info + 0x800};
+        binding_id.write(0xFFFFFFFFFFFFFFFF);
+        syscall.emu.write_memory<uint32_t>(binding_info, 2);
+        syscall.emu.write_memory<uint32_t>(binding_info + 0xA4, 1);
+        syscall.emu.write_memory(binding_info + 0xA8, shared_handle);
+        syscall.emu.write_memory(binding_info + 0x488, window_handle.bits);
+        syscall.emu.write_memory(binding_info + 0x490, semaphore_handle);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtBindCompositionSurface(syscall, composition, 1, 0, 0, binding_info, binding_id));
+        EXPECT_EQ(0u, binding_id.read());
+        EXPECT_EQ(2u, syscall.emu.read_memory<uint32_t>(binding_info));
 
         constexpr uint32_t present_count_valid = 0x1000;
         const dxgk_state::present_request request{.window_handle = window_handle.bits,
@@ -293,7 +312,10 @@ namespace sogen::test
         ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, next_request, composition));
         ASSERT_EQ(2u, present_ui->presentations.size());
         EXPECT_EQ(std::optional{true}, present_ui->presentations.front().vsync);
-        proc.composition_surfaces.get(composition)->replace_binding(proc, {});
+        auto* surface = proc.composition_surfaces.get(composition);
+        ASSERT_NE(nullptr, surface);
+        proc.release_object(surface->binding.present_limit_semaphore);
+        surface->binding = {};
         ASSERT_NE(nullptr, proc.get_object_as<semaphore>(semaphore_reference));
         EXPECT_EQ(0u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
 
@@ -350,7 +372,7 @@ namespace sogen::test
         const auto fence = dxgk.create_monitored_fence(win_emu.memory, second, 0, cpu_address, gpu_address);
         handle internal_event{};
 
-        ASSERT_EQ(STATUS_SUCCESS, dxgk.make_resident(paging.handle, std::span{&allocation, 1}));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.can_make_resident(paging.handle, std::span{&allocation, 1}));
         ASSERT_EQ(STATUS_SUCCESS, dxgk.submit(proc, contexts, dxgk_state::submission_events{.completion = finish}));
         ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(win_emu, contexts, {{fence, 1}}, {}, false, false));
         ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_cpu(win_emu, first, {{fence, 1}}, false, first_waiter, internal_event));
@@ -360,7 +382,7 @@ namespace sogen::test
         ASSERT_TRUE(dxgk.destroy_device(win_emu, first));
         EXPECT_TRUE(proc.events.get(first_waiter)->is_signaled());
         EXPECT_FALSE(proc.events.get(second_waiter)->is_signaled());
-        EXPECT_EQ(STATUS_SUCCESS, dxgk.make_resident(paging.handle, std::span{&allocation, 1}));
+        EXPECT_EQ(STATUS_SUCCESS, dxgk.can_make_resident(paging.handle, std::span{&allocation, 1}));
 
         win_emu.signal_event(*proc.events.get(finish));
         dxgk.advance(win_emu);
@@ -368,7 +390,7 @@ namespace sogen::test
         EXPECT_EQ(1u, win_emu.memory.read_memory<uint64_t>(cpu_address));
 
         ASSERT_TRUE(dxgk.destroy_device(win_emu, second));
-        EXPECT_EQ(STATUS_INVALID_HANDLE, dxgk.make_resident(paging.handle, std::span{&allocation, 1}));
+        EXPECT_EQ(STATUS_INVALID_HANDLE, dxgk.can_make_resident(paging.handle, std::span{&allocation, 1}));
     }
 
     TEST(DxgkFenceTest, CompletedFenceSatisfiesCpuWaitImmediately)
@@ -431,9 +453,10 @@ namespace sogen::test
         ASSERT_NE(0u, storage);
         const emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state{context.emu, storage};
         const emulator_object<uint32_t> device_desc{context.emu, storage + sizeof(EMU_D3DKMT_GETDEVICESTATE)};
-        device_state.write({.hDevice = device, .StateType = 1});
+        device_state.write({.hDevice = device, .StateType = 1, .State = 0});
         device_desc.write(device);
         ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIGetDeviceState(context, device_state));
+        EXPECT_EQ(1u, device_state.read().ExecutionState);
 
         uint64_t cpu_address{};
         uint64_t gpu_address{};
@@ -498,7 +521,7 @@ namespace sogen::test
         const auto first = dxgk.create_monitored_fence(win_emu.memory, device, 3, first_address, gpu_address);
         const auto second = dxgk.create_monitored_fence(win_emu.memory, device, 11, second_address, gpu_address);
 
-        const std::vector<dxgk_state::fence_point> points{{first, 4}, {second, 7}};
+        const std::vector<dxgk_state::fence_point> points{{.handle = first, .value = 4}, {.handle = second, .value = 7}};
         EXPECT_EQ(STATUS_INVALID_PARAMETER, dxgk.signal_from_cpu(win_emu, points, false));
         EXPECT_EQ(3u, win_emu.memory.read_memory<uint64_t>(first_address));
         EXPECT_EQ(11u, win_emu.memory.read_memory<uint64_t>(second_address));
@@ -523,26 +546,34 @@ namespace sogen::test
         EXPECT_EQ(nullptr, dxgk.get_allocation(handle));
     }
 
-    TEST(DxgkAdapterTest, UmdFilenameQueryPreservesInputSelector)
+    TEST(DxgkAdapterTest, LegacyAndSizedEnumerationReportTheSameAdapterIdentities)
     {
         auto win_emu = make_emulator();
         const syscall_context context{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = win_emu.process};
         const auto address = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
         ASSERT_NE(0u, address);
-        const emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query{context.emu, address};
-        const emulator_object<EMU_D3DKMT_UMDFILENAMEINFO> filename{context.emu, address + sizeof(EMU_D3DKMT_QUERYADAPTERINFO)};
-        query.write({.hAdapter = 0x400001C0,
-                     .Type = KMTQAITYPE::KMTQAITYPE_UMDRIVERNAME,
-                     .pPrivateDriverData = filename.value(),
-                     .PrivateDriverDataSize = sizeof(EMU_D3DKMT_UMDFILENAMEINFO)});
+        const emulator_object<EMU_D3DKMT_ENUMADAPTERS> legacy{context.emu, address};
+        const emulator_object<EMU_D3DKMT_ENUMADAPTERS2> sized{context.emu, address + 0x200};
+        const emulator_object<EMU_D3DKMT_ADAPTERINFO> adapters{context.emu, address + 0x400};
 
-        for (const unsigned version : {0u, 1u, 2u, 3u})
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIEnumAdapters(context, legacy));
+        sized.write({});
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIEnumAdapters2(context, sized));
+        const auto capacity = sized.read().NumAdapters;
+        ASSERT_LE(capacity, D3DKMT_MAX_ENUM_ADAPTERS);
+        sized.write({.NumAdapters = capacity, .pAdapters = adapters.value()});
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIEnumAdapters2(context, sized));
+
+        const auto result = legacy.read();
+        ASSERT_EQ(result.NumAdapters, sized.read().NumAdapters);
+        ASSERT_GT(result.NumAdapters, 0u);
+        ASSERT_LE(result.NumAdapters, capacity);
+        for (UINT32 i = 0; i < result.NumAdapters; ++i)
         {
-            filename.write({.Version = version});
-            ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIQueryAdapterInfo(context, query));
-            const auto result = filename.read();
-            EXPECT_EQ(version, result.Version);
-            EXPECT_EQ(u"d3d10warp.dll"sv, std::u16string_view(result.UmdFileName));
+            const auto adapter = adapters.read(i);
+            EXPECT_EQ(result.Adapters[i].AdapterLuid.LowPart, adapter.AdapterLuid.LowPart);
+            EXPECT_EQ(result.Adapters[i].AdapterLuid.HighPart, adapter.AdapterLuid.HighPart);
         }
     }
+
 }

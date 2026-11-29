@@ -3102,7 +3102,7 @@ namespace sogen
         const auto id = ++this->next_guest_completion_;
         auto completion = [this, id] { this->finish_guest_completion(id); };
         std::function<void()> notify = completion;
-        this->guest_completions_.emplace(id, guest_completion{std::move(apply)});
+        this->guest_completions_.emplace(id, guest_completion{.apply = std::move(apply)});
         return notify;
     }
 

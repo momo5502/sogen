@@ -258,6 +258,8 @@ namespace sogen
         class web_ui_backend final : public ui_backend
         {
           public:
+            using ui_backend::present_surface;
+
             web_ui_backend()
             {
                 g_web_ui_bridge_available = initialize_web_ui_bridge() != 0;
@@ -350,12 +352,12 @@ namespace sogen
                 }
             }
 
-            void present_surface(const hwnd window, const ui_surface_desc& surface, ui_present_options options) override
+            void present_surface(const hwnd window, const ui_present_request& request) override
             {
-                post_ui_present_surface(window, surface);
-                if (options.completion)
+                post_ui_present_surface(window, request.surface);
+                if (request.completion)
                 {
-                    options.completion();
+                    request.completion();
                 }
             }
 

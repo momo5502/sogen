@@ -1712,9 +1712,9 @@ namespace sogen
         case handle_types::event:
             return &events;
         case handle_types::dxgk_shared_object:
-            return &this->dxgk_shared_objects;
+            return &dxgk_shared_objects;
         case handle_types::composition_surface:
-            return &this->composition_surfaces;
+            return &composition_surfaces;
         case handle_types::file:
             return &files;
         case handle_types::device:

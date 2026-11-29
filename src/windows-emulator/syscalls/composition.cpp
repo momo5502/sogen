@@ -5,22 +5,16 @@
 namespace sogen
 {
 
-    void composition_surface::replace_binding(process_context& proc, composition_binding replacement)
-    {
-        proc.release_object(this->binding.present_limit_semaphore);
-        this->binding = std::move(replacement);
-    }
-
     namespace syscalls
     {
-        namespace
+        NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, const handle surface_handle, const uint32_t flags,
+                                                 const uint32_t /*window_mode*/, const uint8_t /*bind_flags*/,
+                                                 const emulator_pointer binding_info, const emulator_object<uint64_t> binding_id)
         {
-            constexpr uint64_t flip_binding_version = 2;
-
             struct flip_binding_desc
             {
-                uint64_t composition_token{};
-                std::array<std::byte, 0x94> properties{};
+                uint32_t buffer_type{};
+                std::array<std::byte, 0xA0> properties{};
                 uint32_t buffer_count{};
 
                 struct buffer_desc
@@ -32,31 +26,29 @@ namespace sogen
                 std::array<buffer_desc, 31> buffers{};
                 uint64_t window{};
                 handle present_limit_semaphore{};
+                std::array<std::byte, 0x88> trailing_properties{};
             };
 
-            static_assert(offsetof(flip_binding_desc, buffer_count) == 0x9C);
-            static_assert(offsetof(flip_binding_desc, window) == 0x480);
-            static_assert(offsetof(flip_binding_desc, present_limit_semaphore) == 0x488);
-        }
+            static_assert(sizeof(flip_binding_desc) == 0x520);
+            static_assert(offsetof(flip_binding_desc, buffer_count) == 0xA4);
+            static_assert(offsetof(flip_binding_desc, buffers) == 0xA8);
+            static_assert(offsetof(flip_binding_desc, window) == 0x488);
+            static_assert(offsetof(flip_binding_desc, present_limit_semaphore) == 0x490);
 
-        NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, const handle surface_handle, const uint32_t flags,
-                                                 const uint32_t /*window_mode*/, const uint8_t /*bind_flags*/,
-                                                 const emulator_pointer binding_version, const emulator_pointer binding_desc)
-        {
             auto* surface = c.proc.composition_surfaces.get(surface_handle);
             if (!surface)
             {
                 return STATUS_INVALID_HANDLE;
             }
 
-            const auto version = emulator_object<uint64_t>{c.emu, binding_version}.try_read();
-            const auto desc = emulator_object<flip_binding_desc>{c.emu, binding_desc}.try_read();
-            if (!version || !desc)
+            const auto desc = emulator_object<flip_binding_desc>{c.emu, binding_info}.try_read();
+            if (!desc)
             {
                 return STATUS_ACCESS_VIOLATION;
             }
 
-            if (*version != flip_binding_version || flags != 1)
+            constexpr uint32_t flip_buffer_type = 2;
+            if (desc->buffer_type != flip_buffer_type || flags != 1)
             {
                 return STATUS_NOT_SUPPORTED;
             }
@@ -87,16 +79,14 @@ namespace sogen
                 objects.insert(objects.end(), shared->objects.begin(), shared->objects.end());
             }
 
-            const emulator_object<uint64_t> composition_token{c.emu, binding_desc + offsetof(flip_binding_desc, composition_token)};
-            if (!composition_token.try_write(0))
+            if (!binding_id.try_write(0))
             {
                 return STATUS_ACCESS_VIOLATION;
             }
 
-            surface->replace_binding(
-                c.proc, {.window = desc->window,
-                         .present_limit_semaphore = c.proc.retain_object(desc->present_limit_semaphore).value_or(object_reference{}),
-                         .objects = std::move(objects)});
+            auto present_limit_semaphore = c.proc.retain_object(desc->present_limit_semaphore).value_or(object_reference{});
+            c.proc.release_object(surface->binding.present_limit_semaphore);
+            surface->binding = {.window = desc->window, .present_limit_semaphore = present_limit_semaphore, .objects = std::move(objects)};
             return STATUS_SUCCESS;
         }
 
@@ -127,7 +117,8 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            surface->replace_binding(c.proc, {});
+            c.proc.release_object(surface->binding.present_limit_semaphore);
+            surface->binding = {};
             return STATUS_SUCCESS;
         }
 

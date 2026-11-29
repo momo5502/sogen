@@ -331,6 +331,81 @@ namespace sogen
 
     static_assert(sizeof(EMU_D3DKMT_ENUMADAPTERS3) == 0x18);
 
+    struct EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION
+    {
+        UINT32 NbSegments;
+        UINT32 NodeCount;
+        UINT32 VidPnSourceCount;
+        UINT32 VSyncEnabled;
+        UINT32 TdrDetectedCount;
+        UINT32 Padding;
+        int64_t ZeroLengthDmaBuffers;
+        UINT64 RestartedPeriod;
+        UINT8 Counters[672];
+        UINT64 Flags;
+        UINT64 Reserved[7];
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION) == 0x308);
+    static_assert(offsetof(EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION, Flags) == 0x2C8);
+
+    struct EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION
+    {
+        UINT64 CommitLimit;
+        UINT64 BytesCommitted;
+        UINT64 BytesResident;
+        UINT64 TotalBytesEvicted;
+        UINT32 AllocsCommitted;
+        UINT32 AllocsResident;
+        UINT32 Aperture;
+        UINT32 Padding;
+        UINT64 TotalBytesEvictedByPriority[5];
+        UINT64 SystemMemoryEndAddress;
+        UINT64 PowerFlags;
+        UINT64 SegmentProperties;
+        UINT64 Reserved[5];
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION) == 0x98);
+
+    enum class EMU_D3DKMT_QUERYSTATISTICS_TYPE : UINT32
+    {
+        Adapter2 = 11,
+        Segment2 = 12,
+    };
+
+    struct EMU_D3DKMT_QUERYSTATISTICS
+    {
+        EMU_D3DKMT_QUERYSTATISTICS_TYPE Type;
+        LUID AdapterLuid;
+        UINT64 hProcess;
+
+        union
+        {
+            UINT8 QueryResult[0x308];
+            EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION AdapterInformation;
+            EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION SegmentInformation;
+        };
+
+        union
+        {
+            struct
+            {
+                UINT16 PhysicalAdapterIndex;
+            } QueryAdapter2;
+
+            struct
+            {
+                UINT16 PhysicalAdapterIndex;
+                UINT16 SegmentId;
+            } QuerySegment2;
+        };
+    };
+
+    static_assert(offsetof(EMU_D3DKMT_QUERYSTATISTICS, QueryResult) == 0x18);
+    static_assert(offsetof(EMU_D3DKMT_QUERYSTATISTICS, QueryAdapter2) == 0x320);
+    static_assert(sizeof(EMU_D3DKMT_QUERYSTATISTICS) == 0x328);
+
     struct EMU_D3DKMT_GET_PROPERTIES
     {
         UINT32 PropertyId;
@@ -339,8 +414,6 @@ namespace sogen
         UINT64 pBuffer;
         UINT64 Reserved2[2];
     };
-
-    static_assert(sizeof(EMU_D3DKMT_GET_PROPERTIES) == 0x28);
 
     struct EMU_DXGK_PREFERRED_ADAPTER_INFO
     {
@@ -433,14 +506,6 @@ namespace sogen
         KMTQAITYPE_WDDM_3_0_CAPS = 77,
     };
 
-    struct EMU_D3DKMT_UMDFILENAMEINFO
-    {
-        UINT32 Version;
-        char16_t UmdFileName[260];
-    };
-
-    static_assert(sizeof(EMU_D3DKMT_UMDFILENAMEINFO) == 524);
-
     struct EMU_D3DKMT_QUERYADAPTERINFO
     {
         UINT32 hAdapter;
@@ -466,7 +531,12 @@ namespace sogen
 
     struct EMU_D3DKMT_CREATEDEVICE
     {
-        UINT64 hAdapter;
+        union
+        {
+            UINT32 hAdapter;
+            UINT64 pAdapter;
+        };
+
         UINT32 Flags;
         UINT32 hDevice;
         UINT64 pCommandBuffer;
@@ -476,6 +546,10 @@ namespace sogen
         UINT64 pPatchLocationList;
         UINT32 PatchLocationListSize;
     };
+
+    static_assert(sizeof(EMU_D3DKMT_CREATEDEVICE) == 0x40);
+    static_assert(offsetof(EMU_D3DKMT_CREATEDEVICE, Flags) == 0x8);
+    static_assert(offsetof(EMU_D3DKMT_CREATEDEVICE, hDevice) == 0xC);
 
     struct EMU_D3DKMT_CREATEPAGINGQUEUE
     {
@@ -502,6 +576,47 @@ namespace sogen
     };
 
     static_assert(sizeof(EMU_D3DKMT_CREATECONTEXTVIRTUAL) == 0x28);
+
+    struct EMU_D3DKMT_SETCONTEXTINPROCESSSCHEDULINGPRIORITY
+    {
+        UINT32 hContext;
+        INT32 Priority;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_SETCONTEXTINPROCESSSCHEDULINGPRIORITY) == 0x8);
+
+    struct EMU_D3DKMT_SETQUEUEDLIMIT
+    {
+        UINT32 hDevice;
+        UINT32 Type;
+
+        union
+        {
+            UINT32 QueuedPresentLimit;
+
+            struct
+            {
+                UINT32 VidPnSourceId;
+                UINT32 QueuedPendingFlipLimit;
+            } PendingFlip;
+        };
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_SETQUEUEDLIMIT) == 0x10);
+
+    struct EMU_D3DDDI_MAKERESIDENT
+    {
+        UINT32 hPagingQueue;
+        UINT32 NumAllocations;
+        UINT64 AllocationList;
+        UINT64 PriorityList;
+        UINT32 Flags;
+        UINT64 PagingFenceValue;
+        UINT64 NumBytesToTrim;
+    };
+
+    static_assert(sizeof(EMU_D3DDDI_MAKERESIDENT) == 0x30);
+    static_assert(offsetof(EMU_D3DDDI_MAKERESIDENT, PagingFenceValue) == 0x20);
 
     struct EMU_D3DDDI_SYNCHRONIZATIONOBJECTINFO2
     {
@@ -647,26 +762,6 @@ namespace sogen
         UINT32 BroadcastContextCount;
     };
 
-    struct EMU_D3DKMT_FLIP_TOKEN_PREFIX
-    {
-        uint32_t model;
-        uint32_t token_size;
-        uint64_t binding_id;
-        uint64_t fence_value;
-        uint64_t logical_surface;
-        std::array<std::byte, 0x10> context;
-        uint64_t present_limit_semaphore_id;
-        uint32_t flip_interval;
-    };
-
-    struct EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN
-    {
-        EMU_D3DKMT_PRESENT prefix;
-        uint32_t broadcast_contexts[64];
-        uint64_t present_limit_semaphore;
-        EMU_D3DKMT_FLIP_TOKEN_PREFIX token;
-    };
-
     struct EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE
     {
         uint32_t device;
@@ -676,8 +771,6 @@ namespace sogen
         BOOLEAN allow_access;
     };
 
-    static_assert(offsetof(EMU_D3DKMT_FLIP_TOKEN_PREFIX, present_limit_semaphore_id) == 0x30);
-    static_assert(offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, token) == 0x168);
     static_assert(sizeof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE) == 0x20);
     static_assert(offsetof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE, process) == 0x10);
     static_assert(offsetof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE, allow_access) == 0x18);
@@ -820,7 +913,7 @@ namespace sogen
         union
         {
             UINT32 State;
-            UINT32 DeviceExecutionState;
+            UINT32 ExecutionState;
             UINT32 PresentState;
             UINT32 ResetState;
         };

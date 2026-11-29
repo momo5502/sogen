@@ -192,8 +192,6 @@ namespace sogen
         }
     };
 
-    struct process_context;
-
     struct composition_binding
     {
         uint64_t window{};
@@ -204,8 +202,6 @@ namespace sogen
     struct composition_surface : ref_counted_object
     {
         composition_binding binding{};
-
-        void replace_binding(process_context& proc, composition_binding replacement);
 
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
