@@ -119,14 +119,17 @@ namespace sogen
             if (value.type == handle_types::device)
             {
                 auto* device = c.proc.devices.get(h);
-                if (device && device->ref_count == 1)
+                if (device && device->ref_count == 1 && device->is_last_file_reference())
                 {
-                    const auto* pipe = device->is_last_file_reference() ? device->get_internal_device<named_pipe>() : nullptr;
-                    if (pipe)
+                    // The file's cleanup: its pending requests complete as cancelled, through its completion port too.
+                    device->cancel_io(c.win_emu, 0);
+                    if (const auto* pipe = device->get_internal_device<named_pipe>())
                     {
-                        device->cancel_io(c.win_emu, 0);
                         pipe->complete_waits_if_last_server_end(c.win_emu);
                     }
+                }
+                if (device && device->ref_count == 1)
+                {
                     device->release_references(c.proc);
                 }
             }
