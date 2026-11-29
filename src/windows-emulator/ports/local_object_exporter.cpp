@@ -263,7 +263,7 @@ namespace sogen
                 }
 
                 // Every map procedure starts with the object UUID and the lookup tower (a conformant twr_t: its conformance, its
-                // length and its octets). ept_map passes both as [unique] pointers; the authenticated map procedures that rpcrt4
+                // length and its octets). ept_map passes both as full pointers; the authenticated map procedures that rpcrt4
                 // uses to resolve endpoints pass both by reference, inline. Some add parameters before the entry handle;
                 // max_towers is always the last argument.
                 const bool by_reference = procedure != endpoint_mapper_map;
