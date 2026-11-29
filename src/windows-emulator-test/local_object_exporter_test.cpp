@@ -175,18 +175,23 @@ namespace sogen::test
             return tower;
         }
 
-        // The tower's conformance, length and octets, then the arguments after it, ending with max_towers. ept_map has no
-        // SID argument (`sid` is nullopt).
-        void write_map_tail(utils::aligned_binary_writer& writer, const std::vector<uint8_t>& tower, const std::optional<bool> sid)
+        enum class sid_argument
+        {
+            none,
+            null,
+            local_service,
+        };
+
+        void write_map_tail(utils::aligned_binary_writer& writer, const std::vector<uint8_t>& tower, const sid_argument sid)
         {
             writer.write_pointer_sized(tower.size());
             writer.write<uint32_t>(static_cast<uint32_t>(tower.size()));
             writer.write(tower.data(), tower.size(), 1);
             writer.align_to(4);
-            if (sid)
+            if (sid != sid_argument::none)
             {
-                writer.write_ndr_pointer(*sid);
-                if (*sid)
+                writer.write_ndr_pointer(sid == sid_argument::local_service);
+                if (sid == sid_argument::local_service)
                 {
                     constexpr std::array<uint8_t, 8> local_service{1, 1, 0, 0, 0, 0, 0, 5};
                     writer.write_pointer_sized(1);
@@ -209,19 +214,19 @@ namespace sogen::test
                 writer.write(object->data(), object->size(), 4);
             }
             writer.write_ndr_pointer(true);
-            write_map_tail(writer, tower, std::nullopt);
+            write_map_tail(writer, tower, sid_argument::none);
             return request;
         }
 
         // The authenticated map procedures (7 and 8) pass the object UUID and the tower by reference: inline, without pointers.
-        // A [unique] SID from the binding's authentication follows the tower; `with_sid` sends S-1-5-19 or a null pointer.
+        // A [unique] SID from the binding's authentication follows the tower, an argument ept_map doesn't have.
         std::vector<uint8_t> map_auth_request(const size_t width, const std::array<uint8_t, 16>& object, const std::vector<uint8_t>& tower,
-                                              const bool with_sid)
+                                              const sid_argument sid)
         {
             std::vector<uint8_t> request;
             utils::aligned_binary_writer writer(request, width);
             writer.write(object.data(), object.size(), 4);
-            write_map_tail(writer, tower, with_sid);
+            write_map_tail(writer, tower, sid);
             return request;
         }
 
@@ -250,20 +255,21 @@ namespace sogen::test
         constexpr std::array<uint8_t, 16> nil_object{};
         constexpr std::array<uint8_t, 16> other_interface{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
         // rpcrt4 calls procedure 7 only with a SID, and procedure 8 with or without one.
-        for (const auto& [procedure, with_sid] : {std::pair{7u, true}, std::pair{8u, false}, std::pair{8u, true}})
+        for (const auto& [procedure, sid] :
+             {std::pair{7u, sid_argument::local_service}, std::pair{8u, sid_argument::null}, std::pair{8u, sid_argument::local_service}})
         {
             for (const size_t width : {size_t{4}, size_t{8}})
             {
                 this->bind(u"\\RPC Control\\epmapper", endpoint_mapper_interface, width);
                 auto result = this->call(
-                    procedure, map_auth_request(width, nil_object, lookup_tower(nsi_service_interface, {.ndr64 = width == 8}), with_sid));
+                    procedure, map_auth_request(width, nil_object, lookup_tower(nsi_service_interface, {.ndr64 = width == 8}), sid));
                 ASSERT_EQ(STATUS_SUCCESS, result.status);
                 ASSERT_TRUE(result.payload.has_value());
                 EXPECT_TRUE(contains(*result.payload, "SogenNsiService"));
                 EXPECT_EQ(0u, read<uint32_t>(*result.payload, result.payload->size() - 4));
 
                 // The NSI interface id as the object UUID does not name the tower's interface.
-                result = this->call(procedure, map_auth_request(width, nsi_service_interface, lookup_tower(other_interface), with_sid));
+                result = this->call(procedure, map_auth_request(width, nsi_service_interface, lookup_tower(other_interface), sid));
                 ASSERT_TRUE(result.payload.has_value());
                 EXPECT_EQ(0x16c9a0d6u, read<uint32_t>(*result.payload, result.payload->size() - 4));
             }
