@@ -53,6 +53,7 @@ extern "C"
     void umi_engine_destroy(umi_engine*);
     int32_t umi_map(const umi_engine*, uint64_t address, uint64_t size, uint8_t permissions);
     int32_t umi_unmap(const umi_engine*, uint64_t address, uint64_t size);
+    int32_t umi_map_external(const umi_engine*, uint64_t address, uint64_t size, uint8_t permissions);
     int32_t umi_protect(const umi_engine*, uint64_t address, uint64_t size, uint8_t permissions);
     int32_t umi_reserve(const umi_engine*, uint64_t address, uint64_t size);
     void umi_release(const umi_engine*, uint64_t address, uint64_t size);
@@ -1364,6 +1365,27 @@ namespace sogen::umi
             {
                 throw std::runtime_error("Failed to map memory");
             }
+        }
+
+        bool supports_host_memory_mapping() const override
+        {
+            return true;
+        }
+
+        bool host_memory_mapping_requires_identity() const override
+        {
+            return true;
+        }
+
+        bool host_memory_can_stay_in_place() const override
+        {
+            return true;
+        }
+
+        bool map_host_memory(const uint64_t address, const size_t size, void* host_pointer, const memory_permission permissions) override
+        {
+            return address == reinterpret_cast<uint64_t>(host_pointer) &&
+                   umi_map_external(this->engine_, address, size, to_umi_permissions(permissions)) == result_ok;
         }
 
         void unmap_memory(const uint64_t address, const size_t size) override
