@@ -33,6 +33,21 @@ namespace sogen
         {
             return std::nullopt;
         }
+
+        // The guest reads the host kernel's KUSER_SHARED_DATA, which the backend cannot replace with an emulated one, so
+        // neither an intercepted page nor guest time decoupled from the host is possible.
+        virtual bool guest_sees_host_shared_data() const
+        {
+            return false;
+        }
+
+        // Whether a guest fault is still reported when the guest's stack pointer addresses memory it cannot write. Backends
+        // whose guest runs on the host CPU take the fault on the guest's own stack, where the host kernel then cannot
+        // deliver it.
+        virtual bool reports_faults_without_a_writable_stack() const
+        {
+            return true;
+        }
     };
 
     template <typename Traits>

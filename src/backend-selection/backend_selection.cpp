@@ -15,6 +15,10 @@
 #include <icicle_x86_64_emulator.hpp>
 #endif
 
+#if defined(SOGEN_ENABLE_UMI)
+#include <umi_x86_64_emulator.hpp>
+#endif
+
 #if defined(_M_ARM64) && !defined(__MINGW64__)
 #include <whp_arm64_emulator.hpp>
 #elif defined(_WIN64) && !defined(__MINGW64__)
@@ -64,6 +68,11 @@ namespace sogen
                 return whp::create_x86_64_emulator(vcpu_count);
 #else
                 break;
+#endif
+
+#if defined(SOGEN_ENABLE_UMI)
+            case backend_type::umi:
+                return umi::create_x86_64_emulator(vcpu_count);
 #endif
 
 #if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__amd64__))
@@ -250,6 +259,14 @@ namespace sogen
             if (env && (env == "1"sv || env == "true"sv))
             {
                 backend = backend_type::hvf;
+            }
+        }
+
+        {
+            const auto* env = getenv("EMULATOR_UMI");
+            if (env && (env == "1"sv || env == "true"sv))
+            {
+                backend = backend_type::umi;
             }
         }
 

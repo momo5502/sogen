@@ -857,6 +857,23 @@ namespace sogen
             return settings.use_instruction_precision && emu.get_guest_cpu(0).supports_instruction_counting() &&
                    emu.supports_global_memory_execution_hooks();
         }
+
+        std::unique_ptr<guest_machine> validate_machine(std::unique_ptr<guest_machine> emu, const emulator_settings& settings,
+                                                        const bool custom_clock)
+        {
+            const auto precision = runs_with_instruction_precision(settings, *emu);
+            if (emu->guest_sees_host_shared_data() &&
+                (precision || settings.use_relative_time || custom_clock || settings.keep_guest_time_across_snapshots ||
+                 intercepts_kusd(settings, precision, *emu)))
+            {
+                throw std::invalid_argument("The " + emu->get_name() +
+                                            " backend shows the guest the host's KUSER_SHARED_DATA and time: instruction precision, "
+                                            "relative time, a custom clock, guest time kept across snapshots and an intercepted KUSD "
+                                            "are unavailable");
+            }
+
+            return emu;
+        }
     }
 
     PEMachineType get_application_machine(const emulator_settings& settings, application_settings app_settings)
@@ -906,7 +923,7 @@ namespace sogen
 
     windows_emulator::windows_emulator(std::unique_ptr<guest_machine> emu, const emulator_settings& settings, emulator_callbacks callbacks,
                                        emulator_interfaces interfaces)
-        : emu_(std::move(emu)),
+        : emu_(validate_machine(std::move(emu), settings, interfaces.clock != nullptr)),
           use_native_timestamp_counter_(!interfaces.clock && !settings.use_relative_time &&
                                         this->emu_->supports_native_timestamp_counter()),
           clock_(std::make_unique<scheduler_clock>(get_clock(interfaces, this->executed_instructions_, settings.use_relative_time))),

@@ -1,0 +1,10 @@
+[package]
+name = "umi_bridge"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+umi = { git = "https://github.com/momo5502/umi", rev = "43bbfae0eb7afa57b676eefff312f71db9e68074" }

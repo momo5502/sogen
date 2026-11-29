@@ -83,12 +83,12 @@
 #include <utility>
 #include <vector>
 #include <algorithm>
-#include <charconv>
 #include <ranges>
 #include <string_view>
 
 #include <utils/object.hpp>
 #include <utils/io.hpp>
+#include <utils/host_mappings.hpp>
 #include <utils/finally.hpp>
 #include <utils/host_watchpoints.hpp>
 #include <utils/shared_host_buffer.hpp>
@@ -196,48 +196,10 @@ namespace sogen::fex
 
         std::vector<host_reserved_range> read_host_mappings_linux(const uint64_t window_start, const uint64_t window_end)
         {
-            std::vector<std::byte> data;
-            if (!utils::io::read_file("/proc/self/maps", &data))
+            std::vector<host_reserved_range> ranges{};
+            for (const auto& mapping : utils::read_host_mappings(window_start, window_end))
             {
-                throw std::runtime_error("FEX backend failed to enumerate host mappings");
-            }
-
-            const std::string_view maps{reinterpret_cast<const char*>(data.data()), data.size()};
-
-            std::vector<host_reserved_range> ranges;
-
-            for (auto line : maps | std::views::split('\n'))
-            {
-                const auto dash = std::ranges::find(line, '-');
-                if (dash == line.end())
-                {
-                    continue;
-                }
-
-                uint64_t mapping_start, mapping_end;
-
-                const char* begin = std::to_address(line.begin());
-                const char* separator = std::to_address(dash);
-                const char* end = std::to_address(line.end());
-
-                const auto [p1, ec1] = std::from_chars(begin, separator, mapping_start, 16);
-                const auto [p2, ec2] = std::from_chars(separator + 1, end, mapping_end, 16);
-
-                if (ec1 != std::errc{} || ec2 != std::errc{})
-                {
-                    continue;
-                }
-
-                const auto hit_start = std::max(mapping_start, window_start);
-                const auto hit_end = std::min(mapping_end, window_end);
-
-                if (hit_start < hit_end)
-                {
-                    ranges.push_back({
-                        .address = hit_start,
-                        .size = static_cast<size_t>(hit_end - hit_start),
-                    });
-                }
+                ranges.push_back({.address = mapping.start, .size = static_cast<size_t>(mapping.end - mapping.start)});
             }
 
             return ranges;

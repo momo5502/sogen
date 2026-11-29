@@ -50,7 +50,7 @@ namespace sogen
             static const std::map<std::string, backend_type> backends{
                 {"unicorn", backend_type::unicorn}, {"icicle", backend_type::icicle}, {"whp", backend_type::whp},
                 {"kvm", backend_type::kvm},         {"fex", backend_type::fex},       {"hvf", backend_type::hvf},
-                {"seccomp", backend_type::seccomp},
+                {"seccomp", backend_type::seccomp}, {"umi", backend_type::umi},
             };
             return backends;
         }
@@ -709,7 +709,8 @@ namespace sogen
                                                                     : get_x86_64_emulator_backend_from_environment();
         }
 
-        // Under a hypervisor, precision turns every guest instruction into a VM exit, so it has to be asked for there.
+        // Under a hypervisor, precision turns every guest instruction into a VM exit, and under umi into an exit from the
+        // translated code, so it has to be asked for there.
         // Reproducible runs keep it: their clock advances with the executed instruction count. Without --backend the
         // backend comes from the environment, and which environment answers depends on the guest machine, so a run
         // whose machine is not known yet keeps precision.
@@ -727,7 +728,7 @@ namespace sogen
 
             const auto backend = options.backend ? *options.backend : backend_from_environment_for(*machine);
 
-            return backend != backend_type::hvf;
+            return backend != backend_type::hvf && backend != backend_type::umi;
         }
 
 #ifdef __APPLE__
@@ -749,7 +750,7 @@ namespace sogen
             return {
                 .use_relative_time = options.reproducible,
                 .use_instruction_precision = uses_instruction_precision(options, machine),
-                .intercept_rdtsc = options.native_timing ? std::optional{false} : std::nullopt,
+                .intercept_rdtsc = (options.native_timing || backend == backend_type::umi) ? std::optional{false} : std::nullopt,
                 // Elsewhere the emulator keeps the page plain where its interrupt thread can keep the time current.
                 .intercept_kusd = (kusd_needs_intercept || backend == backend_type::seccomp) ? std::optional{true} : std::nullopt,
                 .keep_guest_time_across_snapshots = options.keep_guest_time,
@@ -1392,8 +1393,9 @@ namespace sogen
                 ->check(CLI::IsMember({"offline", "live"}));
 
             std::string backend_name{};
-            app.add_option("--backend", backend_name, "Select CPU backend: unicorn, icicle, whp, kvm, fex, hvf or seccomp (overrides env)")
-                ->check(CLI::IsMember({"unicorn", "icicle", "whp", "kvm", "fex", "hvf", "seccomp"}));
+            app.add_option("--backend", backend_name,
+                           "Select CPU backend: unicorn, icicle, whp, kvm, fex, hvf, seccomp or umi (overrides env)")
+                ->check(CLI::IsMember({"unicorn", "icicle", "whp", "kvm", "fex", "hvf", "seccomp", "umi"}));
 
             std::vector<std::string> tracked_modules{};
             app.add_option("-m,--module", tracked_modules, "Specify module(s) to track")->allow_extra_args(false);
