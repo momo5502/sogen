@@ -92,6 +92,7 @@ namespace sogen
             uint64_t window_handle{};
             uint32_t source_handle{};
             uint32_t destination_handle{};
+            std::optional<bool> vsync{};
             uint32_t flags{};
             int32_t source_left{};
             int32_t source_top{};
@@ -103,6 +104,7 @@ namespace sogen
                 buffer.write(this->window_handle);
                 buffer.write(this->source_handle);
                 buffer.write(this->destination_handle);
+                buffer.write_optional(this->vsync);
                 buffer.write(this->flags);
                 buffer.write(this->source_left);
                 buffer.write(this->source_top);
@@ -115,6 +117,7 @@ namespace sogen
                 buffer.read(this->window_handle);
                 buffer.read(this->source_handle);
                 buffer.read(this->destination_handle);
+                buffer.read_optional(this->vsync);
                 buffer.read(this->flags);
                 buffer.read(this->source_left);
                 buffer.read(this->source_top);
@@ -157,7 +160,8 @@ namespace sogen
         uint32_t queued_submission_count(uint32_t context_handle) const;
         bool valid_submission_events(process_context& proc, const submission_events& events) const;
         NTSTATUS submit(process_context& proc, std::span<const uint32_t> context_handles, std::optional<submission_events> events);
-        NTSTATUS present(windows_emulator& win_emu, uint32_t context_handle, const present_request& request);
+        NTSTATUS present(windows_emulator& win_emu, uint32_t context_handle, const present_request& request,
+                         handle composition_surface = {});
         NTSTATUS signal_from_gpu(windows_emulator& win_emu, std::span<const uint32_t> context_handles, std::vector<fence_point> points,
                                  handle notification, bool at_submission, bool allow_rewind);
         NTSTATUS signal_from_cpu(windows_emulator& win_emu, const std::vector<fence_point>& points, bool allow_rewind);
@@ -169,6 +173,7 @@ namespace sogen
         paging_queue create_paging_queue(memory_manager& memory, uint32_t device);
         NTSTATUS make_resident(uint32_t queue, std::span<const uint32_t> allocations) const;
         bool can_share(uint32_t handle) const;
+        bool has_resource(uint32_t resource, std::optional<uint32_t> device = {}) const;
         bool destroy_paging_queue(windows_emulator& win_emu, uint32_t handle);
         bool destroy_monitored_fence(windows_emulator& win_emu, uint32_t fence_handle);
         uint32_t create_resource();
@@ -235,9 +240,18 @@ namespace sogen
             }
         };
 
+        struct pending_present
+        {
+            present_request request;
+            object_reference present_limit_semaphore{};
+
+            void serialize(utils::buffer_serializer& buffer) const;
+            void deserialize(utils::buffer_deserializer& buffer);
+        };
+
         struct queued_operation
         {
-            std::variant<warp_submission, present_request, uint64_t> value{warp_submission{}};
+            std::variant<warp_submission, pending_present, uint64_t> value{warp_submission{}};
 
             void serialize(utils::buffer_serializer& buffer) const;
             void deserialize(utils::buffer_deserializer& buffer);
@@ -364,7 +378,9 @@ namespace sogen
         void release_signal(windows_emulator& win_emu, gpu_signal& signal);
         void finish_signal(windows_emulator& win_emu, gpu_signal& signal);
         void reach_signal(windows_emulator& win_emu, uint64_t signal_id);
-        void retire_present(windows_emulator& win_emu, const present_request& request);
+        void retire_present(windows_emulator& win_emu, pending_present& present);
+        static NTSTATUS execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
+                                        const std::optional<RECT>& source);
         bool advance_context(windows_emulator& win_emu, context& context);
         void discard_context(windows_emulator& win_emu, context& context);
         static void finish_context(windows_emulator& win_emu, context& context);

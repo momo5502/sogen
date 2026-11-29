@@ -43,6 +43,12 @@ namespace sogen
         rgba8,
     };
 
+    struct ui_present_options
+    {
+        std::optional<bool> vsync{};
+        std::function<void()> completion{};
+    };
+
     struct ui_surface_desc
     {
         int width{};
@@ -154,8 +160,12 @@ namespace sogen
         {
         }
 
-        virtual void present_surface(const hwnd /*window*/, const ui_surface_desc& /*surface*/)
+        virtual void present_surface(const hwnd /*window*/, const ui_surface_desc& /*surface*/, ui_present_options options = {})
         {
+            if (options.completion)
+            {
+                options.completion();
+            }
         }
 
         // These two wait for the UI thread, which takes the emulator's kernel lock to deliver input. Callers must not
