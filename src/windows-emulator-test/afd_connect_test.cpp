@@ -6,6 +6,17 @@
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtClose(const syscall_context& c, handle h);
+    NTSTATUS handle_NtDuplicateObject(const syscall_context& c, handle source_process_handle, handle source_handle,
+                                      handle target_process_handle, emulator_object<handle> target_handle, ACCESS_MASK desired_access,
+                                      ULONG handle_attributes, ULONG options);
+    NTSTATUS handle_NtSetInformationFile(const syscall_context& c, handle file_handle,
+                                         emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, uint64_t file_information,
+                                         ULONG length, FILE_INFORMATION_CLASS info_class);
+    NTSTATUS handle_NtDeviceIoControlFile(const syscall_context& c, handle file_handle, handle event, emulator_pointer apc_routine,
+                                          emulator_pointer apc_context,
+                                          emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, ULONG io_control_code,
+                                          emulator_pointer input_buffer, ULONG input_buffer_length, emulator_pointer output_buffer,
+                                          ULONG output_buffer_length);
 }
 
 namespace sogen::test
@@ -581,7 +592,10 @@ namespace sogen::test
         EXPECT_EQ(0, memcmp(received.data(), request.data(), request.size()));
     }
 
-    TEST_F(AfdConnectTest, ClosingTheSocketCancelsItsPendingRequests)
+    // A socket bound to a completion port, with a receive and a poll pending on it, closed through a duplicate of its handle
+    // and then its own: the requests stay pending until the last handle goes, then complete cancelled, once each, through
+    // the port.
+    TEST_F(AfdConnectTest, ClosingTheSocketsLastHandleCancelsItsPendingRequestsThroughItsPort)
     {
         ASSERT_EQ(STATUS_SUCCESS, this->bind());
         ASSERT_EQ(STATUS_SUCCESS, this->super_connect(loopback(listener_port)));
@@ -589,21 +603,25 @@ namespace sogen::test
         const auto accepted = this->listener->accept(peer);
         ASSERT_NE(accepted, nullptr);
 
-        // A receive and a poll, each with its own status block, both waiting for data that never comes.
+        const syscall_context c{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+        constexpr uint64_t key = 0x5150;
+        const auto port = this->emu->process.io_completions.store(io_completion{});
+        this->emu->memory.write_memory(this->storage + output_offset, port);
+        this->emu->memory.write_memory(this->storage + output_offset + 8, key);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationFile(c, this->endpoint, this->status_block(),
+                                                                        this->storage + output_offset, 16, FileCompletionInformation));
+
         constexpr uint64_t receive_status_offset = 0x900;
         constexpr uint64_t poll_offset = 0x980;
         constexpr uint64_t poll_status_offset = 0x9E0;
-        const auto pend = [&](const ULONG code, const uint64_t input, const ULONG length, const uint64_t status) {
-            this->emu->memory.write_memory(this->storage + status, std::array<std::byte, 16>{}.data(), 16);
-            io_device_context request{this->emu->memory};
-            request.source_handle = this->endpoint;
-            request.io_control_code = code;
-            request.io_status_block = {this->emu->memory, this->storage + status};
-            request.input_buffer = input;
-            request.input_buffer_length = length;
-            request.output_buffer = code == ioctl_afd_poll ? input : 0;
-            request.output_buffer_length = code == ioctl_afd_poll ? length : 0;
-            return this->emu->process.devices.get(this->endpoint)->execute_ioctl(*this->emu, request);
+        constexpr uint64_t receive_context = 0xA0;
+        constexpr uint64_t poll_context = 0xA1;
+        const auto request = [&](const uint64_t apc_context, const uint64_t status, const ULONG code, const uint64_t input,
+                                 const ULONG input_length, const uint64_t output, const ULONG output_length) {
+            return syscalls::handle_NtDeviceIoControlFile(c, this->endpoint, {}, 0, apc_context,
+                                                          {this->emu->memory, this->storage + status}, code, input, input_length, output,
+                                                          output_length);
         };
 
         // WSABUF: len, then the buffer pointer at 8. AFD_RECV_INFO: the WSABUF array, its count and the AFD and TDI flags.
@@ -622,8 +640,8 @@ namespace sogen::test
         memcpy(receive.data() + 8, &count, sizeof(count));
         memcpy(receive.data() + 16, &tdi_receive_normal, sizeof(tdi_receive_normal));
         this->emu->memory.write_memory(this->storage + input_offset, receive.data(), receive.size());
-        ASSERT_EQ(STATUS_PENDING,
-                  pend(ioctl_afd_receive, this->storage + input_offset, static_cast<ULONG>(receive.size()), receive_status_offset));
+        ASSERT_EQ(STATUS_PENDING, request(receive_context, receive_status_offset, ioctl_afd_receive, this->storage + input_offset,
+                                          static_cast<ULONG>(receive.size()), 0, 0));
 
         AFD_POLL_INFO<EmulatorTraits<Emu64>> poll{};
         poll.Timeout.QuadPart = std::numeric_limits<LONGLONG>::max();
@@ -631,13 +649,38 @@ namespace sogen::test
         poll.Handles[0].Handle = this->endpoint.bits;
         poll.Handles[0].PollEvents = AFD_POLL_RECEIVE;
         this->emu->memory.write_memory(this->storage + poll_offset, &poll, sizeof(poll));
-        ASSERT_EQ(STATUS_PENDING, pend(ioctl_afd_poll, this->storage + poll_offset, sizeof(poll), poll_status_offset));
+        ASSERT_EQ(STATUS_PENDING, request(poll_context, poll_status_offset, ioctl_afd_poll, this->storage + poll_offset, sizeof(poll),
+                                          this->storage + poll_offset, sizeof(poll)));
 
-        const syscall_context c{
-            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
-        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, this->endpoint));
-
+        const auto packets = [&] {
+            std::map<uint64_t, io_completion_message> by_context{};
+            io_completion_message message{};
+            while (this->emu->process.io_completions.get(port)->dequeue(message))
+            {
+                EXPECT_TRUE(by_context.emplace(message.apc_context, message).second) << "completed twice: " << message.apc_context;
+            }
+            return by_context;
+        };
         const auto status = [&](const uint64_t offset) { return this->emu->memory.read_memory<NTSTATUS>(this->storage + offset); };
+
+        const emulator_object<handle> duplicate{this->emu->memory, this->storage + output_offset};
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtDuplicateObject(c, CURRENT_PROCESS, this->endpoint, CURRENT_PROCESS, duplicate, 0, 0, 0x2));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, this->endpoint));
+        EXPECT_TRUE(packets().empty());
+        EXPECT_NE(STATUS_CANCELLED, status(receive_status_offset));
+        EXPECT_NE(STATUS_CANCELLED, status(poll_status_offset));
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, duplicate.read()));
+        const auto completed = packets();
+        ASSERT_EQ(2u, completed.size());
+        for (const auto context : {receive_context, poll_context})
+        {
+            SCOPED_TRACE(context);
+            ASSERT_TRUE(completed.contains(context));
+            EXPECT_EQ(key, completed.at(context).key_context);
+            EXPECT_EQ(STATUS_CANCELLED, completed.at(context).io_status_block.Status);
+        }
         EXPECT_EQ(STATUS_CANCELLED, status(receive_status_offset));
         EXPECT_EQ(STATUS_CANCELLED, status(poll_status_offset));
     }
