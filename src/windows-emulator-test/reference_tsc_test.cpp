@@ -237,8 +237,20 @@ namespace sogen::test
 
         const auto counter = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
         const syscall_context c{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+#ifdef _WIN32
+        LARGE_INTEGER before{};
+        QueryPerformanceCounter(&before);
+#endif
         ASSERT_EQ(STATUS_SUCCESS,
                   syscalls::handle_NtQueryPerformanceCounter(c, {emu.memory, counter}, {emu.memory, counter + sizeof(LARGE_INTEGER)}));
+#ifdef _WIN32
+        LARGE_INTEGER after{};
+        QueryPerformanceCounter(&after);
+        // ntdll takes the frequency from the page, not from this call: the counter has to be the host's too.
+        const auto guest_counter = emu.memory.read_memory<int64_t>(counter);
+        EXPECT_GE(guest_counter, before.QuadPart);
+        EXPECT_LE(guest_counter, after.QuadPart);
+#endif
         EXPECT_EQ(emu.memory.read_memory<int64_t>(counter + sizeof(LARGE_INTEGER)), guest_frequency);
     }
 
