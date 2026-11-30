@@ -71,11 +71,14 @@ namespace sogen
         {
             if (auto* entry = proc.get_object_as<semaphore>(reference))
             {
-                entry->release(1);
+                const auto [previous_count, released] = entry->release(1);
+                if (released)
+                {
+                    release_semaphore_units(*entry, previous_count);
+                }
             }
             proc.release_object(reference);
         }
-
     }
 
     uint32_t dxgk_state::create_device()
