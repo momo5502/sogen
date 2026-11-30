@@ -1485,6 +1485,14 @@ namespace sogen
     {
         this->active_window = window;
         this->focus_window = window;
+
+        // Windows gives this thread's queue the foreground as soon as the host activates (xxxSetForegroundWindow2), so a
+        // window the thread activates itself before reading its messages keeps it.
+        if (window != 0 && this->pending_input_activation != 0)
+        {
+            this->pending_input_activation = window;
+        }
+
         this->publish_client_thread_info();
     }
 
@@ -1615,6 +1623,11 @@ namespace sogen
         if (this->focus_window == window)
         {
             this->focus_window = 0;
+        }
+
+        if (this->pending_input_activation == window)
+        {
+            this->pending_input_activation = 0;
         }
 
         this->publish_client_thread_info();
@@ -1982,7 +1995,16 @@ namespace sogen
 
         if (this->await_msg.has_value())
         {
-            if (this->newest_hook(k_wh_getmessage) || !this->pending_sent_messages.empty())
+            if (!this->pending_sent_messages.empty())
+            {
+                return false;
+            }
+
+            // xxxRealInternalGetMessage runs the queue's events before it picks a message, so neither the wait's filter
+            // nor a WH_GETMESSAGE hook, which only sees the picked message, holds the activation back.
+            win_emu.apply_input_activation(*this);
+
+            if (this->newest_hook(k_wh_getmessage))
             {
                 return false;
             }
