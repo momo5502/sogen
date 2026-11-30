@@ -14,6 +14,23 @@ namespace sogen
     {
     }
 
+    // win32kfull's xxxDestroyWindow.
+    static bool precedes_owned_windows(const std::vector<qmsg>& message_queue)
+    {
+        if (message_queue.empty())
+        {
+            return false;
+        }
+
+        const auto message = message_queue.back().message;
+        return message == WM_UAHDESTROYWINDOW || message == WM_WINDOWPOSCHANGING || message == WM_WINDOWPOSCHANGED;
+    }
+
+    static window_destroy_step nc_destroy_step(const hwnd handle)
+    {
+        return {.handle = handle, .message = {.message = WM_NCDESTROY, .wParam = 0, .lParam = 0}};
+    }
+
     void window_destroy_orchestrator::start(window& root) const
     {
         this->push_frame(root, true);
@@ -36,6 +53,17 @@ namespace sogen
             {
                 this->unlink_window_from_parent_and_siblings(*win);
                 frame.unlink_pending = false;
+            }
+
+            if (frame.owned_windows_pending && !precedes_owned_windows(frame.message_queue))
+            {
+                if (const auto* owned = this->next_owned_window(*win))
+                {
+                    this->push_frame(*owned, true);
+                    continue;
+                }
+
+                frame.owned_windows_pending = false;
             }
 
             if (!frame.message_queue.empty())
@@ -71,15 +99,33 @@ namespace sogen
             }
 
             case window_destroy_phase::nc_destroy:
-                this->state_.nc_destroy_frames.push_back(std::move(frame));
-                this->state_.frames.pop_back();
-                continue;
+                if (!frame.is_direct_target)
+                {
+                    this->state_.nc_destroy_frames.push_back(std::move(frame));
+                    this->state_.frames.pop_back();
+                    continue;
+                }
+
+                if (auto step = this->advance_nc_destroy())
+                {
+                    return step;
+                }
+
+                frame.phase = window_destroy_phase::finalize;
+                return nc_destroy_step(frame.handle);
 
             case window_destroy_phase::finalize:
-                throw std::runtime_error("Invalid window destruction phase");
+                this->finalize_frame(frame, *win);
+                this->state_.frames.pop_back();
+                continue;
             }
         }
 
+        return this->advance_nc_destroy();
+    }
+
+    std::optional<window_destroy_step> window_destroy_orchestrator::advance_nc_destroy() const
+    {
         while (this->state_.nc_destroy_index < this->state_.nc_destroy_frames.size())
         {
             auto& frame = this->state_.nc_destroy_frames[this->state_.nc_destroy_index];
@@ -94,10 +140,7 @@ namespace sogen
             if (frame.phase == window_destroy_phase::nc_destroy)
             {
                 frame.phase = window_destroy_phase::finalize;
-                return window_destroy_step{
-                    .handle = frame.handle,
-                    .message = {.message = WM_NCDESTROY, .wParam = 0, .lParam = 0},
-                };
+                return nc_destroy_step(frame.handle);
             }
 
             this->finalize_frame(frame, *win);
@@ -107,6 +150,28 @@ namespace sogen
         this->state_.nc_destroy_frames.clear();
         this->state_.nc_destroy_index = 0;
         return std::nullopt;
+    }
+
+    // win32kfull's xxxDW_DestroyOwnedWindows.
+    const window* window_destroy_orchestrator::next_owned_window(const window& owner) const
+    {
+        for (auto& [_, candidate] : this->proc_.windows)
+        {
+            if (candidate.owner_handle != owner.handle)
+            {
+                continue;
+            }
+
+            if (candidate.thread_id == this->thread_.id)
+            {
+                return &candidate;
+            }
+
+            candidate.owner_handle = 0;
+            candidate.guest.access([](USER_WINDOW& guest_win) { guest_win.spwndOwner = 0; });
+        }
+
+        return nullptr;
     }
 
     hwnd window_destroy_orchestrator::find_window_by_guest_pointer(const uint64_t window_ptr) const
@@ -178,6 +243,8 @@ namespace sogen
     {
         window_destroy_frame frame{};
         frame.handle = win.handle;
+        frame.is_direct_target = is_direct_target;
+        frame.owned_windows_pending = is_direct_target && (win.style & WS_CHILD) == 0;
 
         if (is_direct_target && (win.style & WS_VISIBLE) != 0)
         {

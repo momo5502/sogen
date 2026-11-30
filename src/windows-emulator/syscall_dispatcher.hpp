@@ -175,6 +175,8 @@ namespace sogen
         std::vector<qmsg> message_queue{};
         window_destroy_phase phase{window_destroy_phase::messages};
         bool unlink_pending{true};
+        bool is_direct_target{};
+        bool owned_windows_pending{};
         uint64_t pending_window_pos_address{};
 
         void serialize(utils::buffer_serializer& buffer) const
@@ -186,6 +188,8 @@ namespace sogen
             buffer.write_vector(this->message_queue);
             buffer.write(this->phase);
             buffer.write(this->unlink_pending);
+            buffer.write(this->is_direct_target);
+            buffer.write(this->owned_windows_pending);
             buffer.write(this->pending_window_pos_address);
         }
 
@@ -198,6 +202,8 @@ namespace sogen
             buffer.read_vector(this->message_queue);
             buffer.read(this->phase);
             buffer.read(this->unlink_pending);
+            buffer.read(this->is_direct_target);
+            buffer.read(this->owned_windows_pending);
             buffer.read(this->pending_window_pos_address);
         }
     };

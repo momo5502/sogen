@@ -64,36 +64,48 @@ namespace sogen::test
             }
 
             hwnd create_window(const std::u16string_view class_name = k_plain_class, const uint32_t ex_style = 0,
-                               const uint32_t style = WS_POPUP)
+                               const uint32_t style = WS_POPUP, const hwnd owner = 0)
             {
+                const auto* owner_win = this->emu.process.windows.get(owner);
                 auto [handle, win] = this->emu.process.windows.create(this->emu.memory);
                 win.handle = handle.bits;
                 win.parent_handle = this->emu.process.default_desktop_window_handle.bits;
+                win.owner_handle = owner;
                 win.thread_id = this->thread().id;
                 win.class_name = class_name;
                 win.style = style;
                 win.ex_style = ex_style;
                 win.width = 50;
                 win.height = 50;
+                win.guest.access([&](USER_WINDOW& guest_win) { guest_win.spwndOwner = owner_win ? owner_win->guest.value() : 0; });
                 return win.handle;
             }
 
-            uint32_t dispatched_message()
+            std::pair<uint32_t, hwnd> dispatched_message()
             {
                 const auto rsp = this->context().x64_cpu().read_stack_pointer();
                 const auto callout = this->emu.memory.read_memory<user_callout_frame>(rsp);
-                return this->emu.memory.read_memory<dword_callback_args>(callout.buffer).msg;
+                const auto args = this->emu.memory.read_memory<dword_callback_args>(callout.buffer);
+                for (const auto& [_, win] : this->emu.process.windows)
+                {
+                    if (win.guest.value() == args.pwnd)
+                    {
+                        return {args.msg, win.handle};
+                    }
+                }
+
+                return {args.msg, 0};
             }
 
             // Runs the messages a call sends, as if each window procedure returned 0 right away.
             template <typename Completion>
             void run_sent_messages(const syscall_context& call, const Completion& complete,
-                                   const std::function<void(uint32_t)>& on_message = {})
+                                   const std::function<void(uint32_t, hwnd)>& on_message = {})
             {
                 bool callback_pending = call.run_callback;
                 while (callback_pending)
                 {
-                    const auto message = this->dispatched_message();
+                    const auto [message, target] = this->dispatched_message();
                     auto& callbacks = this->thread().callback_stack;
                     auto frame = std::move(callbacks.back());
                     callbacks.pop_back();
@@ -101,7 +113,7 @@ namespace sogen::test
 
                     if (on_message)
                     {
-                        on_message(message);
+                        on_message(message, target);
                     }
 
                     auto completion = this->context();
@@ -142,7 +154,7 @@ namespace sogen::test
             }
 
             void defer_window_positions(const std::vector<std::pair<hwnd, UINT>>& visibility_changes,
-                                        const std::function<void(uint32_t)>& on_message = {})
+                                        const std::function<void(uint32_t, hwnd)>& on_message = {})
             {
                 constexpr UINT keep_position = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE;
                 const auto batch = syscalls::handle_NtUserBeginDeferWindowPos(this->context(), static_cast<int>(visibility_changes.size()));
@@ -162,7 +174,7 @@ namespace sogen::test
                     on_message);
             }
 
-            void destroy_window(const hwnd target, const std::function<void(uint32_t)>& on_message = {})
+            void destroy_window(const hwnd target, const std::function<void(uint32_t, hwnd)>& on_message = {})
             {
                 auto call = this->context();
                 (void)syscalls::handle_NtUserDestroyWindow(call, target);
@@ -533,7 +545,7 @@ namespace sogen::test
         const auto next = this->create_window();
         this->show_window(splash, SW_SHOW);
 
-        this->destroy_window(splash, [&](const uint32_t message) {
+        this->destroy_window(splash, [&](const uint32_t message, hwnd) {
             if (message == WM_DESTROY)
             {
                 EXPECT_FALSE(this->is_visible(splash));
@@ -544,6 +556,68 @@ namespace sogen::test
 
         this->show_window(next, SW_SHOW);
         EXPECT_EQ(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, DestroyingAWindowDestroysTheWindowsItOwnsBeforeItsDestroyMessage)
+    {
+        const auto owner = this->create_window();
+        const auto owned = this->create_window(k_plain_class, 0, WS_POPUP, owner);
+        this->show_window(owner, SW_SHOW);
+        this->show_window(owned, SW_SHOWNA);
+
+        std::vector<std::pair<hwnd, uint32_t>> destroy_messages{};
+        this->destroy_window(owner, [&](const uint32_t message, const hwnd target) {
+            if (message != WM_DESTROY && message != WM_NCDESTROY)
+            {
+                return;
+            }
+
+            destroy_messages.emplace_back(target, message);
+            if (message == WM_DESTROY && target == owned)
+            {
+                EXPECT_FALSE(this->is_visible(owned));
+            }
+            else if (message == WM_DESTROY && target == owner)
+            {
+                EXPECT_EQ(nullptr, this->emu.process.windows.get(owned));
+            }
+        });
+
+        const std::vector<std::pair<hwnd, uint32_t>> expected{
+            {owned, WM_DESTROY},
+            {owned, WM_NCDESTROY},
+            {owner, WM_DESTROY},
+            {owner, WM_NCDESTROY},
+        };
+        EXPECT_EQ(expected, destroy_messages);
+    }
+
+    TEST_F(ShowWindowActivationTest, DestroyingTheOwnerOfTheLastVisibleWindowGivesBackTheRightToTakeTheForeground)
+    {
+        const auto owner = this->create_window();
+        const auto owned = this->create_window(k_plain_class, 0, WS_POPUP, owner);
+        const auto next = this->create_window();
+        this->show_window(owned, SW_SHOW);
+
+        this->destroy_window(owner);
+        this->activate_another_application(this->foreground_window());
+
+        this->show_window(next, SW_SHOW);
+        EXPECT_EQ(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, AWindowOfAnotherThreadIsUnownedWhenItsOwnerIsDestroyed)
+    {
+        const auto owner = this->create_window();
+        const auto owned = this->create_window(k_plain_class, 0, WS_POPUP, owner);
+        auto* owned_win = this->emu.process.windows.get(owned);
+        owned_win->thread_id = this->thread().id + 1;
+
+        this->destroy_window(owner);
+
+        ASSERT_EQ(owned_win, this->emu.process.windows.get(owned));
+        EXPECT_EQ(0u, owned_win->owner_handle);
+        EXPECT_EQ(0u, owned_win->guest.read().spwndOwner);
     }
 
     TEST_F(ShowWindowActivationTest, HidingTheLastVisibleWindowInTheForegroundGivesBackTheRightToTakeTheForeground)
@@ -601,7 +675,7 @@ namespace sogen::test
         const auto next = this->create_window();
         this->show_window(hidden, SW_SHOW);
 
-        this->defer_window_positions({{hidden, SWP_HIDEWINDOW}, {shown, SWP_SHOWWINDOW}}, [&](const uint32_t message) {
+        this->defer_window_positions({{hidden, SWP_HIDEWINDOW}, {shown, SWP_SHOWWINDOW}}, [&](const uint32_t message, hwnd) {
             if (message == WM_WINDOWPOSCHANGED)
             {
                 EXPECT_FALSE(this->is_visible(hidden));
