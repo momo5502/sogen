@@ -2954,7 +2954,7 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
-            NTSTATUS write_node_metadata(const syscall_context& c, const EMU_D3DKMT_QUERYADAPTERINFO& query, const bool is_discrete_adapter)
+            NTSTATUS write_node_metadata(const syscall_context& c, const EMU_D3DKMT_QUERYADAPTERINFO& query)
             {
                 constexpr size_t node_metadata_size = 78;
                 if (query.PrivateDriverDataSize < node_metadata_size)
@@ -2966,7 +2966,7 @@ namespace sogen
                 c.emu.read_memory(query.pPrivateDriverData, &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
 
                 const uint32_t node_ordinal = node_ordinal_and_adapter_index & 0xFFFF;
-                const uint32_t node_count = is_discrete_adapter ? 17 : 7;
+                constexpr uint32_t node_count = 7;
                 if (node_ordinal >= node_count || (node_ordinal_and_adapter_index >> 16) != 0)
                 {
                     return STATUS_INVALID_PARAMETER;
@@ -2974,31 +2974,15 @@ namespace sogen
 
                 std::array<uint8_t, node_metadata_size> node_metadata{};
                 std::array<char16_t, 32> friendly_name{};
-                uint32_t engine_type = 1;
-                uint8_t gpu_mmu_supported = 0;
-                uint8_t io_mmu_supported = 1;
 
-                if (is_discrete_adapter)
-                {
-                    constexpr std::array<uint32_t, 17> engine_types{1, 0, 7, 2, 6, 6, 0, 3, 0, 0, 0, 0, 0, 6, 6, 6, 6};
-                    constexpr std::array<const char16_t*, 17> friendly_names{
-                        u"",           u"Compute_0", u"",          u"",   u"", u"", u"Security", u"", u"OFA_0",
-                        u"Graphics_1", u"Cuda",      u"Compute_1", u"VR", u"", u"", u"",         u""};
-                    engine_type = engine_types[node_ordinal];
-                    const auto name_length = std::char_traits<char16_t>::length(friendly_names[node_ordinal]);
-                    std::memcpy(friendly_name.data(), friendly_names[node_ordinal], name_length * sizeof(char16_t));
-                    gpu_mmu_supported = node_ordinal == 2 ? 0 : 1;
-                    io_mmu_supported = 0;
-                }
-                else
-                {
-                    constexpr std::u16string_view name = u"3DNode"sv;
-                    std::memcpy(friendly_name.data(), name.data(), name.size() * sizeof(char16_t));
-                    friendly_name[6] = static_cast<char16_t>(u'0' + (node_ordinal / 10));
-                    friendly_name[7] = static_cast<char16_t>(u'0' + (node_ordinal % 10));
-                    gpu_mmu_supported = 0;
-                    io_mmu_supported = 1;
-                }
+                uint32_t engine_type = 1;
+                constexpr uint8_t gpu_mmu_supported = 0;
+                constexpr uint8_t io_mmu_supported = 1;
+                constexpr std::u16string_view name = u"3DNode"sv;
+
+                std::memcpy(friendly_name.data(), name.data(), name.size() * sizeof(char16_t));
+                friendly_name[6] = static_cast<char16_t>(u'0' + (node_ordinal / 10));
+                friendly_name[7] = static_cast<char16_t>(u'0' + (node_ordinal % 10));
 
                 std::memcpy(node_metadata.data(), &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
                 std::memcpy(node_metadata.data() + sizeof(node_ordinal_and_adapter_index), &engine_type, sizeof(engine_type));
@@ -3014,7 +2998,7 @@ namespace sogen
             {
                 EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION info{};
                 info.NbSegments = is_discrete_adapter ? 3 : 2;
-                info.NodeCount = is_discrete_adapter ? 17 : 7;
+                info.NodeCount = 7;
                 info.VidPnSourceCount = is_discrete_adapter ? 4 : 1;
                 info.VSyncEnabled = is_discrete_adapter ? 1 : 0;
                 info.Flags = is_discrete_adapter ? 6 : 1;
@@ -6972,7 +6956,7 @@ namespace sogen
             }
 
             case KMTQAITYPE::KMTQAITYPE_NODEMETADATA: {
-                return write_node_metadata(c, query, is_discrete_adapter);
+                return write_node_metadata(c, query);
             }
 
             case KMTQAITYPE::KMTQAITYPE_PHYSICALADAPTERDEVICEIDS: {

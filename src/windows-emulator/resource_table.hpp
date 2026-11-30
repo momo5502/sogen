@@ -38,7 +38,7 @@ namespace sogen
 
         std::map<std::uint32_t, entry> entries_{};
 
-        void remove_if_unused(memory_manager& memory, const typename std::map<std::uint32_t, entry>::iterator it)
+        void remove_if_unused(memory_manager& memory, const std::map<std::uint32_t, entry>::iterator it)
         {
             if (!it->second.open && it->second.queued_references == 0)
             {
