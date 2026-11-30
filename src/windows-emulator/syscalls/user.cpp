@@ -423,11 +423,27 @@ namespace sogen
             });
         }
 
+        bool holds_foreground_with_visible_window(const syscall_context& c)
+        {
+            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
+            return foreground != nullptr && foreground->thread_id == c.thread().id && has_visible_window(c, c.thread().id);
+        }
+
+        // win32kfull's xxxEndDeferWindowPosEx.
+        void allow_foreground_activation_if_all_hidden(const syscall_context& c, const bool held_foreground_with_visible_window)
+        {
+            if (held_foreground_with_visible_window && !has_visible_window(c, c.thread().id))
+            {
+                c.thread().foreground_activation_allowed_by_hide = true;
+            }
+        }
+
         // win32kfull's xxxActivateWindow.
         void activate_window_of_calling_thread(const syscall_context& c, const window& win)
         {
             auto& thread = c.thread();
             const bool thread_right = std::exchange(thread.foreground_activation_allowed, false);
+            const bool hide_right = std::exchange(thread.foreground_activation_allowed_by_hide, false);
             const bool process_right = std::exchange(c.proc.foreground_activation_allowed, false);
             const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
 
@@ -435,7 +451,7 @@ namespace sogen
             {
                 c.win_emu.set_foreground_window(win.handle);
             }
-            else if ((thread_right || process_right) && (win.ex_style & WS_EX_NOACTIVATE) == 0)
+            else if ((thread_right || hide_right || process_right) && (win.ex_style & WS_EX_NOACTIVATE) == 0)
             {
                 thread.foreground_activation_allowed = !has_visible_window(c, thread.id);
                 c.win_emu.set_foreground_window(win.handle);
@@ -921,6 +937,16 @@ namespace sogen
 
         void invalidate_window_tree(const syscall_context& c, window& win);
 
+        void hide_window(const syscall_context& c, window& win)
+        {
+            win.style &= ~WS_VISIBLE;
+            win.guest.access([&](USER_WINDOW& guest_win) { guest_win.dwStyle = win.style; });
+            if (win.host_surface_window)
+            {
+                c.win_emu.ui().set_window_visible(win.handle, false);
+            }
+        }
+
         void apply_set_window_position(const syscall_context& c, window& win, window_position_state& state, const EMU_WINDOWPOS& position)
         {
             const auto old_x = win.x;
@@ -935,12 +961,7 @@ namespace sogen
 
             if ((position.flags & SWP_HIDEWINDOW) != 0)
             {
-                win.style &= ~WS_VISIBLE;
-                win.guest.access([&](USER_WINDOW& guest_win) { guest_win.dwStyle = win.style; });
-                if (win.host_surface_window)
-                {
-                    c.win_emu.ui().set_window_visible(win.handle, false);
-                }
+                hide_window(c, win);
             }
             else if (showing_hidden_window)
             {
@@ -1586,7 +1607,10 @@ namespace sogen
             if (auto* win = c.proc.windows.get(frame.handle))
             {
                 const auto position = resolve_window_position_callback(c, frame.pending_window_pos_address);
+                const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
                 apply_window_position_change(c, *win, position, frame.changed_window_pos_alloc, frame.message_queue, true);
+                hide_window(c, *win);
+                allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
             }
             frame.pending_window_pos_address = 0;
         }
@@ -5635,8 +5659,10 @@ namespace sogen
             }
             else
             {
+                const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
                 orchestrator.start_hide(*win, visibility_flags);
                 win->style &= ~WS_VISIBLE;
+                allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
             }
 
             win->guest.access([&](USER_WINDOW& guest_win) { //
@@ -7167,7 +7193,9 @@ namespace sogen
             }
             else
             {
+                const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
                 apply_set_window_position(c, *win, state, position);
+                allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
 
                 if (state.message_queue.empty())
                 {
@@ -7194,7 +7222,9 @@ namespace sogen
             if (!state.position_applied)
             {
                 const auto position = resolve_window_position_callback(c, state.window_pos_alloc.address());
+                const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
                 apply_set_window_position(c, *win, state, position);
+                allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
             }
 
             if (!state.message_queue.empty())
@@ -7283,38 +7313,56 @@ namespace sogen
             return batch_handle;
         }
 
+        void apply_deferred_window_positions(const syscall_context& c, deferred_window_position_state& state)
+        {
+            const bool held_foreground_with_visible_window = holds_foreground_with_visible_window(c);
+            state.changes.resize(state.positions.size());
+            for (size_t index = 0; index < state.positions.size(); ++index)
+            {
+                if (auto* win = c.proc.windows.get(state.positions[index].hwnd))
+                {
+                    apply_set_window_position(c, *win, state.changes[index], state.positions[index]);
+                }
+            }
+
+            allow_foreground_activation_if_all_hidden(c, held_foreground_with_visible_window);
+        }
+
+        // win32kfull's xxxEndDeferWindowPosEx.
         BOOL advance_deferred_window_positions(const syscall_context& c, deferred_window_position_state& state)
         {
             while (state.next_position < state.positions.size())
             {
                 const auto& position = state.positions[state.next_position++];
                 auto* win = c.proc.windows.get(position.hwnd);
-                if (!win)
+                if (win && (position.flags & SWP_NOSENDCHANGING) == 0)
                 {
-                    continue;
-                }
-
-                state.current_window = position.hwnd;
-                state.window_pos_alloc = c.emu.push_stack(position);
-                state.changed_window_pos_alloc = {};
-                state.message_queue.clear();
-                state.position_applied = false;
-
-                if ((position.flags & SWP_NOSENDCHANGING) == 0)
-                {
+                    state.window_pos_alloc = c.emu.push_stack(position);
                     dispatch_window_message(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *win, WM_WINDOWPOSCHANGING, 0,
                                             state.window_pos_alloc.address());
                     return {};
                 }
+            }
 
-                apply_set_window_position(c, *win, state, position);
-                if (!state.message_queue.empty())
+            if (state.changes.empty())
+            {
+                apply_deferred_window_positions(c, state);
+            }
+
+            for (; state.next_change < state.changes.size(); ++state.next_change)
+            {
+                auto& change = state.changes[state.next_change];
+                auto* win = c.proc.windows.get(state.positions[state.next_change].hwnd);
+                if (win && !change.message_queue.empty())
                 {
-                    dispatch_next_message(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *win, state.message_queue);
+                    dispatch_next_message(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *win, change.message_queue);
                     return {};
                 }
+            }
 
-                release_window_position_allocations(c, state);
+            for (auto& change : std::ranges::reverse_view(state.changes))
+            {
+                release_window_position_allocations(c, change);
             }
 
             return TRUE;
@@ -7338,26 +7386,12 @@ namespace sogen
         BOOL completion_NtUserEndDeferWindowPosEx(const syscall_context& c, const uint64_t /*batch_handle*/, const BOOL /*async*/)
         {
             auto& state = c.get_completion_state<deferred_window_position_state>();
-            auto* win = c.proc.windows.get(state.current_window);
-            if (!win)
+            if (state.changes.empty())
             {
-                release_window_position_allocations(c, state);
-                return advance_deferred_window_positions(c, state);
+                state.positions[state.next_position - 1] = resolve_window_position_callback(c, state.window_pos_alloc.address());
+                c.emu.pop_stack(state.window_pos_alloc);
             }
 
-            if (!state.position_applied)
-            {
-                const auto position = resolve_window_position_callback(c, state.window_pos_alloc.address());
-                apply_set_window_position(c, *win, state, position);
-            }
-
-            if (!state.message_queue.empty())
-            {
-                dispatch_next_message(c, callback_id::NtUserEndDeferWindowPosEx, std::move(state), *win, state.message_queue);
-                return {};
-            }
-
-            release_window_position_allocations(c, state);
             return advance_deferred_window_positions(c, state);
         }
 
@@ -7380,6 +7414,7 @@ namespace sogen
             if (foreground == nullptr || foreground->thread_id != win->thread_id)
             {
                 c.thread().foreground_activation_allowed = false;
+                c.thread().foreground_activation_allowed_by_hide = false;
                 c.proc.foreground_activation_allowed = false;
             }
 

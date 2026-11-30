@@ -175,6 +175,8 @@ namespace sogen
         std::vector<qmsg> message_queue{};
         window_destroy_phase phase{window_destroy_phase::messages};
         bool unlink_pending{true};
+        bool is_direct_target{};
+        bool owned_windows_pending{};
         uint64_t pending_window_pos_address{};
 
         void serialize(utils::buffer_serializer& buffer) const
@@ -186,6 +188,8 @@ namespace sogen
             buffer.write_vector(this->message_queue);
             buffer.write(this->phase);
             buffer.write(this->unlink_pending);
+            buffer.write(this->is_direct_target);
+            buffer.write(this->owned_windows_pending);
             buffer.write(this->pending_window_pos_address);
         }
 
@@ -198,6 +202,8 @@ namespace sogen
             buffer.read_vector(this->message_queue);
             buffer.read(this->phase);
             buffer.read(this->unlink_pending);
+            buffer.read(this->is_direct_target);
+            buffer.read(this->owned_windows_pending);
             buffer.read(this->pending_window_pos_address);
         }
     };
@@ -283,33 +289,31 @@ namespace sogen
         }
     };
 
-    struct deferred_window_position_state : window_position_state
+    struct deferred_window_position_state : completion_state
     {
         std::vector<EMU_WINDOWPOS> positions{};
         size_t next_position{};
-        hwnd current_window{};
+        emulator_stack_allocation window_pos_alloc{};
+        std::vector<window_position_state> changes{};
+        size_t next_change{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
-            buffer.write(this->window_pos_alloc);
-            buffer.write(this->changed_window_pos_alloc);
-            buffer.write_vector(this->message_queue);
-            buffer.write(this->position_applied);
             buffer.write_vector(this->positions);
             buffer.write(this->next_position);
-            buffer.write(this->current_window);
+            buffer.write(this->window_pos_alloc);
+            buffer.write_vector(this->changes);
+            buffer.write(this->next_change);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
-            buffer.read(this->window_pos_alloc);
-            buffer.read(this->changed_window_pos_alloc);
-            buffer.read_vector(this->message_queue);
-            buffer.read(this->position_applied);
             buffer.read_vector(this->positions);
             buffer.read(this->next_position);
-            buffer.read(this->current_window);
+            buffer.read(this->window_pos_alloc);
+            buffer.read_vector(this->changes);
+            buffer.read(this->next_change);
         }
     };
 
