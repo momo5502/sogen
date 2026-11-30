@@ -267,7 +267,6 @@ namespace sogen::test
                 this->emu->memory.write_memory(this->storage + descriptors_offset, wsabuf.data(), wsabuf.size());
             }
 
-            // AFD_RECV_INFO: the WSABUF array, its count and the AFD and TDI flags.
             ULONG write_receive_info(const uint64_t request_offset) const
             {
                 std::array<std::byte, 24> info{};
@@ -745,6 +744,52 @@ namespace sogen::test
         EXPECT_EQ(STATUS_SUCCESS, status(watcher_poll_status));
         EXPECT_EQ(STATUS_CANCELLED, status(receive_status));
         EXPECT_EQ(STATUS_CANCELLED, status(other_poll_status));
+    }
+
+    TEST_F(AfdConnectTest, AnEventPollOnAClosedSocketKeepsWatchingTheOtherSocket)
+    {
+        const syscall_context c{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+        const auto connect = [&] {
+            EXPECT_EQ(STATUS_SUCCESS, this->bind());
+            EXPECT_EQ(STATUS_SUCCESS, this->super_connect(loopback(listener_port)));
+            network::address peer{};
+            return this->listener->accept(peer);
+        };
+        const auto closing_peer = connect();
+        const auto closing = this->endpoint;
+        this->open_endpoint();
+        const auto watched_peer = connect();
+        const auto watched = this->endpoint;
+        ASSERT_NE(closing_peer, nullptr);
+        ASSERT_NE(watched_peer, nullptr);
+
+        constexpr uint64_t poll_offset = 0x980;
+        constexpr uint64_t poll_status = 0x9E0;
+        const auto event_handle = this->emu->process.events.store(event{});
+        AFD_POLL_INFO<EmulatorTraits<Emu64>> poll{};
+        poll.Timeout.QuadPart = std::numeric_limits<LONGLONG>::max();
+        poll.NumberOfHandles = 1;
+        poll.Handles[0].Handle = watched.bits;
+        poll.Handles[0].PollEvents = AFD_POLL_RECEIVE;
+        this->emu->memory.write_memory(this->storage + poll_offset, &poll, sizeof(poll));
+        ASSERT_EQ(STATUS_PENDING, syscalls::handle_NtDeviceIoControlFile(
+                                      c, closing, event_handle, 0, 0, {this->emu->memory, this->storage + poll_status}, ioctl_afd_poll,
+                                      this->storage + poll_offset, sizeof(poll), this->storage + poll_offset, sizeof(poll)));
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(c, closing));
+        EXPECT_FALSE(this->emu->process.events.get(event_handle)->is_signaled());
+
+        constexpr std::string_view data = "SOGEN";
+        ASSERT_EQ(static_cast<sent_size>(data.size()), watched_peer->send(std::as_bytes(std::span{data})));
+        this->emu->process.devices.get(watched)->work(*this->emu);
+
+        EXPECT_TRUE(this->emu->process.events.get(event_handle)->is_signaled());
+        EXPECT_EQ(STATUS_SUCCESS, this->emu->memory.read_memory<NTSTATUS>(this->storage + poll_status));
+        const auto result = this->emu->memory.read_memory<AFD_POLL_INFO<EmulatorTraits<Emu64>>>(this->storage + poll_offset);
+        EXPECT_EQ(1u, result.NumberOfHandles);
+        EXPECT_EQ(watched.bits, result.Handles[0].Handle);
+        EXPECT_EQ(static_cast<ULONG>(AFD_POLL_RECEIVE), result.Handles[0].PollEvents);
     }
 
     TEST_F(AfdConnectTest, PendedReceiveFillsTheBuffersItWasGiven)

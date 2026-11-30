@@ -593,30 +593,50 @@ namespace sogen
             }
 
             // Like AfdCleanupCore: every poll watching this socket, whichever socket it was issued on, completes with
-            // AFD_POLL_LOCAL_CLOSE (AfdIndicatePollEvent) before the requests still pending on this one are cancelled.
-            void cleanup(windows_emulator& win_emu) override
+            // AFD_POLL_LOCAL_CLOSE (AfdIndicatePollEvent) before the requests still pending on this one are cancelled. Polls
+            // that Windows keeps on the thread, not on the file, outlive the close.
+            void cleanup(windows_emulator& win_emu, const object_reference& self) override
             {
-                std::optional<object_reference> self{};
                 for (auto& [index, device] : win_emu.process.devices)
                 {
-                    if (device.template get_internal_device<afd_endpoint>() == this)
+                    if (auto* endpoint = device.template get_internal_device<afd_endpoint>())
                     {
-                        self = object_reference{.type = handle_types::device, .index = index};
+                        endpoint->complete_polls_watching(win_emu, self);
                     }
                 }
 
-                if (self)
+                this->hand_event_polls_to_watched_socket(win_emu);
+                this->cancel_io(win_emu, 0);
+            }
+
+            void hand_event_polls_to_watched_socket(windows_emulator& win_emu)
+            {
+                for (auto it = this->pending_polls_.begin(); it != this->pending_polls_.end();)
                 {
-                    for (auto& [index, device] : win_emu.process.devices)
+                    afd_endpoint* watched = nullptr;
+                    if (it->retained_event && !it->retained_completion_port)
                     {
-                        if (auto* endpoint = device.template get_internal_device<afd_endpoint>())
+                        for (const auto& socket : it->polled_sockets)
                         {
-                            endpoint->complete_polls_watching(win_emu, *self);
+                            const auto* device = win_emu.process.get_object_as<io_device_container>(socket);
+                            auto* endpoint = device ? device->template get_internal_device<afd_endpoint>() : nullptr;
+                            if (endpoint && endpoint != this && endpoint->s_)
+                            {
+                                watched = endpoint;
+                                break;
+                            }
                         }
                     }
-                }
 
-                this->cancel_io(win_emu, 0);
+                    if (!watched)
+                    {
+                        ++it;
+                        continue;
+                    }
+
+                    watched->pending_polls_.push_back(std::move(*it));
+                    it = this->pending_polls_.erase(it);
+                }
             }
 
             void complete_polls_watching(windows_emulator& win_emu, const object_reference& closed)
@@ -633,33 +653,11 @@ namespace sogen
                         continue;
                     }
 
-                    constexpr auto info_size = offsetof(AFD_POLL_INFO<Traits>, Handles);
-                    const auto& c = it->context;
-                    const emulator_object<AFD_POLL_HANDLE_INFO<Traits>> handle_info_obj{win_emu.emu(), c.input_buffer + info_size};
-                    ULONG reported = 0;
-                    for (size_t index = 0; index < it->polled_sockets.size(); ++index)
-                    {
-                        if (!is_closed(it->polled_sockets[index]))
-                        {
-                            continue;
-                        }
+                    write_poll_result(win_emu, it->context, it->polled_sockets.size(), [&](const size_t index) -> ULONG {
+                        return is_closed(it->polled_sockets[index]) ? AFD_POLL_LOCAL_CLOSE : 0;
+                    });
 
-                        auto entry = handle_info_obj.read(index);
-                        entry.PollEvents = AFD_POLL_LOCAL_CLOSE;
-                        entry.Status = STATUS_SUCCESS;
-                        handle_info_obj.write(entry, reported++);
-                    }
-
-                    const emulator_object<AFD_POLL_INFO<Traits>> info_obj{win_emu.emu(), c.input_buffer};
-                    info_obj.access([&](AFD_POLL_INFO<Traits>& info) { info.NumberOfHandles = reported; });
-                    if (c.io_status_block)
-                    {
-                        status_block block{};
-                        block.Information = info_size + (sizeof(AFD_POLL_HANDLE_INFO<Traits>) * reported);
-                        c.io_status_block.write(block);
-                    }
-
-                    this->complete_io(win_emu, c, STATUS_SUCCESS);
+                    this->complete_io(win_emu, it->context, STATUS_SUCCESS);
                     io_completion_wait::release_reference(win_emu.process, it->retained_event);
                     io_completion_wait::release_reference(win_emu.process, it->retained_completion_port);
                     it = this->pending_polls_.erase(it);
@@ -1911,29 +1909,35 @@ namespace sogen
                     return STATUS_PENDING;
                 }
 
+                write_poll_result(win_emu, c, afd_events.size(), [&](const size_t index) { return afd_events[index]; });
+                return STATUS_SUCCESS;
+            }
+
+            static void write_poll_result(windows_emulator& win_emu, const io_device_context& c, const size_t entry_count,
+                                          const auto& events_at)
+            {
                 constexpr auto info_size = offsetof(AFD_POLL_INFO<Traits>, Handles);
                 const emulator_object<AFD_POLL_HANDLE_INFO<Traits>> handle_info_obj{win_emu.emu(), c.input_buffer + info_size};
 
                 size_t current_index = 0;
 
-                for (size_t source_index = 0; source_index < afd_events.size(); ++source_index)
+                for (size_t source_index = 0; source_index < entry_count; ++source_index)
                 {
-                    if (afd_events[source_index] == 0)
+                    const ULONG events = events_at(source_index);
+                    if (events == 0)
                     {
                         continue;
                     }
 
                     auto entry = handle_info_obj.read(source_index);
-                    entry.PollEvents = afd_events[source_index];
+                    entry.PollEvents = events;
                     entry.Status = STATUS_SUCCESS;
 
                     handle_info_obj.write(entry, current_index++);
                 }
 
                 const emulator_object<AFD_POLL_INFO<Traits>> info_obj{win_emu.emu(), c.input_buffer};
-                info_obj.access([&](AFD_POLL_INFO<Traits>& info) {
-                    info.NumberOfHandles = static_cast<ULONG>(current_index); //
-                });
+                info_obj.access([&](AFD_POLL_INFO<Traits>& info) { info.NumberOfHandles = static_cast<ULONG>(current_index); });
 
                 if (c.io_status_block)
                 {
@@ -1941,8 +1945,6 @@ namespace sogen
                     block.Information = info_size + (sizeof(AFD_POLL_HANDLE_INFO<Traits>) * current_index);
                     c.io_status_block.write(block);
                 }
-
-                return STATUS_SUCCESS;
             }
 
             NTSTATUS ioctl_poll(windows_emulator& win_emu, const io_device_context& c)
