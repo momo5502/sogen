@@ -507,6 +507,8 @@ namespace sogen
         void apply_cursor_capture();
         void apply_cursor_shape();
         void set_foreground_window(hwnd window, bool update_focus = true);
+        void apply_input_activation(emulator_thread& thread);
+        void cancel_input_activations();
 
         // The highest address the process's own code can reach: 32-bit code only reaches the low 2GB unless the
         // executable is large-address aware.

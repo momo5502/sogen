@@ -6284,6 +6284,7 @@ namespace sogen
             }
 
             auto& t = c.thread();
+            c.win_emu.apply_input_activation(t);
 
             if (auto pending_msg = t.peek_pending_message(c.win_emu, hwnd, msg_filter_min, msg_filter_max, message_retrieval_mode::get))
             {
@@ -6340,6 +6341,7 @@ namespace sogen
             }
 
             auto& t = c.thread();
+            c.win_emu.apply_input_activation(t);
 
             const bool should_remove = (remove_message & PM_REMOVE) != 0;
             const auto mode = should_remove ? message_retrieval_mode::remove : message_retrieval_mode::peek;
@@ -7530,6 +7532,7 @@ namespace sogen
             const auto previous = c.proc.foreground_window;
             if (previous == window_handle)
             {
+                c.win_emu.cancel_input_activations();
                 return TRUE;
             }
 
