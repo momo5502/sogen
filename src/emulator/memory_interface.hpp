@@ -185,6 +185,12 @@ namespace sogen
         {
         }
 
+        // A placed host mapping over a range reserved with reserve_guest_address_range is gone, and the guest no longer maps
+        // the range: release what its driver left there (VK_MEMORY_UNMAP_RESERVE_BIT_EXT keeps the range reserved).
+        virtual void release_placed_host_range(uint64_t /*address*/, uint64_t /*size*/)
+        {
+        }
+
         template <typename T>
         T read_memory(const uint64_t address) const
         {

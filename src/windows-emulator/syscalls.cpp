@@ -1188,6 +1188,26 @@ namespace sogen
         {
             try
             {
+#ifdef _WIN32
+                // The guest reads the host's KUSER_SHARED_DATA, whose QPC frequency and bias describe the host's counter.
+                if (c.win_emu.emu().guest_sees_host_shared_data())
+                {
+                    LARGE_INTEGER counter{};
+                    LARGE_INTEGER frequency{};
+                    QueryPerformanceCounter(&counter);
+                    QueryPerformanceFrequency(&frequency);
+                    if (performance_counter)
+                    {
+                        performance_counter.write(counter);
+                    }
+                    if (performance_frequency)
+                    {
+                        performance_frequency.write(frequency);
+                    }
+                    return STATUS_SUCCESS;
+                }
+#endif
+
                 if (performance_counter)
                 {
                     // Read before the TSC: the call keeps its clock's first reading, so a page anchored to it never runs ahead

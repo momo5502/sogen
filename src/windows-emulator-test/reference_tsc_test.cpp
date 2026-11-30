@@ -218,6 +218,41 @@ namespace sogen::test
         EXPECT_GE(*anchored_again, restored);
     }
 
+    // ntdll takes the QPC frequency from KUSER_SHARED_DATA and the counter from NtQueryPerformanceCounter, so where the guest
+    // reads the host's page the syscall has to count at the host's frequency.
+    TEST(ReferenceTscTest, HostSharedDataGetsACounterAtItsFrequency)
+    {
+        emulator_settings settings{};
+        settings.use_relative_time = false;
+        settings.use_instruction_precision = false;
+        settings.intercept_kusd = false;
+        auto emu = create_sample_emulator(settings);
+        if (!emu.emu().guest_sees_host_shared_data())
+        {
+            GTEST_SKIP() << "The guest reads Sogen's KUSER_SHARED_DATA on this backend";
+        }
+
+        constexpr uint64_t kusd_address = 0x7ffe0000;
+        const auto guest_frequency = emu.memory.read_memory<int64_t>(kusd_address + offsetof(KUSER_SHARED_DATA64, QpcFrequency));
+
+        const auto counter = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const syscall_context c{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+#ifdef _WIN32
+        LARGE_INTEGER before{};
+        QueryPerformanceCounter(&before);
+#endif
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQueryPerformanceCounter(c, {emu.memory, counter}, {emu.memory, counter + sizeof(LARGE_INTEGER)}));
+#ifdef _WIN32
+        LARGE_INTEGER after{};
+        QueryPerformanceCounter(&after);
+        const auto guest_counter = emu.memory.read_memory<int64_t>(counter);
+        EXPECT_GE(guest_counter, before.QuadPart);
+        EXPECT_LE(guest_counter, after.QuadPart);
+#endif
+        EXPECT_EQ(emu.memory.read_memory<int64_t>(counter + sizeof(LARGE_INTEGER)), guest_frequency);
+    }
+
     // ntdll keeps reading the page it got at process start, so a snapshot keeps the page and a restore continues it: the
     // restoring partition's TSC starts over, so the TscOffset moves and the sequence changes, as under Hyper-V.
     TEST(ReferenceTscTest, RestoreContinuesQueryPerformanceCounterOnThePage)

@@ -95,6 +95,12 @@ pub unsafe extern "C" fn umi_map(e: *const UmiEngine, address: u64, size: u64, p
     result(unsafe { engine(e) }.map(address, size, prot(permissions)))
 }
 
+/// Guest memory at `[address, address+size)` that the caller owns and keeps owning.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_map_external(e: *const UmiEngine, address: u64, size: u64, permissions: u8) -> i32 {
+    result(unsafe { engine(e) }.map_external(address, size, prot(permissions)))
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umi_unmap(e: *const UmiEngine, address: u64, size: u64) -> i32 {
     result(unsafe { engine(e) }.unmap_range(address, size))
@@ -113,6 +119,11 @@ pub unsafe extern "C" fn umi_reserve(e: *const UmiEngine, address: u64, size: u6
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umi_release(e: *const UmiEngine, address: u64, size: u64) {
     unsafe { engine(e) }.release(address, size)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_reclaim(e: *const UmiEngine, address: u64, size: u64) -> i32 {
+    result(unsafe { engine(e) }.reclaim(address, size))
 }
 
 #[unsafe(no_mangle)]
