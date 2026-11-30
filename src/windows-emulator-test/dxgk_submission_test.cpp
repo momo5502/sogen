@@ -322,15 +322,22 @@ namespace sogen::test
         win_emu.synchronize([&] { win_emu.apply_pending_guest_completions(); });
         EXPECT_EQ(0u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
 
+        const auto thread_handle = proc.threads.store(emulator_thread{win_emu.memory, proc, 0, 0, 0x100000, 0, 8, true});
+        auto& waiter = *proc.threads.get(thread_handle);
+        waiter.await_objects = {semaphore_reference};
+        waiter.await_any = true;
+        ASSERT_FALSE(win_emu.synchronize([&] { return waiter.is_thread_ready(win_emu); }));
+
         auto observer = *proc.retain_object(semaphore_reference);
         present_ui->complete_present();
-        EXPECT_EQ(0u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
+        EXPECT_FALSE(waiter.pending_status.has_value());
         win_emu.synchronize([&] { win_emu.apply_pending_guest_completions(); });
-        EXPECT_EQ(1u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
+        EXPECT_EQ(STATUS_WAIT_0, waiter.pending_status);
+        EXPECT_EQ(0u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
         EXPECT_EQ(std::optional{false}, present_ui->presentations.front().vsync);
         present_ui->complete_present();
         win_emu.synchronize([&] { win_emu.apply_pending_guest_completions(); });
-        EXPECT_EQ(2u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
+        EXPECT_EQ(1u, proc.get_object_as<semaphore>(semaphore_reference)->current_count);
         proc.release_object(observer);
         EXPECT_EQ(nullptr, proc.get_object_as<semaphore>(semaphore_reference));
     }
