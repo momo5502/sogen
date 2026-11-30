@@ -26,7 +26,7 @@ checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 [[package]]
 name = "umi"
 version = "0.1.0"
-source = "git+https://github.com/momo5502/umi?rev=a0a56acba02db9eea00b29ba7e9e66a43e762055#a0a56acba02db9eea00b29ba7e9e66a43e762055"
+source = "git+https://github.com/momo5502/umi?rev=64edd952e39e4235d560437980aff5a797e043aa#64edd952e39e4235d560437980aff5a797e043aa"
 dependencies = [
  "iced-x86",
  "libc",
