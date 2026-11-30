@@ -395,6 +395,7 @@ namespace sogen
             // The polled sockets by identity, captured when the poll is queued: closing or reusing a handle value must not
             // redirect the poll. Not retained, so a socket reports local close once its last handle closes and it is gone.
             std::vector<object_reference> polled_sockets{};
+            bool issued_on_closed_socket{};
 
             pending_poll(memory_interface& emu)
                 : context(emu)
@@ -414,6 +415,13 @@ namespace sogen
             {
             }
 
+            // IopQueueIrpForServiceTail links a request on the file object, which closing its last handle cancels, only with an
+            // APC context and no event or APC routine on a file with a completion port; any other is linked on the thread.
+            bool queued_on_file() const
+            {
+                return this->retained_completion_port && this->context.apc_context && !this->retained_event && !this->context.apc_routine;
+            }
+
             void serialize(utils::buffer_serializer& buffer) const
             {
                 this->context.serialize(buffer);
@@ -422,6 +430,7 @@ namespace sogen
                 buffer.write(this->retained_event);
                 buffer.write(this->retained_completion_port);
                 buffer.write_vector(this->polled_sockets);
+                buffer.write(this->issued_on_closed_socket);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
@@ -432,6 +441,7 @@ namespace sogen
                 buffer.read(this->retained_event);
                 buffer.read(this->retained_completion_port);
                 buffer.read_vector(this->polled_sockets);
+                buffer.read(this->issued_on_closed_socket);
             }
         };
 
@@ -567,7 +577,7 @@ namespace sogen
 
                 for (auto it = this->pending_polls_.begin(); it != this->pending_polls_.end();)
                 {
-                    if ((io_status_block && it->context.io_status_block.value() != io_status_block) ||
+                    if (it->issued_on_closed_socket || (io_status_block && it->context.io_status_block.value() != io_status_block) ||
                         (issuing_thread_id && it->context.issuing_thread_id != *issuing_thread_id))
                     {
                         ++it;
@@ -605,16 +615,16 @@ namespace sogen
                     }
                 }
 
-                this->hand_event_polls_to_watched_socket(win_emu);
+                this->hand_thread_polls_to_watched_socket(win_emu);
                 this->cancel_io(win_emu, 0);
             }
 
-            void hand_event_polls_to_watched_socket(windows_emulator& win_emu)
+            void hand_thread_polls_to_watched_socket(windows_emulator& win_emu)
             {
                 for (auto it = this->pending_polls_.begin(); it != this->pending_polls_.end();)
                 {
                     afd_endpoint* watched = nullptr;
-                    if (it->retained_event && !it->retained_completion_port)
+                    if (!it->queued_on_file())
                     {
                         for (const auto& socket : it->polled_sockets)
                         {
@@ -634,6 +644,7 @@ namespace sogen
                         continue;
                     }
 
+                    it->issued_on_closed_socket = true;
                     watched->pending_polls_.push_back(std::move(*it));
                     it = this->pending_polls_.erase(it);
                 }
