@@ -186,6 +186,12 @@ namespace sogen
             return false;
         }
 
+        virtual void cleanup(windows_emulator& win_emu, const object_reference& self)
+        {
+            (void)self;
+            this->cancel_io(win_emu, 0);
+        }
+
         virtual bool has_pending_io(uint32_t issuing_thread_id) const
         {
             (void)issuing_thread_id;
@@ -365,6 +371,7 @@ namespace sogen
         NTSTATUS io_control(windows_emulator& win_emu, const io_device_context& context) override;
         io_device_context prepare_io_context(const io_device_context& context) const override;
         bool cancel_io(windows_emulator& win_emu, uint64_t io_status_block, std::optional<uint32_t> issuing_thread_id = {}) override;
+        void cleanup(windows_emulator& win_emu, const object_reference& self) override;
         bool has_pending_io(uint32_t issuing_thread_id) const override;
         NTSTATUS set_completion_association(process_context& process, const emulator_thread* active_thread, handle completion_port,
                                             uint64_t key);

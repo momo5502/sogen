@@ -370,6 +370,12 @@ namespace sogen
         return this->file_->device->cancel_io(win_emu, io_status_block, issuing_thread_id);
     }
 
+    void io_device_container::cleanup(windows_emulator& win_emu, const object_reference& self)
+    {
+        this->assert_validity();
+        this->file_->device->cleanup(win_emu, self);
+    }
+
     bool io_device_container::has_pending_io(const uint32_t issuing_thread_id) const
     {
         this->assert_validity();
