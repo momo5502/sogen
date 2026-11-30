@@ -753,6 +753,9 @@ namespace sogen::test
         const syscall_context c{
             .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
         const auto port = this->emu->process.io_completions.store(io_completion{});
+        const auto thread =
+            this->emu->process.threads.store(emulator_thread{this->emu->memory, this->emu->process, 0, 0, 0x100000, 0, 8, true});
+        this->emu->vcpu(0).active_thread = this->emu->process.threads.get(thread);
 
         struct request_kind
         {
