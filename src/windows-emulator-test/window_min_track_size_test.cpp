@@ -204,7 +204,12 @@ namespace sogen::test
 
             syscall_context context()
             {
-                return {.win_emu = this->emu, .emu = this->emu.vcpu(0).cpu, .vcpu = this->emu.vcpu(0), .proc = this->emu.process};
+                auto& vcpu = this->emu.vcpu(0);
+                return {.win_emu = this->emu,
+                        .emu = vcpu.cpu,
+                        .vcpu = vcpu,
+                        .proc = this->emu.process,
+                        .trap_stack_pointer = vcpu.cpu.read_stack_pointer()};
             }
 
             // The creation messages run as guest callbacks. The window holds its geometry for the default minimum before the
@@ -218,7 +223,17 @@ namespace sogen::test
                     existing.insert(index);
                 }
 
-                (void)syscalls::handle_NtUserCreateWindowEx(this->context(), ex_style, {this->emu.memory, this->atom}, {this->emu.memory},
+                auto& cpu = this->emu.vcpu(0).x64_cpu();
+                constexpr uint64_t create_window_caller_frame_size = 0x80;
+                const auto previous_rsp = cpu.read_stack_pointer();
+                const auto caller_rsp = previous_rsp - create_window_caller_frame_size;
+                this->emu.vcpu(0).thread().grow_stack_for_frame(caller_rsp, previous_rsp);
+                cpu.reg(x86_register::rsp, caller_rsp);
+                const auto c = this->context();
+                set_syscall_arguments(c, {ex_style, this->atom, 0, 0, style, static_cast<uint64_t>(x), static_cast<uint64_t>(y),
+                                          static_cast<uint64_t>(width), static_cast<uint64_t>(height), parent_handle, 0, 0x140000000, 0, 0,
+                                          0});
+                (void)syscalls::handle_NtUserCreateWindowEx(c, ex_style, {this->emu.memory, this->atom}, {this->emu.memory},
                                                             {this->emu.memory}, style, x, y, width, height, parent_handle, 0, 0x140000000,
                                                             0, 0, 0);
 
@@ -355,6 +370,7 @@ namespace sogen::test
                 const auto position_change_stack_pointer = cpu.read_stack_pointer();
                 const auto stack_pointer = ((position_change_stack_pointer - 0x100) & ~uint64_t{0xF}) - 8;
                 cpu.reg(x86_register::rsp, stack_pointer);
+                c.trap_stack_pointer = stack_pointer;
                 cpu.write_stack(0, return_target);
                 set_syscall_arguments(c, {win.handle, WM_WINDOWPOSCHANGING, 0, window_pos_address, result_address, FNID_DEFWINDOW, 0});
 
