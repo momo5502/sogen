@@ -1622,7 +1622,7 @@ namespace sogen
                 // The queued command runs on the pump thread after this call returns, by which point the
                 // guest's pixel buffer may be gone, so take a private copy of it now.
                 std::vector<uint8_t> pixels;
-                auto& surface = request.surface;
+                const auto& surface = request.surface;
                 if (surface.pixels && surface.stride > 0 && surface.height > 0)
                 {
                     const auto size = static_cast<size_t>(surface.stride) * static_cast<size_t>(surface.height);
@@ -1631,7 +1631,7 @@ namespace sogen
                 }
 
                 const auto generation = this->presentation_generation_.load();
-                this->queue_or_run([this, window, generation, pixels = std::move(pixels), request = std::move(request)]() mutable {
+                this->queue_or_run([this, window, generation, pixels = std::move(pixels), request = ui_present_request{request}]() mutable {
                     const auto complete = utils::finally([&] {
                         if (request.completion)
                         {

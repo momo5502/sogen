@@ -32,7 +32,7 @@ namespace sogen::test
 
             void present_surface(const hwnd /*window*/, const ui_present_request& request) override
             {
-                this->presentations.push_back(std::move(request));
+                this->presentations.push_back(request);
             }
 
             void complete_present()
@@ -132,6 +132,7 @@ namespace sogen::test
         auto& waiter = *proc.threads.get(thread_handle);
         waiter.await_objects = {*proc.events.reference_of(finish)};
         waiter.await_any = true;
+        waiter.resume_object_wait(win_emu);
 
         ASSERT_EQ(STATUS_SUCCESS, dxgk.submit(proc, contexts, dxgk_state::submission_events{.completion = finish}));
         ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(win_emu, contexts, {}, notification, false, false));
@@ -540,7 +541,7 @@ namespace sogen::test
 
     TEST(DxgkAllocationTest, ExhaustedAddressSpaceDoesNotPublishAnAllocation)
     {
-        page_memory backend;
+        page_memory backend{0x30000};
         memory_manager memory{backend};
         dxgk_state dxgk;
         const auto device = dxgk.create_device();
