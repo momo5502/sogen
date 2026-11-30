@@ -2937,6 +2937,149 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            NTSTATUS write_default_dxgk_adapter_array(const syscall_context& c, const UINT32 adapter_capacity,
+                                                      const emulator_pointer adapters)
+            {
+                if (adapters == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                if (adapter_capacity < dxgk_state::adapters.size())
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                c.emu.write_memory(adapters, dxgk_state::adapters.data(), sizeof(dxgk_state::adapters));
+                return STATUS_SUCCESS;
+            }
+
+            NTSTATUS write_node_metadata(const syscall_context& c, const EMU_D3DKMT_QUERYADAPTERINFO& query, const bool is_discrete_adapter)
+            {
+                constexpr size_t node_metadata_size = 78;
+                if (query.PrivateDriverDataSize < node_metadata_size)
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                uint32_t node_ordinal_and_adapter_index = 0;
+                c.emu.read_memory(query.pPrivateDriverData, &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
+
+                const uint32_t node_ordinal = node_ordinal_and_adapter_index & 0xFFFF;
+                const uint32_t node_count = is_discrete_adapter ? 17 : 7;
+                if (node_ordinal >= node_count || (node_ordinal_and_adapter_index >> 16) != 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                std::array<uint8_t, node_metadata_size> node_metadata{};
+                std::array<char16_t, 32> friendly_name{};
+                uint32_t engine_type = 1;
+                uint8_t gpu_mmu_supported = 0;
+                uint8_t io_mmu_supported = 1;
+
+                if (is_discrete_adapter)
+                {
+                    constexpr std::array<uint32_t, 17> engine_types{1, 0, 7, 2, 6, 6, 0, 3, 0, 0, 0, 0, 0, 6, 6, 6, 6};
+                    constexpr std::array<const char16_t*, 17> friendly_names{
+                        u"",           u"Compute_0", u"",          u"",   u"", u"", u"Security", u"", u"OFA_0",
+                        u"Graphics_1", u"Cuda",      u"Compute_1", u"VR", u"", u"", u"",         u""};
+                    engine_type = engine_types[node_ordinal];
+                    const auto name_length = std::char_traits<char16_t>::length(friendly_names[node_ordinal]);
+                    std::memcpy(friendly_name.data(), friendly_names[node_ordinal], name_length * sizeof(char16_t));
+                    gpu_mmu_supported = node_ordinal == 2 ? 0 : 1;
+                    io_mmu_supported = 0;
+                }
+                else
+                {
+                    constexpr std::u16string_view name = u"3DNode"sv;
+                    std::memcpy(friendly_name.data(), name.data(), name.size() * sizeof(char16_t));
+                    friendly_name[6] = static_cast<char16_t>(u'0' + (node_ordinal / 10));
+                    friendly_name[7] = static_cast<char16_t>(u'0' + (node_ordinal % 10));
+                    gpu_mmu_supported = 0;
+                    io_mmu_supported = 1;
+                }
+
+                std::memcpy(node_metadata.data(), &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
+                std::memcpy(node_metadata.data() + sizeof(node_ordinal_and_adapter_index), &engine_type, sizeof(engine_type));
+                std::memcpy(node_metadata.data() + 2 * sizeof(uint32_t), friendly_name.data(), sizeof(friendly_name));
+                node_metadata[node_metadata_size - 2] = gpu_mmu_supported;
+                node_metadata[node_metadata_size - 1] = io_mmu_supported;
+
+                c.emu.write_memory(query.pPrivateDriverData, node_metadata.data(), node_metadata.size());
+                return STATUS_SUCCESS;
+            }
+
+            EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION make_dxgk_adapter_statistics(const bool is_discrete_adapter)
+            {
+                EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION info{};
+                info.NbSegments = is_discrete_adapter ? 3 : 2;
+                info.NodeCount = is_discrete_adapter ? 17 : 7;
+                info.VidPnSourceCount = is_discrete_adapter ? 4 : 1;
+                info.VSyncEnabled = is_discrete_adapter ? 1 : 0;
+                info.Flags = is_discrete_adapter ? 6 : 1;
+                return info;
+            }
+
+            EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION make_dxgk_segment_statistics(const bool is_discrete_adapter,
+                                                                                        const uint32_t segment_id)
+            {
+                EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION info{};
+                info.Aperture = 1;
+
+                if (is_discrete_adapter)
+                {
+                    switch (segment_id)
+                    {
+                    case 0:
+                        info.CommitLimit = 68630487040ull;
+                        info.PowerFlags = 1;
+                        info.SegmentProperties = 0x141;
+                        break;
+                    case 1:
+                        info.CommitLimit = 12698255360ull;
+                        info.BytesCommitted = 857128960ull;
+                        info.BytesResident = 1842241536ull;
+                        info.TotalBytesEvicted = 1195408609280ull;
+                        info.AllocsCommitted = 4924;
+                        info.AllocsResident = 6232;
+                        info.Aperture = 0;
+                        info.SegmentProperties = 0x4;
+                        break;
+                    case 2:
+                        info.CommitLimit = std::numeric_limits<UINT64>::max();
+                        info.BytesCommitted = 108326912ull;
+                        info.BytesResident = 118906880ull;
+                        info.TotalBytesEvicted = 151725592576ull;
+                        info.AllocsCommitted = 729;
+                        info.AllocsResident = 849;
+                        info.PowerFlags = 0x3;
+                        info.SegmentProperties = 0x149;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                else if (segment_id == 0)
+                {
+                    info.CommitLimit = 68630491136ull;
+                    info.BytesCommitted = 8192;
+                    info.BytesResident = 8192;
+                    info.AllocsCommitted = 2;
+                    info.AllocsResident = 2;
+                    info.SegmentProperties = 0x101;
+                }
+                else
+                {
+                    info.CommitLimit = std::numeric_limits<UINT64>::max();
+                    info.TotalBytesEvicted = 11984896;
+                    info.PowerFlags = 0x3;
+                    info.SegmentProperties = 0x109;
+                }
+
+                return info;
+            }
+
             template <typename TDestroyAllocation>
             NTSTATUS destroy_dxgk_allocations(const syscall_context& c, const emulator_object<TDestroyAllocation> destroy_allocation)
             {
@@ -6480,7 +6623,7 @@ namespace sogen
             return read_gdi_entry_for_handle(c, static_cast<uint32_t>(h.bits), entry, entry_addr) ? TRUE : FALSE;
         }
 
-        NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context&, const emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters)
+        NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, const emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters)
         {
             if (!enum_adapters)
             {
@@ -6488,10 +6631,15 @@ namespace sogen
             }
 
             static_assert(dxgk_state::adapters.size() <= D3DKMT_MAX_ENUM_ADAPTERS);
-            enum_adapters.access([](EMU_D3DKMT_ENUMADAPTERS& desc) {
-                desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
-                std::ranges::copy(dxgk_state::adapters, desc.Adapters);
-            });
+            const auto status = write_default_dxgk_adapter_array(c, D3DKMT_MAX_ENUM_ADAPTERS,
+                                                                 enum_adapters.value() + offsetof(EMU_D3DKMT_ENUMADAPTERS, Adapters));
+            if (status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            c.emu.write_memory<UINT32>(enum_adapters.value() + offsetof(EMU_D3DKMT_ENUMADAPTERS, NumAdapters),
+                                       static_cast<UINT32>(dxgk_state::adapters.size()));
             return STATUS_SUCCESS;
         }
 
@@ -6504,17 +6652,17 @@ namespace sogen
 
             NTSTATUS status = STATUS_SUCCESS;
             enum_adapters.access([&](EMU_D3DKMT_ENUMADAPTERS2& desc) {
-                if (desc.pAdapters != 0)
+                if (desc.pAdapters == 0)
                 {
-                    if (desc.NumAdapters < dxgk_state::adapters.size())
-                    {
-                        status = STATUS_BUFFER_TOO_SMALL;
-                        return;
-                    }
-                    c.emu.write_memory(desc.pAdapters, dxgk_state::adapters.data(), sizeof(dxgk_state::adapters));
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
+                    return;
                 }
 
-                desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
+                status = write_default_dxgk_adapter_array(c, desc.NumAdapters, desc.pAdapters);
+                if (status == STATUS_SUCCESS)
+                {
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
+                }
             });
 
             return status;
@@ -6529,17 +6677,17 @@ namespace sogen
 
             NTSTATUS status = STATUS_SUCCESS;
             enum_adapters.access([&](EMU_D3DKMT_ENUMADAPTERS3& desc) {
-                if (desc.pAdapters != 0)
+                if (desc.pAdapters == 0)
                 {
-                    if (desc.NumAdapters < dxgk_state::adapters.size())
-                    {
-                        status = STATUS_BUFFER_TOO_SMALL;
-                        return;
-                    }
-                    c.emu.write_memory(desc.pAdapters, dxgk_state::adapters.data(), sizeof(dxgk_state::adapters));
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
+                    return;
                 }
 
-                desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
+                status = write_default_dxgk_adapter_array(c, desc.NumAdapters, desc.pAdapters);
+                if (status == STATUS_SUCCESS)
+                {
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
+                }
             });
 
             return status;
@@ -6563,23 +6711,16 @@ namespace sogen
                         return;
                     }
 
-                    const bool discrete_adapter = params.AdapterLuid.LowPart == dxgk_state::discrete_adapter_luid.LowPart &&
-                                                  params.AdapterLuid.HighPart == dxgk_state::discrete_adapter_luid.HighPart;
+                    const bool discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
                     std::memset(params.QueryResult, 0, sizeof(params.QueryResult));
-                    EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION info{};
-                    info.NbSegments = discrete_adapter ? 3 : 2;
-                    info.NodeCount = discrete_adapter ? 17 : 7;
-                    info.VidPnSourceCount = discrete_adapter ? 4 : 1;
-                    info.VSyncEnabled = discrete_adapter ? 1 : 0;
-                    info.Flags = discrete_adapter ? 6 : 1;
+                    const auto info = make_dxgk_adapter_statistics(discrete_adapter);
                     std::memcpy(params.QueryResult, &info, sizeof(info));
                     return;
                 }
 
                 case EMU_D3DKMT_QUERYSTATISTICS_TYPE::Segment2: {
                     const auto query_segment = params.QuerySegment2;
-                    const bool discrete_adapter = params.AdapterLuid.LowPart == dxgk_state::discrete_adapter_luid.LowPart &&
-                                                  params.AdapterLuid.HighPart == dxgk_state::discrete_adapter_luid.HighPart;
+                    const bool discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
                     if (query_segment.PhysicalAdapterIndex != 0 || query_segment.SegmentId > (discrete_adapter ? 2 : 1))
                     {
                         status = STATUS_INVALID_PARAMETER;
@@ -6587,59 +6728,7 @@ namespace sogen
                     }
 
                     std::memset(params.QueryResult, 0, sizeof(params.QueryResult));
-                    EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION info{};
-                    info.Aperture = 1;
-
-                    if (discrete_adapter)
-                    {
-                        switch (query_segment.SegmentId)
-                        {
-                        case 0:
-                            info.CommitLimit = 68630487040ull;
-                            info.PowerFlags = 1;
-                            info.SegmentProperties = 0x141;
-                            break;
-                        case 1:
-                            info.CommitLimit = 12698255360ull;
-                            info.BytesCommitted = 857128960ull;
-                            info.BytesResident = 1842241536ull;
-                            info.TotalBytesEvicted = 1195408609280ull;
-                            info.AllocsCommitted = 4924;
-                            info.AllocsResident = 6232;
-                            info.Aperture = 0;
-                            info.SegmentProperties = 0x4;
-                            break;
-                        case 2:
-                            info.CommitLimit = std::numeric_limits<UINT64>::max();
-                            info.BytesCommitted = 108326912ull;
-                            info.BytesResident = 118906880ull;
-                            info.TotalBytesEvicted = 151725592576ull;
-                            info.AllocsCommitted = 729;
-                            info.AllocsResident = 849;
-                            info.PowerFlags = 0x3;
-                            info.SegmentProperties = 0x149;
-                            break;
-                        default:
-                            break;
-                        }
-                    }
-                    else if (query_segment.SegmentId == 0)
-                    {
-                        info.CommitLimit = 68630491136ull;
-                        info.BytesCommitted = 8192;
-                        info.BytesResident = 8192;
-                        info.AllocsCommitted = 2;
-                        info.AllocsResident = 2;
-                        info.SegmentProperties = 0x101;
-                    }
-                    else
-                    {
-                        info.CommitLimit = std::numeric_limits<UINT64>::max();
-                        info.TotalBytesEvicted = 11984896;
-                        info.PowerFlags = 0x3;
-                        info.SegmentProperties = 0x109;
-                    }
-
+                    const auto info = make_dxgk_segment_statistics(discrete_adapter, query_segment.SegmentId);
                     std::memcpy(params.QueryResult, &info, sizeof(info));
                     return;
                 }
@@ -6883,58 +6972,7 @@ namespace sogen
             }
 
             case KMTQAITYPE::KMTQAITYPE_NODEMETADATA: {
-                constexpr size_t node_metadata_size = 78;
-                if (query.PrivateDriverDataSize < node_metadata_size)
-                {
-                    return STATUS_BUFFER_TOO_SMALL;
-                }
-
-                uint32_t node_ordinal_and_adapter_index = 0;
-                c.emu.read_memory(query.pPrivateDriverData, &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
-
-                const uint32_t node_ordinal = node_ordinal_and_adapter_index & 0xFFFF;
-                const uint32_t node_count = is_discrete_adapter ? 17 : 7;
-                if (node_ordinal >= node_count || (node_ordinal_and_adapter_index >> 16) != 0)
-                {
-                    return STATUS_INVALID_PARAMETER;
-                }
-
-                std::array<uint8_t, node_metadata_size> node_metadata{};
-                std::array<char16_t, 32> friendly_name{};
-                uint32_t engine_type = 1;
-                uint8_t gpu_mmu_supported = 0;
-                uint8_t io_mmu_supported = 1;
-
-                if (is_discrete_adapter)
-                {
-                    constexpr std::array<uint32_t, 17> engine_types{1, 0, 7, 2, 6, 6, 0, 3, 0, 0, 0, 0, 0, 6, 6, 6, 6};
-                    constexpr std::array<const char16_t*, 17> friendly_names{
-                        u"",           u"Compute_0", u"",          u"",   u"", u"", u"Security", u"", u"OFA_0",
-                        u"Graphics_1", u"Cuda",      u"Compute_1", u"VR", u"", u"", u"",         u""};
-                    engine_type = engine_types[node_ordinal];
-                    const auto name_length = std::char_traits<char16_t>::length(friendly_names[node_ordinal]);
-                    std::memcpy(friendly_name.data(), friendly_names[node_ordinal], name_length * sizeof(char16_t));
-                    gpu_mmu_supported = node_ordinal == 2 ? 0 : 1;
-                    io_mmu_supported = 0;
-                }
-                else
-                {
-                    constexpr std::u16string_view name = u"3DNode"sv;
-                    std::memcpy(friendly_name.data(), name.data(), name.size() * sizeof(char16_t));
-                    friendly_name[6] = static_cast<char16_t>(u'0' + (node_ordinal / 10));
-                    friendly_name[7] = static_cast<char16_t>(u'0' + (node_ordinal % 10));
-                    gpu_mmu_supported = 0;
-                    io_mmu_supported = 1;
-                }
-
-                std::memcpy(node_metadata.data(), &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
-                std::memcpy(node_metadata.data() + sizeof(node_ordinal_and_adapter_index), &engine_type, sizeof(engine_type));
-                std::memcpy(node_metadata.data() + 2 * sizeof(uint32_t), friendly_name.data(), sizeof(friendly_name));
-                node_metadata[node_metadata_size - 2] = gpu_mmu_supported;
-                node_metadata[node_metadata_size - 1] = io_mmu_supported;
-
-                c.emu.write_memory(query.pPrivateDriverData, node_metadata.data(), node_metadata.size());
-                return STATUS_SUCCESS;
+                return write_node_metadata(c, query, is_discrete_adapter);
             }
 
             case KMTQAITYPE::KMTQAITYPE_PHYSICALADAPTERDEVICEIDS: {
@@ -7108,7 +7146,8 @@ namespace sogen
                                                const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                                const ACCESS_MASK /*desired_access*/, const emulator_object<handle> shared_handle)
         {
-            std::array<uint32_t, 3> handles{}; // 3 = D3DKMT_MAX_OBJECTS_PER_HANDLE
+            constexpr uint32_t d3dkmt_max_objects_per_handle = 3;
+            std::array<uint32_t, d3dkmt_max_objects_per_handle> handles{};
             if (object_count == 0 || object_count > handles.size())
             {
                 return STATUS_INVALID_PARAMETER;
@@ -7360,18 +7399,31 @@ namespace sogen
                 }
 
                 create_context.hContext = c.proc.dxgk.create_context(c.win_emu.memory, create_context.hDevice, true);
-                const auto& buffers = *c.proc.dxgk.get_submission_buffers(create_context.hContext);
+                if (create_context.hContext == 0)
+                {
+                    status = STATUS_NO_MEMORY;
+                    return;
+                }
 
-                create_context.pCommandBuffer = buffers.command_buffer.address;
-                create_context.CommandBuffer = buffers.command_buffer.address;
-                create_context.CommandBufferSize = buffers.command_buffer.size;
-                create_context.pAllocationList = buffers.allocation_list.address;
-                create_context.AllocationListSize = buffers.allocation_list.size / dxgk_state::allocation_list_entry_size;
-                create_context.pPatchLocationList = buffers.patch_location_list.address;
-                create_context.PatchLocationListSize = buffers.patch_location_list.size / dxgk_state::patch_location_list_entry_size;
+                const auto* buffers = c.proc.dxgk.get_submission_buffers(create_context.hContext);
+                if (!buffers)
+                {
+                    handle completion{};
+                    c.proc.dxgk.destroy_context(c.win_emu, create_context.hContext, completion);
+                    status = STATUS_NO_MEMORY;
+                    return;
+                }
+
+                create_context.pCommandBuffer = buffers->command_buffer.address;
+                create_context.CommandBuffer = buffers->command_buffer.address;
+                create_context.CommandBufferSize = buffers->command_buffer.size;
+                create_context.pAllocationList = buffers->allocation_list.address;
+                create_context.AllocationListSize = buffers->allocation_list.size / dxgk_state::allocation_list_entry_size;
+                create_context.pPatchLocationList = buffers->patch_location_list.address;
+                create_context.PatchLocationListSize = buffers->patch_location_list.size / dxgk_state::patch_location_list_entry_size;
 
                 dxgk_info(c, "NtGdiDdDDICreateContext: Created Context 0x%X on Device 0x%X (CmdBuf: 0x%llX)", create_context.hContext,
-                          create_context.hDevice, buffers.command_buffer.address);
+                          create_context.hDevice, buffers->command_buffer.address);
             });
 
             return status;
@@ -7553,10 +7605,11 @@ namespace sogen
                     return flip_present_info{};
                 }
 
-                // NtBindCompositionSurface exposes a single binding with ID zero.
                 return flip_present_info{
                     .composition_surface =
-                        token->binding_id == 0 && token->present_limit_semaphore_id != 0 ? make_handle(token->logical_surface) : handle{},
+                        token->binding_id == dxgk_state::composition_surface_binding_id && token->present_limit_semaphore_id != 0
+                            ? make_handle(token->logical_surface)
+                            : handle{},
                     .vsync = token->flip_interval != 0,
                 };
             };
@@ -8255,8 +8308,7 @@ namespace sogen
             }
 
             open_adapter.access([](EMU_D3DKMT_OPENADAPTERFROMLUID& params) {
-                const bool is_discrete_adapter = params.AdapterLuid.LowPart == dxgk_state::discrete_adapter_luid.LowPart &&
-                                                 params.AdapterLuid.HighPart == dxgk_state::discrete_adapter_luid.HighPart;
+                const bool is_discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
                 params.hAdapter = is_discrete_adapter ? dxgk_state::discrete_adapter_handle : dxgk_state::warp_adapter_handle;
             });
 

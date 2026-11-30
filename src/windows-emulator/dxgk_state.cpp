@@ -12,12 +12,9 @@ namespace sogen
         constexpr uint32_t default_command_size = 0x1000;
         constexpr uint32_t default_list_count = 512;
 
-        // Upper bounds on the guest-requested submission-buffer sizes. The guest is untrusted, so cap the
-        // NewCommandBufferSize / New*ListSize fields before they size a host allocation -- otherwise a
-        // crafted D3DKMT_RENDER can force a multi-gigabyte host allocation, and count * entry_size can
-        // overflow uint32. With these caps the byte sizes stay well under 4 GiB.
-        constexpr uint32_t max_command_size = 0x4000000; // 64 MiB
-        constexpr uint32_t max_list_count = 0x10000;     // 64k entries (<= 1.5 MiB of list bytes)
+        constexpr uint32_t max_command_size_bytes = 64 * 1024 * 1024;
+        constexpr uint32_t max_list_entry_count = 64 * 1024;
+        constexpr uint64_t default_allocation_size = 0x1000;
 
         NTSTATUS validate_dxgk_present(const process_context& proc, const dxgk_state::present_request& present,
                                        const dxgk_state::dxgk_allocation* allocation, std::optional<RECT>& source_rect)
@@ -165,12 +162,33 @@ namespace sogen
     uint32_t dxgk_state::create_context(memory_manager& memory, const uint32_t device, const bool legacy)
     {
         const auto handle = this->next_context_handle;
-        this->contexts.try_emplace(handle, context{.device = device});
+        const auto [context_it, inserted] = this->contexts.try_emplace(handle, context{.device = device});
+        if (!inserted)
+        {
+            return 0;
+        }
+
         this->next_context_handle += 0x40;
+
         if (legacy)
         {
-            this->reserve_submission_buffers(memory, handle, default_command_size, default_list_count, default_list_count);
+            const auto& buffers =
+                this->reserve_submission_buffers(memory, handle, default_command_size, default_list_count, default_list_count);
+            if (buffers.command_buffer.address == 0 || buffers.allocation_list.address == 0 || buffers.patch_location_list.address == 0)
+            {
+                for (const auto address :
+                     {buffers.command_buffer.address, buffers.allocation_list.address, buffers.patch_location_list.address})
+                {
+                    if (address != 0)
+                    {
+                        memory.release_memory(address, 0);
+                    }
+                }
+                this->contexts.erase(context_it);
+                return 0;
+            }
         }
+
         return handle;
     }
 
@@ -227,11 +245,11 @@ namespace sogen
                                                                                  const uint32_t patch_count)
     {
         auto& buffers = this->contexts.at(context_handle).buffers;
-        reserve_buffer(memory, buffers.command_buffer, std::clamp(command_size, default_command_size, max_command_size));
+        reserve_buffer(memory, buffers.command_buffer, std::clamp(command_size, default_command_size, max_command_size_bytes));
         reserve_buffer(memory, buffers.allocation_list,
-                       std::clamp(allocation_count, default_list_count, max_list_count) * allocation_list_entry_size);
+                       std::clamp(allocation_count, default_list_count, max_list_entry_count) * allocation_list_entry_size);
         reserve_buffer(memory, buffers.patch_location_list,
-                       std::clamp(patch_count, default_list_count, max_list_count) * patch_location_list_entry_size);
+                       std::clamp(patch_count, default_list_count, max_list_entry_count) * patch_location_list_entry_size);
         return buffers;
     }
 
@@ -595,7 +613,7 @@ namespace sogen
     {
         if (backing_size == 0)
         {
-            backing_size = 0x1000; // fallback size
+            backing_size = default_allocation_size;
         }
 
         const auto aligned_size = static_cast<uint64_t>(page_align_up(backing_size));

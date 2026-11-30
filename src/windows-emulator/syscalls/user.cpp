@@ -8385,8 +8385,7 @@ namespace sogen
                 const emulator_object<EMU_GET_DISPLAY_INFO> display_info{c.emu, packet};
 
                 display_info.access([](EMU_GET_DISPLAY_INFO& info) {
-                    const bool known_adapter = info.adapterId.LowPart == dxgk_state::warp_adapter_luid.LowPart &&
-                                               info.adapterId.HighPart == dxgk_state::warp_adapter_luid.HighPart;
+                    const bool known_adapter = dxgk_state::is_warp_adapter_luid(info.adapterId);
 
                     if (!known_adapter)
                     {
@@ -8422,8 +8421,7 @@ namespace sogen
                 const emulator_object<EMU_GET_DISPLAY_INFO_EX> display_info{c.emu, packet};
 
                 display_info.access([&](EMU_GET_DISPLAY_INFO_EX& info) {
-                    const bool known_adapter = info.adapterId.LowPart == dxgk_state::warp_adapter_luid.LowPart &&
-                                               info.adapterId.HighPart == dxgk_state::warp_adapter_luid.HighPart;
+                    const bool known_adapter = dxgk_state::is_warp_adapter_luid(info.adapterId);
                     const bool known_source = info.sourceId == 0 || info.sourceId == std::numeric_limits<UINT32>::max();
 
                     info.FailurePoint = 0;
@@ -10909,13 +10907,18 @@ namespace sogen
             const auto surface_id = static_cast<uint32_t>(window);
             const auto shared_surface_handle = static_cast<uint64_t>(kSharedSurfaceHandleTag | (surface_id & 0x7FFFFFFFu));
 
-            return static_cast<BOOL>(info.try_write({
-                .format = kDxgiFormatB8G8R8A8Unorm,
-                .flags = 8,
-                .surface_context = 0,
-                .surface_id = window,
-                .shared_surface_handle = shared_surface_handle,
-            }));
+            if (!info.try_write({
+                    .format = kDxgiFormatB8G8R8A8Unorm,
+                    .flags = 8,
+                    .surface_context = 0,
+                    .surface_id = window,
+                    .shared_surface_handle = shared_surface_handle,
+                }))
+            {
+                return FALSE;
+            }
+
+            return static_cast<BOOL>(size.try_write(sizeof(redirection_info)));
         }
 
         BOOL handle_NtUserEnableNonClientDpiScaling()

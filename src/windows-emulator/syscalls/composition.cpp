@@ -1,4 +1,5 @@
 #include "../std_include.hpp"
+#include "../dxgk_state.hpp"
 #include "../emulator_utils.hpp"
 #include "../syscall_utils.hpp"
 
@@ -79,7 +80,7 @@ namespace sogen
                 objects.insert(objects.end(), shared->objects.begin(), shared->objects.end());
             }
 
-            if (!binding_id.try_write(0))
+            if (!binding_id.try_write(dxgk_state::composition_surface_binding_id))
             {
                 return STATUS_ACCESS_VIOLATION;
             }

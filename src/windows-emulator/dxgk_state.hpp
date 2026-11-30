@@ -26,6 +26,7 @@ namespace sogen
         static constexpr uint32_t discrete_adapter_handle = 0x40000000;
         static constexpr uint32_t shared_primary_handle = 0x7000;
         static constexpr uint32_t legacy_sync_object_handle = 0x40000380;
+        static constexpr uint64_t composition_surface_binding_id = 0;
         static constexpr LUID warp_adapter_luid = {.LowPart = 0x1000, .HighPart = 0};
         static constexpr LUID discrete_adapter_luid = {.LowPart = 0x1001, .HighPart = 0};
         static constexpr std::array adapters{
@@ -38,6 +39,16 @@ namespace sogen
                                    .NumOfSources = 1,
                                    .bPrecisePresentRegionsPreferred = FALSE},
         };
+
+        static constexpr bool is_warp_adapter_luid(const LUID& luid) noexcept
+        {
+            return luid.LowPart == warp_adapter_luid.LowPart && luid.HighPart == warp_adapter_luid.HighPart;
+        }
+
+        static constexpr bool is_discrete_adapter_luid(const LUID& luid) noexcept
+        {
+            return luid.LowPart == discrete_adapter_luid.LowPart && luid.HighPart == discrete_adapter_luid.HighPart;
+        }
 
         static constexpr bool has_adapter(uint32_t handle) noexcept
         {
@@ -76,6 +87,28 @@ namespace sogen
             uint64_t backing_size{};
             surface_layout surface{};
 
+            void serialize(utils::buffer_serializer& buffer) const
+            {
+                buffer.write(this->device);
+                buffer.write(this->resource_handle);
+                buffer.write(this->backing_memory);
+                buffer.write(this->backing_size);
+                buffer.write(this->surface.width);
+                buffer.write(this->surface.height);
+                buffer.write(this->surface.pitch);
+            }
+
+            void deserialize(utils::buffer_deserializer& buffer)
+            {
+                buffer.read(this->device);
+                buffer.read(this->resource_handle);
+                buffer.read(this->backing_memory);
+                buffer.read(this->backing_size);
+                buffer.read(this->surface.width);
+                buffer.read(this->surface.height);
+                buffer.read(this->surface.pitch);
+            }
+
             void release_backing(memory_manager& memory) const;
         };
 
@@ -83,12 +116,36 @@ namespace sogen
         {
             uint64_t address{};
             uint32_t size{};
+
+            void serialize(utils::buffer_serializer& buffer) const
+            {
+                buffer.write(this->address);
+                buffer.write(this->size);
+            }
+
+            void deserialize(utils::buffer_deserializer& buffer)
+            {
+                buffer.read(this->address);
+                buffer.read(this->size);
+            }
         };
 
         struct fence_point
         {
             uint32_t handle{};
             uint64_t value{};
+
+            void serialize(utils::buffer_serializer& buffer) const
+            {
+                buffer.write(this->handle);
+                buffer.write(this->value);
+            }
+
+            void deserialize(utils::buffer_deserializer& buffer)
+            {
+                buffer.read(this->handle);
+                buffer.read(this->value);
+            }
         };
 
         struct present_request
