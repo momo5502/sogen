@@ -94,18 +94,22 @@ CALL :collect crypt32.dll
 CALL :collect cryptbase.dll
 CALL :collect cryptnet.dll
 CALL :collect cryptsp.dll
+CALL :collect d2d1.dll
 CALL :collect d3d10.dll
 CALL :collect d3d10core.dll
 CALL :collect d3d10warp.dll
 CALL :collect d3d11.dll
 CALL :collect d3d12.dll
+CALL :collect d3d12core.dll
 CALL :collect d3d9.dll
 CALL :collect d3dcompiler_43.dll
 CALL :collect d3dcompiler_47.dll
 CALL :collect d3dim700.dll
+CALL :collect d3dscache.dll
 CALL :collect dbghelp.dll
 CALL :collect dbgcore.dll
 CALL :collect dciman32.dll
+CALL :collect dcomp.dll
 CALL :collect ddraw.dll
 CALL :collect devenum.dll
 CALL :collect devobj.dll
@@ -114,6 +118,7 @@ CALL :collect dhcpcsvc6.dll
 CALL :collect diagnosticdatasettings.dll
 CALL :collect dinput.dll
 CALL :collect dinput8.dll
+CALL :collect directxdatabasehelper.dll
 CALL :collect dnsapi.dll
 CALL :collect dpapi.dll
 CALL :collect dsound.dll
@@ -122,6 +127,7 @@ CALL :collect dwmapi.dll
 CALL :collect dwrite.dll
 CALL :collect dxcore.dll
 CALL :collect dxgi.dll
+CALL :collect dxilconv.dll
 CALL :collect dxva2.dll
 CALL :collect explorerframe.dll
 CALL :collect_file "%WINDIR%\System32\en-US", explorerframe.dll.mui, %EMU_SYSDIR%\en-us
@@ -150,6 +156,7 @@ CALL :collect ktmw32.dll
 CALL :collect mfperfhelper.dll
 CALL :collect mfplat.dll
 CALL :collect mfreadwrite.dll
+CALL :collect microsoft.internal.warppal.dll
 CALL :collect mmdevapi.dll
 CALL :collect audioses.dll
 CALL :collect avrt.dll
