@@ -109,7 +109,6 @@ fn x87_full_tag_from_registers(
     return full;
 }
 
-// FXRSTOR loads the abridged tag word and rebuilds the full one from the registers it restored.
 fn x87_restored_tag_word(cpu: &mut icicle_cpu::Cpu, dst: pcode::VarNode, args: [pcode::Value; 2]) {
     let abridged: u8 = cpu.read(args[0]);
     let node = |name: &str| cpu.arch.sleigh.get_reg(name).unwrap().get_raw_var();
