@@ -5,6 +5,104 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::registers;
 
+// The SLEIGH specification has no semantics for VEX-encoded instructions or the SSE4.2 string instructions, so the
+// guest is offered an SSE-only processor whose XCR0 enables x87 and SSE state.
+const GUEST_XCR0: u64 = 0x3;
+
+// Icicle's own helpers answer CPUID with an impossible processor (highest leaf 0, no SSE2). On x86-64 hosts the guest
+// sees the host processor instead, without the hypervisor bit and the extensions the specification cannot run.
+#[cfg(target_arch = "x86_64")]
+mod host_cpuid {
+    use icicle_cpu::ValueSource;
+
+    pub const USEROPS: [&str; 17] = [
+        "cpuid",
+        "cpuid_basic_info",
+        "cpuid_Version_info",
+        "cpuid_cache_tlb_info",
+        "cpuid_serial_info",
+        "cpuid_Deterministic_Cache_Parameters_info",
+        "cpuid_MONITOR_MWAIT_Features_info",
+        "cpuid_Thermal_Power_Management_info",
+        "cpuid_Extended_Feature_Enumeration_info",
+        "cpuid_Direct_Cache_Access_info",
+        "cpuid_Architectural_Performance_Monitoring_info",
+        "cpuid_Extended_Topology_info",
+        "cpuid_Processor_Extended_States_info",
+        "cpuid_Quality_of_Service_info",
+        "cpuid_brand_part1_info",
+        "cpuid_brand_part2_info",
+        "cpuid_brand_part3_info",
+    ];
+
+    // FMA, SSE4.2, AVX, F16C, hypervisor present
+    const LEAF1_ECX_HIDDEN: u32 = (1 << 12) | (1 << 20) | (1 << 28) | (1 << 29) | (1 << 31);
+    // AVX2 and AVX-512
+    const LEAF7_EBX_HIDDEN: u32 = (1 << 5)
+        | (1 << 16)
+        | (1 << 17)
+        | (1 << 21)
+        | (1 << 26)
+        | (1 << 27)
+        | (1 << 28)
+        | (1 << 30)
+        | (1 << 31);
+    const LEAF7_ECX_HIDDEN: u32 =
+        (1 << 1) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 14);
+    // AVX-512 and AMX
+    const LEAF7_EDX_HIDDEN: u32 =
+        (1 << 2) | (1 << 3) | (1 << 8) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25);
+    // AVX-VNNI, AVX512-BF16
+    const LEAF7_1_EAX_HIDDEN: u32 = (1 << 4) | (1 << 5);
+
+    // `dst` holds EAX, EBX, EDX, ECX in that order.
+    pub fn guest_cpuid(cpu: &mut icicle_cpu::Cpu, dst: pcode::VarNode, args: [pcode::Value; 2]) {
+        let leaf: u32 = cpu.read(args[0]);
+        let subleaf: u32 = cpu.read(args[1]);
+        let (mut eax, mut ebx, mut ecx, mut edx) = if leaf & 0xF000_0000 == 0x4000_0000 {
+            (0, 0, 0, 0)
+        } else {
+            let host = std::arch::x86_64::__cpuid_count(leaf, subleaf);
+            (host.eax, host.ebx, host.ecx, host.edx)
+        };
+
+        match (leaf, subleaf) {
+            (1, _) => ecx &= !LEAF1_ECX_HIDDEN,
+            (7, 0) => {
+                ebx &= !LEAF7_EBX_HIDDEN;
+                ecx &= !LEAF7_ECX_HIDDEN;
+                edx &= !LEAF7_EDX_HIDDEN;
+            }
+            (7, 1) => eax &= !LEAF7_1_EAX_HIDDEN,
+            (0xD, 0) => {
+                eax &= super::GUEST_XCR0 as u32;
+                edx = 0;
+            }
+            _ => {}
+        }
+
+        cpu.write_var(dst.slice(0, 4), eax);
+        cpu.write_var(dst.slice(4, 4), ebx);
+        cpu.write_var(dst.slice(8, 4), edx);
+        cpu.write_var(dst.slice(12, 4), ecx);
+    }
+}
+
+// Icicle's own RDTSC helper returns 0. The counter advances with retired instructions instead, from the host TSC where
+// there is one.
+fn guest_rdtsc(cpu: &mut icicle_cpu::Cpu, dst: pcode::VarNode, _: [pcode::Value; 2]) {
+    const CYCLES_PER_INSTRUCTION: u64 = 3;
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY: RDTSC is available to user mode on every x86-64 host.
+    static BASE: std::sync::LazyLock<u64> =
+        std::sync::LazyLock::new(|| unsafe { std::arch::x86_64::_rdtsc() });
+    #[cfg(not(target_arch = "x86_64"))]
+    static BASE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| 0);
+
+    let tsc = BASE.wrapping_add(cpu.icount.wrapping_mul(CYCLES_PER_INSTRUCTION));
+    cpu.write_var(pcode::VarNode::new(dst.id, 8), tsc);
+}
+
 fn create_x64_vm() -> icicle_vm::Vm {
     let mut cpu_config = icicle_vm::cpu::Config::from_target_triple("x86_64-none");
     cpu_config.enable_jit = false;
@@ -21,6 +119,19 @@ fn create_x64_vm() -> icicle_vm::Vm {
         vm.cpu.set_helper(id, x87_restored_tag_word);
     }
 
+    if let Some(id) = vm.cpu.arch.sleigh.get_userop("rdtsc") {
+        vm.cpu.set_helper(id, guest_rdtsc);
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    for name in host_cpuid::USEROPS {
+        if let Some(id) = vm.cpu.arch.sleigh.get_userop(name) {
+            vm.cpu.set_helper(id, host_cpuid::guest_cpuid);
+        }
+    }
+
+    let xcr0 = vm.cpu.arch.sleigh.get_reg("XCR0").unwrap().get_raw_var();
+    vm.cpu.write_reg(xcr0, GUEST_XCR0);
     vm
 }
 

@@ -306,6 +306,32 @@ namespace sogen::test
         EXPECT_EQ(machine->read_memory<uint64_t>(data_address + 8), 0x22u);
     }
 
+    TEST_F(X8664BackendTest, CpuidReportsBasicLeavesAndSse2)
+    {
+        constexpr uint32_t sse2 = 1u << 26;
+        // xor ecx, ecx; xor eax, eax; cpuid; mov r8d, eax; mov eax, 1; xor ecx, ecx; cpuid; mov r9d, edx; syscall
+        load_code(std::array<uint8_t, 24>{0x31, 0xC9, 0x31, 0xC0, 0x0F, 0xA2, 0x41, 0x89, 0xC0, 0xB8, 0x01, 0x00,
+                                          0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2, 0x41, 0x89, 0xD1, 0x0F, 0x05, 0x90});
+        stop_on_syscall();
+
+        machine->start();
+        EXPECT_GE(machine->reg<uint32_t>(x86_register::r8d), 1u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::r9d) & sse2, sse2);
+    }
+
+    TEST_F(X8664BackendTest, RdtscAdvances)
+    {
+        // rdtsc; mov r8d, eax; mov r9d, edx; mov ecx, 100; loop $; rdtsc; syscall
+        load_code(std::array<uint8_t, 21>{0x0F, 0x31, 0x41, 0x89, 0xC0, 0x41, 0x89, 0xD1, 0xB9, 0x64, 0x00,
+                                          0x00, 0x00, 0xE2, 0xFE, 0x0F, 0x31, 0x0F, 0x05, 0x90, 0x90});
+        stop_on_syscall();
+
+        machine->start();
+        const auto first = (uint64_t{machine->reg<uint32_t>(x86_register::r9d)} << 32) | machine->reg<uint32_t>(x86_register::r8d);
+        const auto second = (uint64_t{machine->reg<uint32_t>(x86_register::edx)} << 32) | machine->reg<uint32_t>(x86_register::eax);
+        EXPECT_GT(second, first);
+    }
+
     TEST_F(X8664BackendTest, BreakpointsAndSoftwareInterruptsReachTheInterruptHook)
     {
         // int3; int 0x29; mov eax, 1; syscall
