@@ -1348,27 +1348,27 @@ macro addflags(op1,op2) {
 #
 macro addCarryFlags ( op1, op2 ) {
 	local CFcopy = zext(CF);
-	local op1copy = op1;
 	CF = carry( op1, op2 );
 	OF = scarry( op1, op2 );
 	local result = op1 + op2;
 	CF = CF || carry( result, CFcopy );
 	OF = OF ^^ scarry( result, CFcopy );
-	op1 = result + CFcopy;
-	AF = (((op1copy ^ op2 ^ op1) & 0x10) != 0);
+	local sum = result + CFcopy;
+	AF = (((op1 ^ op2 ^ sum) & 0x10) != 0);
+	op1 = sum;
 }
 
 
 macro subCarryFlags ( op1, op2 ) {
 	local CFcopy = zext(CF);
-	local op1copy = op1;
 	CF = op1 < op2;
 	OF = sborrow( op1, op2 );
 	local result = op1 - op2;
 	CF = CF || (result < CFcopy);
 	OF = OF ^^ sborrow( result, CFcopy );
-	op1 = result - CFcopy;
-	AF = (((op1copy ^ op2 ^ op1) & 0x10) != 0);
+	local difference = result - CFcopy;
+	AF = (((op1 ^ op2 ^ difference) & 0x10) != 0);
+	op1 = difference;
 }
 
 macro resultflags(result) {
