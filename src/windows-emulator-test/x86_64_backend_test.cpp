@@ -598,6 +598,30 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<int64_t>(x86_register::rdx), -7);
     }
 
+    TEST_F(X8664BackendTest, MovmskExtractsTheSignBitsIntoAZeroExtendedRegister)
+    {
+        const std::array<uint32_t, 4> lanes{0, 0x80000000, 0x80000000, 0};
+        machine->write_memory(data_address, lanes.data(), sizeof(lanes));
+        // movdqu xmm0, [rdi]; movdqa xmm10, xmm0; movmskps eax, xmm0; movmskps r9d, xmm10; movmskps rbx, xmm0;
+        // movmskpd edx, xmm0; movmskpd r10, xmm10; syscall
+        load_code(std::array<uint8_t, 35>{0xF3, 0x0F, 0x6F, 0x07, 0x66, 0x44, 0x0F, 0x6F, 0xD0, 0x0F, 0x50, 0xC0,
+                                          0x45, 0x0F, 0x50, 0xCA, 0x48, 0x0F, 0x50, 0xD8, 0x66, 0x0F, 0x50, 0xD0,
+                                          0x66, 0x4D, 0x0F, 0x50, 0xD2, 0x0F, 0x05, 0x90, 0x90, 0x90, 0x90});
+        machine->reg(x86_register::rdi, data_address);
+        for (const auto reg : {x86_register::rax, x86_register::rbx, x86_register::rdx, x86_register::r9, x86_register::r10})
+        {
+            machine->reg(reg, ~0ull);
+        }
+        stop_on_syscall();
+
+        machine->start();
+        EXPECT_EQ(machine->reg(x86_register::rax), 6u);
+        EXPECT_EQ(machine->reg(x86_register::r9), 6u);
+        EXPECT_EQ(machine->reg(x86_register::rbx), 6u);
+        EXPECT_EQ(machine->reg(x86_register::rdx), 1u);
+        EXPECT_EQ(machine->reg(x86_register::r10), 1u);
+    }
+
     TEST_F(X8664BackendTest, SingleStepExecutesOneInstruction)
     {
         // mov eax, 1; add eax, 1; syscall
