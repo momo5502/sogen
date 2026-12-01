@@ -325,10 +325,11 @@ namespace sogen
             return status;
         }
 
+        const auto* surface = proc.composition_surfaces.get(composition_surface);
+        const bool matching_surface = surface && allocation && surface->binding.window == request.window_handle;
+
         pending_present present{.request = request};
-        if (const auto* surface = proc.composition_surfaces.get(composition_surface);
-            surface && allocation && surface->binding.window == request.window_handle &&
-            std::ranges::find(surface->binding.objects, allocation->resource_handle) != surface->binding.objects.end())
+        if (matching_surface)
         {
             present.present_limit_semaphore = proc.retain_object(surface->binding.present_limit_semaphore).value_or(object_reference{});
         }

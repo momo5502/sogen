@@ -259,7 +259,7 @@ namespace sogen::test
         EXPECT_FALSE(win_emu.memory.try_read_memory(backing, &retired, sizeof(retired)));
     }
 
-    TEST(DxgkSubmissionTest, FlipModelPresentReleasesBoundSemaphoreAfterUiCompletion)
+    TEST(DxgkSubmissionTest, FlipModelPresentReleasesBoundSemaphoreForSeparatePresentAllocation)
     {
         auto ui = std::make_unique<delayed_present_ui>();
         auto* const present_ui = ui.get();
@@ -271,6 +271,9 @@ namespace sogen::test
         const auto resource = dxgk.create_resource();
         const auto allocation = dxgk.create_allocation(win_emu.memory, device, resource, 0x1000, {.width = 1, .height = 1, .pitch = 4});
         ASSERT_NE(0u, allocation);
+        const auto present_allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 1, .height = 1, .pitch = 4});
+        ASSERT_NE(0u, present_allocation);
 
         semaphore present_limit{};
         present_limit.max_count = 2;
@@ -302,7 +305,7 @@ namespace sogen::test
 
         constexpr uint32_t present_count_valid = 0x1000;
         const dxgk_state::present_request request{.window_handle = window_handle.bits,
-                                                  .source_handle = allocation,
+                                                  .source_handle = present_allocation,
                                                   .vsync = true,
                                                   .flags = d3dkmt_present_redirected_flip | present_count_valid};
 
