@@ -179,16 +179,12 @@ namespace sogen
 
     struct dxgk_shared_object : ref_counted_object
     {
-        std::vector<uint32_t> objects{};
-
-        void serialize_object(utils::buffer_serializer& buffer) const override
+        void serialize_object(utils::buffer_serializer&) const override
         {
-            buffer.write_vector(this->objects);
         }
 
-        void deserialize_object(utils::buffer_deserializer& buffer) override
+        void deserialize_object(utils::buffer_deserializer&) override
         {
-            buffer.read_vector(this->objects);
         }
     };
 
@@ -196,7 +192,6 @@ namespace sogen
     {
         uint64_t window{};
         object_reference present_limit_semaphore{};
-        std::vector<uint32_t> objects{};
     };
 
     struct composition_surface : ref_counted_object
@@ -207,14 +202,12 @@ namespace sogen
         {
             buffer.write(this->binding.window);
             buffer.write(this->binding.present_limit_semaphore);
-            buffer.write_vector(this->binding.objects);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
             buffer.read(this->binding.window);
             buffer.read(this->binding.present_limit_semaphore);
-            buffer.read_vector(this->binding.objects);
         }
     };
 
