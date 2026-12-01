@@ -330,7 +330,6 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::r9d) & sse2, sse2);
     }
 
-    // Guest code picks a path by the CPUID feature bits, so every extension a backend advertises has to run.
     TEST_F(X8664BackendTest, AdvertisedExtensionsRun)
     {
         struct extension

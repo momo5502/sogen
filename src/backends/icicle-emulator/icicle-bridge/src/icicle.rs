@@ -33,6 +33,7 @@ mod host_cpuid {
     ];
 
     const EXTENDED_FEATURES: u32 = 0x8000_0001;
+    const EXTENDED_ADDRESS_SIZES: u32 = 0x8000_0008;
     const HYPERVISOR_LEAVES: u32 = 0x4000_0000;
 
     // Leaf 1 EDX: the x86-64 baseline, and bits that describe the processor without adding instructions. SSE and SSE2
@@ -126,6 +127,8 @@ mod host_cpuid {
                 ecx &= EXTENDED_ECX;
                 edx &= EXTENDED_EDX;
             }
+            // EBX lists AMD extensions (CLZERO, RDPRU and others) that the specification cannot run.
+            (EXTENDED_ADDRESS_SIZES, _) => ebx = 0,
             // The host's hypervisor, if it runs under one, is not the guest's.
             _ if leaf & 0xF000_0000 == HYPERVISOR_LEAVES => (eax, ebx, ecx, edx) = (0, 0, 0, 0),
             _ => {}
@@ -146,8 +149,12 @@ fn timestamp_counter_exit(cpu: &mut icicle_cpu::Cpu, _: pcode::VarNode, _: [pcod
     cpu.exception.value = TIMESTAMP_COUNTER_EXIT;
 }
 
-// The length of the RDTSC or RDTSCP at the start of `code`, and whether it is RDTSCP.
-fn decode_timestamp_counter(code: &[u8]) -> Option<(u64, bool)> {
+struct TimestampCounterInstruction {
+    length: u64,
+    rdtscp: bool,
+}
+
+fn decode_timestamp_counter(code: &[u8]) -> Option<TimestampCounterInstruction> {
     let prefixes = code
         .iter()
         .take_while(|&&byte| {
@@ -158,11 +165,16 @@ fn decode_timestamp_counter(code: &[u8]) -> Option<(u64, bool)> {
         })
         .count();
 
-    match &code[prefixes..] {
-        [0x0F, 0x31, ..] => Some((prefixes as u64 + 2, false)),
-        [0x0F, 0x01, 0xF9, ..] => Some((prefixes as u64 + 3, true)),
-        _ => None,
-    }
+    let (opcode_length, rdtscp) = match &code[prefixes..] {
+        [0x0F, 0x31, ..] => (2, false),
+        [0x0F, 0x01, 0xF9, ..] => (3, true),
+        _ => return None,
+    };
+
+    return Some(TimestampCounterInstruction {
+        length: prefixes as u64 + opcode_length,
+        rdtscp,
+    });
 }
 
 fn create_x64_vm() -> icicle_vm::Vm {
@@ -880,11 +892,11 @@ impl IcicleEmulator {
         let pc = self.vm.cpu.read_pc();
         let mut code = [0u8; 15];
         self.read_memory(pc, &mut code);
-        let Some((length, rdtscp)) = decode_timestamp_counter(&code) else {
+        let Some(instruction) = decode_timestamp_counter(&code) else {
             return false;
         };
 
-        let hooks = if rdtscp {
+        let hooks = if instruction.rdtscp {
             &mut self.rdtscp_hooks
         } else {
             &mut self.rdtsc_hooks
@@ -899,12 +911,12 @@ impl IcicleEmulator {
             let zero = 0u64.to_ne_bytes();
             self.write_register(registers::X86Register::Rax, &zero);
             self.write_register(registers::X86Register::Rdx, &zero);
-            if rdtscp {
+            if instruction.rdtscp {
                 self.write_register(registers::X86Register::Rcx, &zero);
             }
         }
 
-        self.vm.cpu.write_pc(pc + length);
+        self.vm.cpu.write_pc(pc + instruction.length);
         return true;
     }
 
