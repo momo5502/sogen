@@ -1,5 +1,6 @@
 #include "../std_include.hpp"
 #include "../clipboard_messages.hpp"
+#include "../display_modes.hpp"
 #include "../emulated_display_adapter.hpp"
 #include "../emulator_utils.hpp"
 #include "../keyboard_layout.hpp"
@@ -7307,7 +7308,11 @@ namespace sogen
         }
 
         constexpr uint32_t k_display_bits_per_pixel = 32;
-        constexpr uint32_t k_display_frequency = 60;
+        constexpr DWORD dm_bitsperpel = 0x40000;
+        constexpr DWORD dm_pelswidth = 0x80000;
+        constexpr DWORD dm_pelsheight = 0x100000;
+        constexpr DWORD dm_displayflags = 0x200000;
+        constexpr DWORD dm_displayfrequency = 0x400000;
 
         NTSTATUS handle_NtUserEnumDisplaySettings(const syscall_context& c,
                                                   const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> device_name,
@@ -7327,17 +7332,13 @@ namespace sogen
 
             const auto fill_mode = [&](const uint32_t width, const uint32_t height) {
                 dev_mode.access([&](EMU_DEVMODEW& dm) {
-                    // Real EnumDisplaySettings fills the whole structure. Clear it first so fields the
-                    // caller did not initialize (notably dmDisplayFlags, which holds DM_INTERLACED) do
-                    // not leak stale stack data; DXVK rejects every mode whose dmDisplayFlags reports
-                    // an interlaced mode.
                     dm = EMU_DEVMODEW{};
                     dm.dmSize = sizeof(EMU_DEVMODEW);
-                    dm.dmFields = 0x5C0000; // DM_BITSPERPEL | DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY
+                    dm.dmFields = dm_bitsperpel | dm_pelswidth | dm_pelsheight | dm_displayflags | dm_displayfrequency;
                     dm.dmPelsWidth = width;
                     dm.dmPelsHeight = height;
                     dm.dmBitsPerPel = k_display_bits_per_pixel;
-                    dm.dmDisplayFrequency = k_display_frequency;
+                    dm.dmDisplayFrequency = c.proc.display_refresh_rate;
                 });
             };
 
@@ -7382,10 +7383,7 @@ namespace sogen
             constexpr DWORD cds_updateregistry = 0x1;
             constexpr DWORD cds_test = 0x2;
             constexpr DWORD cds_noreset = 0x10000000;
-            constexpr DWORD dm_bitsperpel = 0x40000;
-            constexpr DWORD dm_pelswidth = 0x80000;
-            constexpr DWORD dm_pelsheight = 0x100000;
-            constexpr DWORD dm_displayfrequency = 0x400000;
+            constexpr DWORD dm_interlaced = 0x2;
 
             if (const auto name = device_name ? read_unicode_string(c.emu, device_name) : u""; !name.empty() && name != u"\\\\.\\DISPLAY1")
             {
@@ -7402,8 +7400,9 @@ namespace sogen
 
                 // A frequency of 0 or 1 asks for the display's default.
                 if (((mode.dmFields & dm_bitsperpel) != 0 && mode.dmBitsPerPel != k_display_bits_per_pixel) ||
+                    ((mode.dmFields & dm_displayflags) != 0 && (mode.u2.dmDisplayFlags & dm_interlaced) != 0) ||
                     ((mode.dmFields & dm_displayfrequency) != 0 && mode.dmDisplayFrequency > 1 &&
-                     mode.dmDisplayFrequency != k_display_frequency))
+                     mode.dmDisplayFrequency != c.proc.display_refresh_rate))
                 {
                     return disp_change_badmode;
                 }
@@ -9131,7 +9130,7 @@ namespace sogen
             internal_path.targetId = 0;
             internal_path.targetSignalInfo.pixelRate = 148500000;
             internal_path.targetSignalInfo.hSyncFreq = {.Numerator = 67500, .Denominator = 1};
-            internal_path.targetSignalInfo.vSyncFreq = {.Numerator = 60, .Denominator = 1};
+            internal_path.targetSignalInfo.vSyncFreq = {.Numerator = c.proc.display_refresh_rate, .Denominator = 1};
             internal_path.targetSignalInfo.activeSize = {.cx = c.proc.display_width, .cy = c.proc.display_height};
             internal_path.targetSignalInfo.totalSize = {.cx = 2200, .cy = 1125};
             internal_path.targetSignalInfo.scanLineOrdering = 1; // PROGRESSIVE

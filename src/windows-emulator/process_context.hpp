@@ -663,6 +663,7 @@ namespace sogen
 
         uint32_t display_width{default_display_mode.width};
         uint32_t display_height{default_display_mode.height};
+        uint32_t display_refresh_rate{60};
         uint32_t registry_display_width{default_display_mode.width};
         uint32_t registry_display_height{default_display_mode.height};
 
