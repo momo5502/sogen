@@ -8762,6 +8762,10 @@ namespace sogen
                                                       .source_top = present->SrcRect.top,
                                                       .source_right = present->SrcRect.right,
                                                       .source_bottom = present->SrcRect.bottom,
+                                                      .destination_left = present->DstRect.left,
+                                                      .destination_top = present->DstRect.top,
+                                                      .destination_right = present->DstRect.right,
+                                                      .destination_bottom = present->DstRect.bottom,
                                                       .composition_binding_id = flip.binding_id,
                                                       .flip_fence_value = flip.fence_value};
             const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request, flip.composition_surface);

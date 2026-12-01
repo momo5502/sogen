@@ -209,6 +209,10 @@ namespace sogen
             int32_t source_top{};
             int32_t source_right{};
             int32_t source_bottom{};
+            int32_t destination_left{};
+            int32_t destination_top{};
+            int32_t destination_right{};
+            int32_t destination_bottom{};
             uint64_t composition_binding_id{};
             uint64_t flip_fence_value{};
 
@@ -223,6 +227,10 @@ namespace sogen
                 buffer.write(this->source_top);
                 buffer.write(this->source_right);
                 buffer.write(this->source_bottom);
+                buffer.write(this->destination_left);
+                buffer.write(this->destination_top);
+                buffer.write(this->destination_right);
+                buffer.write(this->destination_bottom);
                 buffer.write(this->composition_binding_id);
                 buffer.write(this->flip_fence_value);
             }
@@ -238,6 +246,10 @@ namespace sogen
                 buffer.read(this->source_top);
                 buffer.read(this->source_right);
                 buffer.read(this->source_bottom);
+                buffer.read(this->destination_left);
+                buffer.read(this->destination_top);
+                buffer.read(this->destination_right);
+                buffer.read(this->destination_bottom);
                 buffer.read(this->composition_binding_id);
                 buffer.read(this->flip_fence_value);
             }
