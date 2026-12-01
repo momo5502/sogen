@@ -1306,7 +1306,6 @@ macro unpackflags(tmp) {
 #  IOPL = (tmp & 0x1000) != 0;
   OF = (tmp & 0x0800) != 0;
   DF = (tmp & 0x0400) != 0;
-  IF = (tmp & 0x0200) != 0;
   TF = (tmp & 0x0100) != 0;
   SF = (tmp & 0x0080) != 0;
   ZF = (tmp & 0x0040) != 0;
@@ -1323,11 +1322,12 @@ macro unpackeflags(tmp) {
   VIF = 0;
 }
 
+# User mode always reads bit 1 and IF as set, and POPF cannot change IF there (IOPL 0).
 macro packflags(tmp) {
-  tmp=       (0x4000 * zext(NT&1))
+  tmp=       0x0202 | (0x4000 * zext(NT&1))
 #                | (0x1000 * zext(IOPL&1))
                 | (0x0800 * zext(OF&1))
-                | (0x0400 * zext(DF&1)) | (0x0200 * zext(IF&1))   | (0x0100 * zext(TF&1))
+                | (0x0400 * zext(DF&1)) | (0x0100 * zext(TF&1))
                 | (0x0080 * zext(SF&1)) | (0x0040 * zext(ZF&1))   | (0x0010 * zext(AF&1))
                 | (0x0004 * zext(PF&1)) | (0x0001 * zext(CF&1));
 }
