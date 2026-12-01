@@ -881,6 +881,19 @@ namespace sogen::test
         EXPECT_EQ(machine->reg(x86_register::rax) & interrupt_enable, interrupt_enable);
     }
 
+    TEST_F(X8664BackendTest, PopToAStackRelativeDestinationUsesTheIncrementedStackPointer)
+    {
+        // push 0x11; push 0x22; push 0x33; pop qword ptr [rsp+8]; syscall
+        load_code(std::array<uint8_t, 13>{0x6A, 0x11, 0x6A, 0x22, 0x6A, 0x33, 0x8F, 0x44, 0x24, 0x08, 0x0F, 0x05, 0x90});
+        stop_on_syscall();
+        const auto initial_rsp = machine->reg(x86_register::rsp);
+
+        machine->start();
+        EXPECT_EQ(machine->reg(x86_register::rsp), initial_rsp - 16);
+        EXPECT_EQ(machine->read_memory<uint64_t>(initial_rsp - 8), 0x33u);
+        EXPECT_EQ(machine->read_memory<uint64_t>(initial_rsp - 16), 0x22u);
+    }
+
     TEST_F(X8664BackendTest, SingleStepExecutesOneInstruction)
     {
         // mov eax, 1; add eax, 1; syscall
