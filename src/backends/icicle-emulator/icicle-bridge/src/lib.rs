@@ -288,7 +288,7 @@ pub fn icicle_add_syscall_hook(ptr: *mut c_void, callback: RawFunction, data: *m
 }
 
 #[unsafe(no_mangle)]
-pub fn icicle_add_timestamp_counter_hook(
+pub extern "C" fn icicle_add_timestamp_counter_hook(
     ptr: *mut c_void,
     rdtscp: i32,
     callback: TimestampCounterFunction,
