@@ -598,6 +598,35 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<int64_t>(x86_register::rdx), -7);
     }
 
+    TEST_F(X8664BackendTest, TheReservedFlagsBitIsAlwaysSet)
+    {
+        constexpr uint64_t reserved_bit = 0x2;
+        // xor ecx, ecx; push rcx; popfq; pushfq; pop rax; syscall
+        load_code(std::array<uint8_t, 9>{0x31, 0xC9, 0x51, 0x9D, 0x9C, 0x58, 0x0F, 0x05, 0x90});
+        stop_on_syscall();
+
+        machine->start();
+        EXPECT_EQ(machine->reg(x86_register::rax) & reserved_bit, reserved_bit);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eflags) & reserved_bit, reserved_bit);
+    }
+
+    TEST_F(X8664BackendTest, PopfDoesNotClearTheInterruptFlagInUserMode)
+    {
+        if (get_x86_64_emulator_backend_from_environment() == backend_type::unicorn)
+        {
+            GTEST_SKIP() << "The " << machine->get_name() << " backend lets POPF clear IF";
+        }
+
+        constexpr uint64_t interrupt_enable = 0x200;
+        // xor ecx, ecx; push rcx; popfq; pushfq; pop rax; syscall
+        load_code(std::array<uint8_t, 9>{0x31, 0xC9, 0x51, 0x9D, 0x9C, 0x58, 0x0F, 0x05, 0x90});
+        stop_on_syscall();
+        machine->reg<uint32_t>(x86_register::eflags, 0x202u);
+
+        machine->start();
+        EXPECT_EQ(machine->reg(x86_register::rax) & interrupt_enable, interrupt_enable);
+    }
+
     TEST_F(X8664BackendTest, SingleStepExecutesOneInstruction)
     {
         // mov eax, 1; add eax, 1; syscall
