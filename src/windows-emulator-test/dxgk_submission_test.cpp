@@ -285,9 +285,7 @@ namespace sogen::test
         win.handle = static_cast<hwnd>(window_handle.bits);
         win.host_surface_window = true;
 
-        dxgk_shared_object shared_resource{};
-        shared_resource.objects.push_back(resource);
-        const auto shared_handle = proc.dxgk_shared_objects.store(std::move(shared_resource));
+        const auto shared_handle = proc.dxgk_shared_objects.store(dxgk_shared_object{});
         const auto composition = proc.composition_surfaces.store(composition_surface{});
         const syscall_context syscall{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = proc};
         const auto binding_info = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);

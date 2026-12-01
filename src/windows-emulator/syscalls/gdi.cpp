@@ -7150,9 +7150,7 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            dxgk_shared_object object{};
-            object.objects.assign(objects.begin(), objects.end());
-            const auto shared = c.proc.dxgk_shared_objects.store(std::move(object));
+            const auto shared = c.proc.dxgk_shared_objects.store(dxgk_shared_object{});
             if (!shared_handle.try_write(shared))
             {
                 c.proc.dxgk_shared_objects.erase(shared);

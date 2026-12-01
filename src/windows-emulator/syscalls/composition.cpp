@@ -69,15 +69,12 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            std::vector<uint32_t> objects;
             for (uint32_t i = 0; i < desc->buffer_count; ++i)
             {
-                const auto* shared = c.proc.dxgk_shared_objects.get(desc->buffers[i].shared_resource);
-                if (!shared)
+                if (!c.proc.dxgk_shared_objects.get(desc->buffers[i].shared_resource))
                 {
                     return STATUS_INVALID_HANDLE;
                 }
-                objects.insert(objects.end(), shared->objects.begin(), shared->objects.end());
             }
 
             if (!binding_id.try_write(dxgk_state::composition_surface_binding_id))
@@ -87,7 +84,7 @@ namespace sogen
 
             auto present_limit_semaphore = c.proc.retain_object(desc->present_limit_semaphore).value_or(object_reference{});
             c.proc.release_object(surface->binding.present_limit_semaphore);
-            surface->binding = {.window = desc->window, .present_limit_semaphore = present_limit_semaphore, .objects = std::move(objects)};
+            surface->binding = {.window = desc->window, .present_limit_semaphore = present_limit_semaphore};
             return STATUS_SUCCESS;
         }
 
