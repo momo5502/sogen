@@ -1113,6 +1113,41 @@ namespace sogen::test
         EXPECT_EQ(machine->reg(x86_register::rsp), popped);
     }
 
+    TEST_F(X8664BackendTest, ArithmeticSetsTheAuxiliaryCarryFlag)
+    {
+        constexpr uint64_t auxiliary_carry = 0x10;
+        const std::vector<std::pair<std::vector<uint8_t>, bool>> cases{
+            {{0xB0, 0x0F, 0x04, 0x01}, true},                         // mov al, 0x0F; add al, 1
+            {{0xB0, 0x01, 0x04, 0x01}, false},                        // mov al, 1; add al, 1
+            {{0xB0, 0x10, 0x2C, 0x01}, true},                         // mov al, 0x10; sub al, 1
+            {{0xB8, 0x0F, 0x00, 0x00, 0x00, 0xFF, 0xC0}, true},       // mov eax, 0x0F; inc eax
+            {{0xB8, 0x10, 0x00, 0x00, 0x00, 0xFF, 0xC8}, true},       // mov eax, 0x10; dec eax
+            {{0xB0, 0x01, 0xF6, 0xD8}, true},                         // mov al, 1; neg al
+            {{0xF9, 0xB0, 0x0E, 0x14, 0x01}, true},                   // stc; mov al, 0x0E; adc al, 1
+            {{0xB0, 0x0F, 0x04, 0x01, 0x20, 0xC0}, false},            // mov al, 0x0F; add al, 1; and al, al
+            {{0xF0, 0x48, 0xFF, 0x87, 0x00, 0x01, 0x00, 0x00}, true}, // lock inc qword ptr [rdi+0x100]
+        };
+
+        std::vector<uint8_t> code{};
+        for (size_t i = 0; i < cases.size(); ++i)
+        {
+            code.insert(code.end(), cases[i].first.begin(), cases[i].first.end());
+            // pushfq; pop rax; mov [rdi + 8 * i], rax
+            code.insert(code.end(), {0x9C, 0x58, 0x48, 0x89, 0x47, static_cast<uint8_t>(8 * i)});
+        }
+        code.insert(code.end(), {0x0F, 0x05});
+        machine->write_memory(code_address, code.data(), code.size());
+        machine->write_memory<uint64_t>(data_address + 0x100, 0x0F);
+        machine->reg(x86_register::rdi, data_address);
+        stop_on_syscall();
+
+        machine->start();
+        for (size_t i = 0; i < cases.size(); ++i)
+        {
+            EXPECT_EQ((machine->read_memory<uint64_t>(data_address + 8 * i) & auxiliary_carry) != 0, cases[i].second) << "case " << i;
+        }
+    }
+
     TEST_F(X8664BackendTest, SingleStepExecutesOneInstruction)
     {
         // mov eax, 1; add eax, 1; syscall
