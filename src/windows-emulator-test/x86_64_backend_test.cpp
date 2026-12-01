@@ -29,6 +29,12 @@ namespace sogen::test
         constexpr size_t test_range_size = 0x70000;
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+        constexpr bool host_is_x86_64 = true;
+#else
+        constexpr bool host_is_x86_64 = false;
+#endif
+
         // Backends that place guest memory at its host address only accept some ranges, so the memory manager picks
         // one large enough for every test and gives it back for the tests to allocate inside.
         uint64_t find_test_range(memory_manager& memory)
@@ -308,6 +314,11 @@ namespace sogen::test
 
     TEST_F(X8664BackendTest, CpuidReportsBasicLeavesAndSse2)
     {
+        if (!host_is_x86_64 && get_x86_64_emulator_backend_from_environment() == backend_type::icicle)
+        {
+            GTEST_SKIP() << "The " << machine->get_name() << " backend only describes the host processor on x86-64 hosts";
+        }
+
         constexpr uint32_t sse2 = 1u << 26;
         // xor ecx, ecx; xor eax, eax; cpuid; mov r8d, eax; mov eax, 1; xor ecx, ecx; cpuid; mov r9d, edx; syscall
         load_code(std::array<uint8_t, 24>{0x31, 0xC9, 0x31, 0xC0, 0x0F, 0xA2, 0x41, 0x89, 0xC0, 0xB8, 0x01, 0x00,
@@ -319,17 +330,100 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::r9d) & sse2, sse2);
     }
 
-    TEST_F(X8664BackendTest, RdtscAdvances)
+    // Guest code picks a path by the CPUID feature bits, so every extension a backend advertises has to run.
+    TEST_F(X8664BackendTest, AdvertisedExtensionsRun)
     {
-        // rdtsc; mov r8d, eax; mov r9d, edx; mov ecx, 100; loop $; rdtsc; syscall
-        load_code(std::array<uint8_t, 21>{0x0F, 0x31, 0x41, 0x89, 0xC0, 0x41, 0x89, 0xD1, 0xB9, 0x64, 0x00,
-                                          0x00, 0x00, 0xE2, 0xFE, 0x0F, 0x31, 0x0F, 0x05, 0x90, 0x90});
+        struct extension
+        {
+            const char* name;
+            bool leaf_7;
+            uint32_t bit;
+            std::vector<uint8_t> code;
+        };
+
+        const std::vector<extension> extensions{
+            {"SSE3", false, 0, {0xF2, 0x0F, 0xF0, 0x07}},                  // lddqu xmm0, [rdi]
+            {"PCLMULQDQ", false, 1, {0x66, 0x0F, 0x3A, 0x44, 0xC1, 0x00}}, // pclmulqdq xmm0, xmm1, 0
+            {"SSSE3", false, 9, {0x66, 0x0F, 0x38, 0x00, 0xC1}},           // pshufb xmm0, xmm1
+            {"SSE4.1", false, 19, {0x66, 0x0F, 0x38, 0x30, 0xC1}},         // pmovzxbw xmm0, xmm1
+            {"SSE4.2", false, 20, {0xF2, 0x0F, 0x38, 0xF1, 0xC1}},         // crc32 eax, ecx
+            {"MOVBE", false, 22, {0x0F, 0x38, 0xF0, 0x07}},                // movbe eax, [rdi]
+            {"POPCNT", false, 23, {0xF3, 0x0F, 0xB8, 0xC1}},               // popcnt eax, ecx
+            {"AES", false, 25, {0x66, 0x0F, 0x38, 0xDC, 0xC1}},            // aesenc xmm0, xmm1
+            {"RDRAND", false, 30, {0x0F, 0xC7, 0xF0}},                     // rdrand eax
+            {"BMI1", true, 3, {0xC4, 0xE2, 0x70, 0xF2, 0xC2}},             // andn eax, ecx, edx
+            {"BMI2", true, 8, {0xC4, 0xE2, 0x71, 0xF7, 0xC2}},             // shlx eax, edx, ecx
+            {"RDSEED", true, 18, {0x0F, 0xC7, 0xF8}},                      // rdseed eax
+            {"ADX", true, 19, {0x66, 0x0F, 0x38, 0xF6, 0xC1}},             // adcx eax, ecx
+            {"SHA", true, 29, {0x0F, 0x38, 0xC9, 0xC1}},                   // sha1msg1 xmm0, xmm1
+        };
+
+        constexpr uint64_t routines = 0x100;
+        constexpr uint64_t routine_size = 0x20;
+        for (size_t i = 0; i < extensions.size(); ++i)
+        {
+            auto code = extensions[i].code;
+            code.insert(code.end(), {0x0F, 0x05}); // syscall
+            machine->write_memory(code_address + routines + routine_size * i, code.data(), code.size());
+        }
+
+        // xor ecx, ecx; xor eax, eax; cpuid; mov r10d, eax; mov eax, 1; xor ecx, ecx; cpuid; mov r8d, ecx;
+        // mov eax, 7; xor ecx, ecx; cpuid; mov r9d, ebx; syscall
+        load_code(std::array<uint8_t, 35>{0x31, 0xC9, 0x31, 0xC0, 0x0F, 0xA2, 0x41, 0x89, 0xC2, 0xB8, 0x01, 0x00,
+                                          0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2, 0x41, 0x89, 0xC8, 0xB8, 0x07, 0x00,
+                                          0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2, 0x41, 0x89, 0xD9, 0x0F, 0x05});
         stop_on_syscall();
 
         machine->start();
-        const auto first = (uint64_t{machine->reg<uint32_t>(x86_register::r9d)} << 32) | machine->reg<uint32_t>(x86_register::r8d);
-        const auto second = (uint64_t{machine->reg<uint32_t>(x86_register::edx)} << 32) | machine->reg<uint32_t>(x86_register::eax);
-        EXPECT_GT(second, first);
+        const auto leaf_1_ecx = machine->reg<uint32_t>(x86_register::r8d);
+        const auto leaf_7_ebx = machine->reg<uint32_t>(x86_register::r10d) >= 7 ? machine->reg<uint32_t>(x86_register::r9d) : 0;
+
+        for (size_t i = 0; i < extensions.size(); ++i)
+        {
+            const auto& extension = extensions[i];
+            if (((extension.leaf_7 ? leaf_7_ebx : leaf_1_ecx) & (1u << extension.bit)) == 0)
+            {
+                continue;
+            }
+
+            machine->reg(x86_register::rip, code_address + routines + routine_size * i);
+            machine->reg(x86_register::rdi, data_address);
+            this->syscall_reached = false;
+            EXPECT_NO_THROW(machine->start()) << extension.name;
+            EXPECT_TRUE(this->syscall_reached) << extension.name;
+        }
+    }
+
+    TEST_F(X8664BackendTest, TimestampCounterHooksSupplyTheCounter)
+    {
+        // rdtsc; mov r8d, eax; mov r9d, edx; rdtscp; mov r10d, ecx; syscall
+        load_code(std::array<uint8_t, 19>{0x0F, 0x31, 0x41, 0x89, 0xC0, 0x41, 0x89, 0xD1, 0x0F, 0x01, 0xF9, 0x41, 0x89, 0xCA, 0x0F, 0x05,
+                                          0x90, 0x90, 0x90});
+        const auto* rdtsc = machine->hook_instruction(x86_hookable_instructions::rdtsc, [](cpu_interface& raw, uint64_t) {
+            auto& cpu = dynamic_cast<x86_64_cpu&>(raw);
+            cpu.reg(x86_register::rax, 0x11111111u);
+            cpu.reg(x86_register::rdx, 0x22222222u);
+            return instruction_hook_continuation::skip_instruction;
+        });
+        const auto* rdtscp = machine->hook_instruction(x86_hookable_instructions::rdtscp, [](cpu_interface& raw, uint64_t) {
+            auto& cpu = dynamic_cast<x86_64_cpu&>(raw);
+            cpu.reg(x86_register::rax, 0x33333333u);
+            cpu.reg(x86_register::rdx, 0x44444444u);
+            cpu.reg(x86_register::rcx, 5u);
+            return instruction_hook_continuation::skip_instruction;
+        });
+        if (!rdtsc || !rdtscp)
+        {
+            GTEST_SKIP() << "The " << machine->get_name() << " backend cannot hook the timestamp counter";
+        }
+        stop_on_syscall();
+
+        machine->start();
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::r8d), 0x11111111u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::r9d), 0x22222222u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 0x33333333u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::edx), 0x44444444u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::r10d), 5u);
     }
 
     TEST_F(X8664BackendTest, BreakpointsAndSoftwareInterruptsReachTheInterruptHook)

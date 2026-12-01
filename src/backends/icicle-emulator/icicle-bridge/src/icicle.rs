@@ -5,12 +5,9 @@ use std::{cell::RefCell, collections::HashMap, rc::Rc};
 
 use crate::registers;
 
-// The SLEIGH specification has no semantics for VEX-encoded instructions or the SSE4.2 string instructions, so the
-// guest is offered an SSE-only processor whose XCR0 enables x87 and SSE state.
-const GUEST_XCR0: u64 = 0x3;
-
-// Icicle's own helpers answer CPUID with an impossible processor (highest leaf 0, no SSE2). On x86-64 hosts the guest
-// sees the host processor instead, without the hypervisor bit and the extensions the specification cannot run.
+// Icicle's own helpers report a highest standard CPUID leaf of 0. On x86-64 hosts the guest sees the host processor
+// instead, with its feature words limited to what the x86 specification can run: a feature whose instructions lower to
+// user ops without a helper (AES-NI, SHA, RDRAND, SSSE3, SSE4.x, XSAVE, AVX and others) is not advertised.
 #[cfg(target_arch = "x86_64")]
 mod host_cpuid {
     use icicle_cpu::ValueSource;
@@ -35,49 +32,102 @@ mod host_cpuid {
         "cpuid_brand_part3_info",
     ];
 
-    // FMA, SSE4.2, AVX, F16C, hypervisor present
-    const LEAF1_ECX_HIDDEN: u32 = (1 << 12) | (1 << 20) | (1 << 28) | (1 << 29) | (1 << 31);
-    // AVX2 and AVX-512
-    const LEAF7_EBX_HIDDEN: u32 = (1 << 5)
-        | (1 << 16)
-        | (1 << 17)
-        | (1 << 21)
-        | (1 << 26)
-        | (1 << 27)
-        | (1 << 28)
-        | (1 << 30)
-        | (1 << 31);
-    const LEAF7_ECX_HIDDEN: u32 =
-        (1 << 1) | (1 << 6) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 14);
-    // AVX-512 and AMX
-    const LEAF7_EDX_HIDDEN: u32 =
-        (1 << 2) | (1 << 3) | (1 << 8) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25);
-    // AVX-VNNI, AVX512-BF16
-    const LEAF7_1_EAX_HIDDEN: u32 = (1 << 4) | (1 << 5);
+    const EXTENDED_FEATURES: u32 = 0x8000_0001;
+    const HYPERVISOR_LEAVES: u32 = 0x4000_0000;
+
+    // Leaf 1 EDX: the x86-64 baseline, and bits that describe the processor without adding instructions. SSE and SSE2
+    // stay although some of their instructions (SQRTPS, MAXPS, RCPPS, SQRTPD, PSADBW) are user ops without a helper,
+    // because x86-64 code assumes both.
+    const FPU: u32 = 1 << 0;
+    const VME: u32 = 1 << 1;
+    const DE: u32 = 1 << 2;
+    const PSE: u32 = 1 << 3;
+    const TSC: u32 = 1 << 4;
+    const MSR: u32 = 1 << 5;
+    const PAE: u32 = 1 << 6;
+    const MCE: u32 = 1 << 7;
+    const CX8: u32 = 1 << 8;
+    const APIC: u32 = 1 << 9;
+    const MTRR: u32 = 1 << 12;
+    const PGE: u32 = 1 << 13;
+    const MCA: u32 = 1 << 14;
+    const CMOV: u32 = 1 << 15;
+    const PAT: u32 = 1 << 16;
+    const PSE36: u32 = 1 << 17;
+    const MMX: u32 = 1 << 23;
+    const FXSR: u32 = 1 << 24;
+    const SSE: u32 = 1 << 25;
+    const SSE2: u32 = 1 << 26;
+    const HTT: u32 = 1 << 28;
+    const LEAF1_EDX: u32 = FPU
+        | VME
+        | DE
+        | PSE
+        | TSC
+        | MSR
+        | PAE
+        | MCE
+        | CX8
+        | APIC
+        | MTRR
+        | PGE
+        | MCA
+        | CMOV
+        | PAT
+        | PSE36
+        | MMX
+        | FXSR
+        | SSE
+        | SSE2
+        | HTT;
+
+    const PCLMULQDQ: u32 = 1 << 1;
+    const CX16: u32 = 1 << 13;
+    const POPCNT: u32 = 1 << 23;
+    const LEAF1_ECX: u32 = PCLMULQDQ | CX16 | POPCNT;
+
+    const BMI1: u32 = 1 << 3;
+    const BMI2: u32 = 1 << 8;
+    const ERMS: u32 = 1 << 9;
+    const ADX: u32 = 1 << 19;
+    const LEAF7_EBX: u32 = BMI1 | BMI2 | ERMS | ADX;
+
+    const LAHF_SAHF: u32 = 1 << 0;
+    const LZCNT: u32 = 1 << 5;
+    const PREFETCHW: u32 = 1 << 8;
+    const EXTENDED_ECX: u32 = LAHF_SAHF | LZCNT | PREFETCHW;
+
+    const SYSCALL: u32 = 1 << 11;
+    const NX: u32 = 1 << 20;
+    const PAGE_1GB: u32 = 1 << 26;
+    const RDTSCP: u32 = 1 << 27;
+    const LONG_MODE: u32 = 1 << 29;
+    const EXTENDED_EDX: u32 = SYSCALL | NX | PAGE_1GB | RDTSCP | LONG_MODE;
 
     // `dst` holds EAX, EBX, EDX, ECX in that order.
     pub fn guest_cpuid(cpu: &mut icicle_cpu::Cpu, dst: pcode::VarNode, args: [pcode::Value; 2]) {
         let leaf: u32 = cpu.read(args[0]);
         let subleaf: u32 = cpu.read(args[1]);
-        let (mut eax, mut ebx, mut ecx, mut edx) = if leaf & 0xF000_0000 == 0x4000_0000 {
-            (0, 0, 0, 0)
-        } else {
-            let host = std::arch::x86_64::__cpuid_count(leaf, subleaf);
-            (host.eax, host.ebx, host.ecx, host.edx)
-        };
+        let host = std::arch::x86_64::__cpuid_count(leaf, subleaf);
+        let (mut eax, mut ebx, mut ecx, mut edx) = (host.eax, host.ebx, host.ecx, host.edx);
 
         match (leaf, subleaf) {
-            (1, _) => ecx &= !LEAF1_ECX_HIDDEN,
-            (7, 0) => {
-                ebx &= !LEAF7_EBX_HIDDEN;
-                ecx &= !LEAF7_ECX_HIDDEN;
-                edx &= !LEAF7_EDX_HIDDEN;
+            (1, _) => {
+                ecx &= LEAF1_ECX;
+                edx &= LEAF1_EDX;
             }
-            (7, 1) => eax &= !LEAF7_1_EAX_HIDDEN,
-            (0xD, 0) => {
-                eax &= super::GUEST_XCR0 as u32;
+            (7, 0) => {
+                ebx &= LEAF7_EBX;
+                ecx = 0;
                 edx = 0;
             }
+            (7, _) | (0xD, _) => (eax, ebx, ecx, edx) = (0, 0, 0, 0),
+            (EXTENDED_FEATURES, _) => {
+                ecx &= EXTENDED_ECX;
+                edx &= EXTENDED_EDX;
+            }
+            // The host's hypervisor, if it runs under one, is not the guest's.
+            _ if leaf & 0xF000_0000 == HYPERVISOR_LEAVES => (eax, ebx, ecx, edx) = (0, 0, 0, 0),
             _ => {}
         }
 
@@ -88,19 +138,31 @@ mod host_cpuid {
     }
 }
 
-// Icicle's own RDTSC helper returns 0. The counter advances with retired instructions instead, from the host TSC where
-// there is one.
-fn guest_rdtsc(cpu: &mut icicle_cpu::Cpu, dst: pcode::VarNode, _: [pcode::Value; 2]) {
-    const CYCLES_PER_INSTRUCTION: u64 = 3;
-    #[cfg(target_arch = "x86_64")]
-    // SAFETY: RDTSC is available to user mode on every x86-64 host.
-    static BASE: std::sync::LazyLock<u64> =
-        std::sync::LazyLock::new(|| unsafe { std::arch::x86_64::_rdtsc() });
-    #[cfg(not(target_arch = "x86_64"))]
-    static BASE: std::sync::LazyLock<u64> = std::sync::LazyLock::new(|| 0);
+// RDTSC and RDTSCP leave the run loop, so that their hooks can answer from the embedder's clock.
+const TIMESTAMP_COUNTER_EXIT: u64 = 0x7DC;
 
-    let tsc = BASE.wrapping_add(cpu.icount.wrapping_mul(CYCLES_PER_INSTRUCTION));
-    cpu.write_var(pcode::VarNode::new(dst.id, 8), tsc);
+fn timestamp_counter_exit(cpu: &mut icicle_cpu::Cpu, _: pcode::VarNode, _: [pcode::Value; 2]) {
+    cpu.exception.code = ExceptionCode::Environment as u32;
+    cpu.exception.value = TIMESTAMP_COUNTER_EXIT;
+}
+
+// The length of the RDTSC or RDTSCP at the start of `code`, and whether it is RDTSCP.
+fn decode_timestamp_counter(code: &[u8]) -> Option<(u64, bool)> {
+    let prefixes = code
+        .iter()
+        .take_while(|&&byte| {
+            matches!(
+                byte,
+                0x26 | 0x2E | 0x36 | 0x3E | 0x64 | 0x65 | 0x66 | 0x67 | 0xF0 | 0xF2 | 0xF3
+            ) || (0x40..=0x4F).contains(&byte)
+        })
+        .count();
+
+    match &code[prefixes..] {
+        [0x0F, 0x31, ..] => Some((prefixes as u64 + 2, false)),
+        [0x0F, 0x01, 0xF9, ..] => Some((prefixes as u64 + 3, true)),
+        _ => None,
+    }
 }
 
 fn create_x64_vm() -> icicle_vm::Vm {
@@ -120,7 +182,7 @@ fn create_x64_vm() -> icicle_vm::Vm {
     }
 
     if let Some(id) = vm.cpu.arch.sleigh.get_userop("rdtsc") {
-        vm.cpu.set_helper(id, guest_rdtsc);
+        vm.cpu.set_helper(id, timestamp_counter_exit);
     }
 
     #[cfg(target_arch = "x86_64")]
@@ -130,8 +192,6 @@ fn create_x64_vm() -> icicle_vm::Vm {
         }
     }
 
-    let xcr0 = vm.cpu.arch.sleigh.get_reg("XCR0").unwrap().get_raw_var();
-    vm.cpu.write_reg(xcr0, GUEST_XCR0);
     vm
 }
 
@@ -307,6 +367,8 @@ enum HookType {
     Violation,
     Interrupt,
     Block,
+    Rdtsc,
+    Rdtscp,
     Unknown,
 }
 
@@ -599,6 +661,8 @@ pub struct IcicleEmulator {
     last_stop: IcicleStopInfo,
     reg: registers::X86RegisterNodes,
     syscall_hooks: HookContainer<dyn Fn()>,
+    rdtsc_hooks: HookContainer<dyn Fn() -> bool>,
+    rdtscp_hooks: HookContainer<dyn Fn() -> bool>,
     interrupt_hooks: HookContainer<dyn Fn(i32)>,
     violation_hooks: HookContainer<dyn Fn(u64, u8, bool) -> bool>,
     execution_hooks: Rc<RefCell<ExecutionHooks>>,
@@ -693,6 +757,8 @@ impl IcicleEmulator {
             reg: registers::X86RegisterNodes::new(&virtual_machine.cpu.arch),
             vm: virtual_machine,
             syscall_hooks: HookContainer::new(),
+            rdtsc_hooks: HookContainer::new(),
+            rdtscp_hooks: HookContainer::new(),
             interrupt_hooks: HookContainer::new(),
             violation_hooks: HookContainer::new(),
             execution_hooks: exec_hooks,
@@ -757,6 +823,9 @@ impl IcicleEmulator {
     fn handle_exception(&mut self, code: ExceptionCode, value: u64) -> bool {
         let continue_execution = match code {
             ExceptionCode::Syscall => self.handle_syscall(value),
+            ExceptionCode::Environment if value == TIMESTAMP_COUNTER_EXIT => {
+                self.handle_timestamp_counter()
+            }
             ExceptionCode::ReadPerm => self.handle_violation(value, FOREIGN_READ, false),
             ExceptionCode::WritePerm => self.handle_violation(value, FOREIGN_WRITE, false),
             ExceptionCode::ReadUnmapped => self.handle_violation(value, FOREIGN_READ, true),
@@ -802,6 +871,40 @@ impl IcicleEmulator {
         });
 
         self.vm.cpu.write_pc(self.vm.cpu.read_pc() + 2);
+        return true;
+    }
+
+    // A hook that returns true has written the counter; otherwise the instruction reads 0, as Icicle's own RDTSC
+    // helper does, and RDTSCP also clears RCX.
+    fn handle_timestamp_counter(&mut self) -> bool {
+        let pc = self.vm.cpu.read_pc();
+        let mut code = [0u8; 15];
+        self.read_memory(pc, &mut code);
+        let Some((length, rdtscp)) = decode_timestamp_counter(&code) else {
+            return false;
+        };
+
+        let hooks = if rdtscp {
+            &mut self.rdtscp_hooks
+        } else {
+            &mut self.rdtsc_hooks
+        };
+
+        let mut handled = false;
+        hooks.for_each_hook(|func| {
+            handled |= func();
+        });
+
+        if !handled {
+            let zero = 0u64.to_ne_bytes();
+            self.write_register(registers::X86Register::Rax, &zero);
+            self.write_register(registers::X86Register::Rdx, &zero);
+            if rdtscp {
+                self.write_register(registers::X86Register::Rcx, &zero);
+            }
+        }
+
+        self.vm.cpu.write_pc(pc + length);
         return true;
     }
 
@@ -854,6 +957,20 @@ impl IcicleEmulator {
         return qualify_hook_id(hook_id, HookType::Syscall);
     }
 
+    pub fn add_timestamp_counter_hook(
+        &mut self,
+        rdtscp: bool,
+        callback: Box<dyn Fn() -> bool>,
+    ) -> u32 {
+        if rdtscp {
+            let hook_id = self.rdtscp_hooks.add_hook(callback);
+            return qualify_hook_id(hook_id, HookType::Rdtscp);
+        }
+
+        let hook_id = self.rdtsc_hooks.add_hook(callback);
+        return qualify_hook_id(hook_id, HookType::Rdtsc);
+    }
+
     pub fn add_interrupt_hook(&mut self, callback: Box<dyn Fn(i32)>) -> u32 {
         let hook_id = self.interrupt_hooks.add_hook(callback);
         return qualify_hook_id(hook_id, HookType::Interrupt);
@@ -896,6 +1013,8 @@ impl IcicleEmulator {
 
         match hook_type {
             HookType::Syscall => self.syscall_hooks.remove_hook(hook_id),
+            HookType::Rdtsc => self.rdtsc_hooks.remove_hook(hook_id),
+            HookType::Rdtscp => self.rdtscp_hooks.remove_hook(hook_id),
             HookType::Violation => self.violation_hooks.remove_hook(hook_id),
             HookType::Interrupt => self.interrupt_hooks.remove_hook(hook_id),
             HookType::ExecuteGeneric => self
