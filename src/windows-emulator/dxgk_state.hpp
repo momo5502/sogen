@@ -524,6 +524,7 @@ namespace sogen
         std::map<uint32_t, context> contexts{};
         std::map<uint64_t, gpu_signal> gpu_signals{};
         std::vector<fence_wait> fence_waits{};
+        std::vector<uint32_t> present_staging_pixels{};
 
         uint64_t next_signal_id{1};
 
@@ -542,8 +543,8 @@ namespace sogen
 
         static void complete_present(windows_emulator& win_emu, object_reference semaphore, fence_point fence);
         void retire_present(windows_emulator& win_emu, pending_present& present);
-        static NTSTATUS execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
-                                        const std::optional<RECT>& source);
+        NTSTATUS execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
+                                 const std::optional<RECT>& source);
 
         bool advance_context(windows_emulator& win_emu, context& context);
         void discard_context(windows_emulator& win_emu, context& context);

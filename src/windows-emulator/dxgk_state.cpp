@@ -74,7 +74,8 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        void blit_scaled_surface(gdi_bitmap_surface& destination, const gdi_bitmap_surface& source, const RECT& destination_rect)
+        void blit_scaled_surface(gdi_bitmap_surface& destination, const RECT& destination_rect, const std::span<const uint32_t> pixels,
+                                 const ui_extent source)
         {
             const auto destination_width = static_cast<int64_t>(destination_rect.right) - destination_rect.left;
             const auto destination_height = static_cast<int64_t>(destination_rect.bottom) - destination_rect.top;
@@ -89,7 +90,7 @@ namespace sogen
             {
                 for (uint32_t y = 0; y < source.height; ++y)
                 {
-                    const auto* source_row = source.pixels.data() + static_cast<size_t>(y) * source.width;
+                    const auto* source_row = pixels.data() + static_cast<size_t>(y) * source.width;
                     auto* destination_row = destination.pixels.data() +
                                             (static_cast<size_t>(y) + static_cast<size_t>(top)) * destination.width +
                                             static_cast<size_t>(left);
@@ -104,7 +105,7 @@ namespace sogen
                 const auto source_y = static_cast<size_t>((static_cast<uint64_t>(y - destination_rect.top) * source.height) /
                                                           static_cast<uint64_t>(destination_height));
                 auto* destination_row = destination.pixels.data() + static_cast<size_t>(y) * destination.width;
-                const auto* source_row = source.pixels.data() + source_y * source.width;
+                const auto* source_row = pixels.data() + source_y * source.width;
 
                 for (auto x = left; x < right; ++x)
                 {
@@ -1264,9 +1265,29 @@ namespace sogen
         const auto* win = proc.windows.get(present.request.window_handle);
         const auto& layout = allocation->surface;
 
-        gdi_bitmap_surface frame{};
-        frame.width = static_cast<uint32_t>(source->right - source->left);
-        frame.height = static_cast<uint32_t>(source->bottom - source->top);
+        const ui_extent frame{.width = static_cast<uint32_t>(source->right - source->left),
+                              .height = static_cast<uint32_t>(source->bottom - source->top)};
+        auto extent = frame;
+        std::optional<RECT> destination;
+        if ((present.request.flags & dst_rect_valid) != 0)
+        {
+            extent = {.width = static_cast<uint32_t>(win->client_width()), .height = static_cast<uint32_t>(win->client_height())};
+            if (extent.width == 0 || extent.height == 0)
+            {
+                return STATUS_SUCCESS;
+            }
+
+            const auto& request = present.request;
+            if (frame.width != extent.width || frame.height != extent.height || request.destination_left != 0 ||
+                request.destination_top != 0 || request.destination_right != static_cast<LONG>(extent.width) ||
+                request.destination_bottom != static_cast<LONG>(extent.height))
+            {
+                destination = RECT{.left = request.destination_left,
+                                   .top = request.destination_top,
+                                   .right = request.destination_right,
+                                   .bottom = request.destination_bottom};
+            }
+        }
 
         POINT origin{};
         const auto* root = gdi::resolve_surface_root(proc, *win, origin);
@@ -1296,61 +1317,44 @@ namespace sogen
             return STATUS_INVALID_PARAMETER;
         }
 
-        frame.pixels.resize(static_cast<size_t>(frame.width) * frame.height);
+        // A failed guest read must leave the last complete frame available for repaints.
+        auto& pixels = this->present_staging_pixels;
+        pixels.resize(static_cast<size_t>(frame.width) * frame.height);
         for (uint32_t y = 0; y < frame.height; ++y)
         {
             const auto offset =
                 (static_cast<uint64_t>(source->top) + y) * layout.pitch + static_cast<uint64_t>(source->left) * sizeof(uint32_t);
-            if (!win_emu.memory.try_read_memory(allocation->backing_memory + offset,
-                                                frame.pixels.data() + static_cast<size_t>(y) * frame.width, row_bytes))
+            if (!win_emu.memory.try_read_memory(allocation->backing_memory + offset, pixels.data() + static_cast<size_t>(y) * frame.width,
+                                                row_bytes))
             {
                 return STATUS_ACCESS_VIOLATION;
             }
         }
 
-        if (root == win && (present.request.flags & dst_rect_valid) != 0)
-        {
-            const auto width = win->client_width();
-            const auto height = win->client_height();
-            if (width <= 0 || height <= 0)
-            {
-                return STATUS_SUCCESS;
-            }
-
-            gdi_bitmap_surface source_frame = std::move(frame);
-            frame.width = static_cast<uint32_t>(width);
-            frame.height = static_cast<uint32_t>(height);
-
-            const auto existing_surface = proc.gdi_window_surfaces.find(static_cast<uint32_t>(win->handle));
-            if (existing_surface != proc.gdi_window_surfaces.end() && existing_surface->second.width == static_cast<uint32_t>(width) &&
-                existing_surface->second.height == static_cast<uint32_t>(height) &&
-                existing_surface->second.pixels.size() == static_cast<size_t>(width) * height)
-            {
-                frame.pixels = existing_surface->second.pixels;
-            }
-            else
-            {
-                frame.pixels.assign(static_cast<size_t>(width) * height, 0xFF000000);
-            }
-
-            blit_scaled_surface(frame, source_frame,
-                                RECT{.left = present.request.destination_left,
-                                     .top = present.request.destination_top,
-                                     .right = present.request.destination_right,
-                                     .bottom = present.request.destination_bottom});
-        }
-
         auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(root->handle)];
-        if (root == win)
-        {
-            surface = std::move(frame);
-        }
-        else
+        if (root != win)
         {
             gdi::resize_window_surface(win_emu, *root, surface);
             auto& child_frame = proc.gdi_window_surfaces[static_cast<uint32_t>(win->handle)];
-            child_frame = std::move(frame);
+            auto previous_pixels = std::move(child_frame.pixels);
+            child_frame = {.width = frame.width, .height = frame.height, .pixels = std::move(pixels)};
+            pixels = std::move(previous_pixels);
             composite_frame(surface, child_frame, origin, std::move(visible));
+        }
+        else if (destination)
+        {
+            const auto pixel_count = static_cast<size_t>(extent.width) * extent.height;
+            if (surface.width != extent.width || surface.height != extent.height || surface.pixels.size() != pixel_count)
+            {
+                surface = {.width = extent.width, .height = extent.height, .pixels = std::vector<uint32_t>(pixel_count, 0xFF000000)};
+            }
+            blit_scaled_surface(surface, *destination, pixels, frame);
+        }
+        else
+        {
+            auto previous_pixels = std::move(surface.pixels);
+            surface = {.width = frame.width, .height = frame.height, .pixels = std::move(pixels)};
+            pixels = std::move(previous_pixels);
         }
         composite_descendants(win_emu, *win, origin, surface);
 
