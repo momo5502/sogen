@@ -331,6 +331,28 @@ namespace sogen::test
         EXPECT_EQ(pointer_callback, this->emu->process.instrumentation_callback);
     }
 
+    TEST_F(InformationClassTest, InstrumentationCallbackRejectsANonCanonicalAddressAndKeepsTheInstalledOne)
+    {
+        constexpr uint64_t installed_callback = 0x7FF612340000;
+        constexpr uint64_t non_canonical = 0x0000800000000000;
+        const auto information = this->data().address;
+        this->emu->process.instrumentation_callback = installed_callback;
+
+        this->emu->memory.write_memory(information, &non_canonical, sizeof(non_canonical));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER,
+                  syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback, information,
+                                                           sizeof(non_canonical)));
+        EXPECT_EQ(installed_callback, this->emu->process.instrumentation_callback);
+
+        PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION structure{};
+        structure.Callback = non_canonical;
+        this->emu->memory.write_memory(information, &structure, sizeof(structure));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER,
+                  syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback, information,
+                                                           sizeof(structure)));
+        EXPECT_EQ(installed_callback, this->emu->process.instrumentation_callback);
+    }
+
     TEST_F(InformationClassTest, QuerySystemRejectsClassesPastTheLastOneWindowsAnswers)
     {
         for (const uint32_t info_class : {0x101u, 0x7FFFu, 0xFFFFu, 0x10000u, 0xFFFFFFFFu})

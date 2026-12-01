@@ -1,5 +1,6 @@
 #include "../std_include.hpp"
 #include "../emulator_utils.hpp"
+#include "../cpu_context.hpp"
 #include "../syscall_utils.hpp"
 #include "../devices/named_pipe.hpp"
 #include "../module/module_mapping.hpp"
@@ -1370,6 +1371,11 @@ namespace sogen
                 else
                 {
                     return STATUS_BUFFER_OVERFLOW;
+                }
+
+                if (cpu_context::canonical_address(callback) != callback)
+                {
+                    return STATUS_INVALID_PARAMETER;
                 }
 
                 c.win_emu.callbacks.on_suspicious_activity("Setting ProcessInstrumentationCallback");
