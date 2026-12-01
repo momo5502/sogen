@@ -312,6 +312,25 @@ namespace sogen::test
         }
     }
 
+    TEST_F(InformationClassTest, InstrumentationCallbackAcceptsTheStructureAndTheBarePointer)
+    {
+        constexpr uint64_t structure_callback = 0x7FF612340000;
+        constexpr uint64_t pointer_callback = 0x7FF656780000;
+        const auto information = this->data().address;
+
+        PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION structure{};
+        structure.Callback = structure_callback;
+        this->emu->memory.write_memory(information, &structure, sizeof(structure));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback,
+                                                                           information, sizeof(structure)));
+        EXPECT_EQ(structure_callback, this->emu->process.instrumentation_callback);
+
+        this->emu->memory.write_memory(information, &pointer_callback, sizeof(pointer_callback));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback,
+                                                                           information, sizeof(pointer_callback)));
+        EXPECT_EQ(pointer_callback, this->emu->process.instrumentation_callback);
+    }
+
     TEST_F(InformationClassTest, QuerySystemRejectsClassesPastTheLastOneWindowsAnswers)
     {
         for (const uint32_t info_class : {0x101u, 0x7FFFu, 0xFFFFu, 0x10000u, 0xFFFFFFFFu})

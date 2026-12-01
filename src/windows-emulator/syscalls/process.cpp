@@ -1357,17 +1357,24 @@ namespace sogen
 
             if (info_class == ProcessInstrumentationCallback)
             {
-                if (process_information_length != sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION))
+                // x64 Windows also takes the bare callback pointer, the form it accepted before the structure existed.
+                uint64_t callback{};
+                if (process_information_length == sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION))
+                {
+                    callback = c.emu.read_memory<PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION>(process_information).Callback;
+                }
+                else if (process_information_length == sizeof(callback))
+                {
+                    callback = c.emu.read_memory<uint64_t>(process_information);
+                }
+                else
                 {
                     return STATUS_BUFFER_OVERFLOW;
                 }
 
-                PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION info;
-
-                c.emu.read_memory(process_information, &info, sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION));
                 c.win_emu.callbacks.on_suspicious_activity("Setting ProcessInstrumentationCallback");
 
-                c.proc.instrumentation_callback = info.Callback;
+                c.proc.instrumentation_callback = callback;
 
                 return STATUS_SUCCESS;
             }
