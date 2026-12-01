@@ -666,6 +666,38 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint16_t>(x86_register::fptag), only_register_7_in_use);
     }
 
+    TEST_F(X8664BackendTest, FxsaveAndFxrstorUseTheAbridgedTagWord)
+    {
+        if (!machine->supports_x87_registers())
+        {
+            GTEST_SKIP() << "The " << machine->get_name() << " backend has no x87 registers";
+        }
+
+        constexpr uint8_t all_registers_empty = 0;
+        constexpr uint8_t only_register_7_in_use = 0x80;
+        constexpr uint64_t tag_offset = 4;
+        constexpr uint64_t reserved_offset = 5;
+        constexpr uint64_t mxcsr_mask_offset = 28;
+        constexpr uint64_t restore_routine = 0x100;
+        // fxrstor [rdi]; syscall
+        constexpr std::array<uint8_t, 5> restore{0x0F, 0xAE, 0x0F, 0x0F, 0x05};
+        machine->write_memory(code_address + restore_routine, restore.data(), restore.size());
+        // fninit; fxsave [rdi]; syscall
+        load_code(std::array<uint8_t, 7>{0xDB, 0xE3, 0x0F, 0xAE, 0x07, 0x0F, 0x05});
+        machine->reg(x86_register::rdi, data_address);
+        stop_on_syscall();
+
+        machine->start();
+        EXPECT_EQ(machine->read_memory<uint8_t>(data_address + tag_offset), all_registers_empty);
+        EXPECT_EQ(machine->read_memory<uint8_t>(data_address + reserved_offset), 0u);
+        EXPECT_NE(machine->read_memory<uint32_t>(data_address + mxcsr_mask_offset), 0u);
+
+        machine->write_memory<uint8_t>(data_address + tag_offset, only_register_7_in_use);
+        machine->reg(x86_register::rip, code_address + restore_routine);
+        machine->start();
+        EXPECT_EQ(machine->reg<uint16_t>(x86_register::fptag), only_register_7_in_use);
+    }
+
     TEST_F(X8664BackendTest, SavedStatesCarryTheirOwnDebugRegisters)
     {
         constexpr std::array debug_registers{x86_register::dr0, x86_register::dr1, x86_register::dr2,
