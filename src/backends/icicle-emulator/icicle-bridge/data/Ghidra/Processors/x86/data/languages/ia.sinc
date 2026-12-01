@@ -4589,19 +4589,14 @@ define pcodeop _fxsave;
 @endif
 
 @ifdef ICICLE
+# FXRSTOR rebuilds the full tag of each register in use from its restored contents (zero, special or valid). The
+# Icicle bridge classifies them as it does for a written tag word.
+define pcodeop x87_restored_tag_word;
+
 macro _fxrstor(Mem) {
 FPUControlWord           = *:2  (Mem);
   FPUStatusWord            = *:2  (Mem +  2);
   local abridgedTag:1 = *:1 (Mem + 4);
-  FPUTagWord =
-      (zext((abridgedTag & 0x01) == 0) * 0x0003)
-    | (zext((abridgedTag & 0x02) == 0) * 0x000c)
-    | (zext((abridgedTag & 0x04) == 0) * 0x0030)
-    | (zext((abridgedTag & 0x08) == 0) * 0x00c0)
-    | (zext((abridgedTag & 0x10) == 0) * 0x0300)
-    | (zext((abridgedTag & 0x20) == 0) * 0x0c00)
-    | (zext((abridgedTag & 0x40) == 0) * 0x3000)
-    | (zext((abridgedTag & 0x80) == 0) * 0xc000);
   FPULastInstructionOpcode = *:2  (Mem +  6);
   FPUInstructionPointer    = *:4  (Mem +  8);
   FPUPointerSelector       = *:2  (Mem + 12);
@@ -4618,6 +4613,7 @@ FPUControlWord           = *:2  (Mem);
   ST5 = *:10 (Mem + 112);
   ST6 = *:10 (Mem + 128);
   ST7 = *:10 (Mem + 144);
+  FPUTagWord = x87_restored_tag_word(abridgedTag);
 
 
   XMM0 = *:16 (Mem + 160);
