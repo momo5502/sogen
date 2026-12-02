@@ -57,6 +57,7 @@ type MmioReadFunction = extern "C" fn(*mut c_void, u64, *mut c_void, usize);
 type MmioWriteFunction = extern "C" fn(*mut c_void, u64, *const c_void, usize);
 type ViolationFunction = extern "C" fn(*mut c_void, u64, u8, i32) -> i32;
 type InterruptFunction = extern "C" fn(*mut c_void, i32);
+type TimestampCounterFunction = extern "C" fn(*mut c_void) -> i32;
 type MemoryAccessFunction = MmioWriteFunction;
 
 #[unsafe(no_mangle)]
@@ -283,6 +284,20 @@ pub fn icicle_add_syscall_hook(ptr: *mut c_void, callback: RawFunction, data: *m
     unsafe {
         let emulator = &mut *(ptr as *mut IcicleEmulator);
         return emulator.add_syscall_hook(Box::new(move || callback(data)));
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn icicle_add_timestamp_counter_hook(
+    ptr: *mut c_void,
+    rdtscp: i32,
+    callback: TimestampCounterFunction,
+    data: *mut c_void,
+) -> u32 {
+    unsafe {
+        let emulator = &mut *(ptr as *mut IcicleEmulator);
+        return emulator
+            .add_timestamp_counter_hook(rdtscp != 0, Box::new(move || callback(data) != 0));
     }
 }
 

@@ -23,12 +23,15 @@ namespace sogen::test
                 this->backend = create_x86_64_emulator_from_environment();
                 this->cpu = this->backend.get();
                 const auto instruction = GetParam() ? x86_hookable_instructions::rdtscp : x86_hookable_instructions::rdtsc;
-                auto* hook = this->backend->hook_instruction(instruction, [] { return instruction_hook_continuation::run_instruction; });
-                if (!hook)
+                for (const auto required : {instruction, x86_hookable_instructions::cpuid})
                 {
-                    GTEST_SKIP() << "Backend does not support timestamp instruction hooks";
+                    auto* hook = this->backend->hook_instruction(required, [] { return instruction_hook_continuation::run_instruction; });
+                    if (!hook)
+                    {
+                        GTEST_SKIP() << "Backend does not support the timestamp and CPUID instruction hooks the test runs with";
+                    }
+                    this->backend->delete_hook(hook);
                 }
-                this->backend->delete_hook(hook);
             }
 
             windows_emulator create_emulator(const bool relative_time, std::unique_ptr<utils::clock> clock = {},
