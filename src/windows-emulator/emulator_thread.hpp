@@ -454,6 +454,7 @@ namespace sogen
         NtUserCloseClipboard,
         NtUserGetClipboardData,
         NtUserSetClipboardViewer,
+        NtUserSetForegroundWindow,
     };
 
     struct callback_frame
@@ -865,7 +866,7 @@ namespace sogen
         const raw_input_payload* find_raw_input(emulator_pointer token) const;
         void clear_raw_input();
         void remove_window_messages(hwnd window);
-        void set_active_window(hwnd window);
+        void set_active_window(hwnd window, bool update_focus = true);
         void set_focus_window(hwnd window);
         void forget_window(hwnd window);
         const user_thread_hook* newest_hook(int hook_id) const;

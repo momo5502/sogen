@@ -1481,10 +1481,13 @@ namespace sogen
     }
 
     // Activating a window moves the keyboard focus to it; losing activation takes the focus away.
-    void emulator_thread::set_active_window(const hwnd window)
+    void emulator_thread::set_active_window(const hwnd window, const bool update_focus)
     {
         this->active_window = window;
-        this->focus_window = window;
+        if (update_focus)
+        {
+            this->focus_window = window;
+        }
         this->publish_client_thread_info();
     }
 

@@ -1,5 +1,7 @@
 #include "std_include.hpp"
 
+#include "foreground_activation_test_utils.hpp"
+
 #include <user_callback_dispatch.hpp>
 
 namespace sogen::syscalls
@@ -34,6 +36,16 @@ namespace sogen::test
             uint64_t l_param;
             uint64_t x_param;
             uint64_t xpfn_proc;
+        };
+
+        struct activation_message
+        {
+            uint64_t pwnd;
+            UINT message;
+            uint64_t w_param;
+            uint64_t l_param;
+
+            bool operator==(const activation_message&) const = default;
         };
 
         class ShowWindowActivationTest : public testing::Test
@@ -183,7 +195,7 @@ namespace sogen::test
                     on_message);
             }
 
-            hwnd foreground_window()
+            hwnd foreground_window() const
             {
                 return this->emu.process.user_handles.get_server_info().read().foregroundWindow;
             }
@@ -198,11 +210,20 @@ namespace sogen::test
                 this->emu.handle_ui_event({.window = target, .message = WM_LBUTTONDOWN, .wParam = MK_LBUTTON});
             }
 
-            BOOL set_foreground_window(const hwnd target)
+            BOOL set_foreground_window(const hwnd target, const bool allow_deactivation = true)
             {
+                this->activation_messages.clear();
                 auto call = this->context();
-                return syscalls::handle_NtUserSetForegroundWindow(call, target);
+                const auto result = syscalls::handle_NtUserSetForegroundWindow(call, target);
+                return complete_foreground_activation(call, result, [&] {
+                    const auto rsp = call.x64_cpu().read_stack_pointer();
+                    const auto callout = this->emu.memory.read_memory<user_callout_frame>(rsp);
+                    this->activation_messages.push_back(this->emu.memory.read_memory<activation_message>(callout.buffer));
+                    return allow_deactivation;
+                });
             }
+
+            std::vector<activation_message> activation_messages;
 
             windows_emulator emu = create_sample_emulator();
         };
@@ -508,6 +529,84 @@ namespace sogen::test
         this->show_window(next, SW_SHOW);
         EXPECT_EQ(next, this->thread().active_window);
         EXPECT_NE(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, AHiddenForegroundWindowIsActivatedBeforeItIsShown)
+    {
+        const auto hidden = this->create_window();
+
+        ASSERT_TRUE(this->set_foreground_window(hidden));
+        const auto pwnd = this->emu.process.windows.get(hidden)->guest.value();
+        const std::vector<activation_message> expected{{.pwnd = pwnd, .message = WM_ACTIVATEAPP, .w_param = TRUE, .l_param = 0},
+                                                       {.pwnd = pwnd, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = 0},
+                                                       {.pwnd = pwnd, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = 0},
+                                                       {.pwnd = pwnd, .message = WM_SETFOCUS, .w_param = 0, .l_param = 0}};
+        EXPECT_EQ(expected, this->activation_messages);
+        const auto queued_messages = this->thread().message_queue.size();
+
+        this->show_window(hidden, SW_SHOW);
+
+        EXPECT_EQ(queued_messages, this->thread().message_queue.size());
+        EXPECT_EQ(hidden, this->foreground_window());
+        EXPECT_EQ(hidden, this->thread().active_window);
+    }
+
+    TEST_F(ShowWindowActivationTest, HostActivationOnlyQueuesMessagesWhenForegroundChanges)
+    {
+        const auto window = this->create_window();
+        ASSERT_TRUE(this->set_foreground_window(window));
+        auto& queue = this->thread().message_queue;
+        const auto before = queue.size();
+
+        const ui_event gained{.window = window, .message = WM_ACTIVATE, .wParam = WA_ACTIVE};
+        this->emu.handle_ui_event(gained);
+        EXPECT_EQ(before, queue.size());
+
+        this->activate_another_application(window);
+        ASSERT_EQ(before + 2, queue.size());
+        EXPECT_EQ(WM_ACTIVATE, queue[before].message);
+        EXPECT_EQ(WA_INACTIVE, queue[before].wParam);
+        EXPECT_EQ(WM_KILLFOCUS, queue[before + 1].message);
+
+        this->emu.handle_ui_event(gained);
+        ASSERT_EQ(before + 4, queue.size());
+        EXPECT_EQ(WM_SETFOCUS, queue[before + 2].message);
+        EXPECT_EQ(WM_ACTIVATE, queue[before + 3].message);
+        EXPECT_EQ(WA_ACTIVE, queue[before + 3].wParam);
+        EXPECT_EQ(window, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, SwitchingForegroundWindowsSendsDeactivationBeforeActivation)
+    {
+        const auto first = this->create_window();
+        const auto second = this->create_window();
+        ASSERT_TRUE(this->set_foreground_window(first));
+
+        ASSERT_TRUE(this->set_foreground_window(second));
+        const auto old_pwnd = this->emu.process.windows.get(first)->guest.value();
+        const auto new_pwnd = this->emu.process.windows.get(second)->guest.value();
+        const std::vector<activation_message> expected{
+            {.pwnd = old_pwnd, .message = WM_NCACTIVATE, .w_param = FALSE, .l_param = 0},
+            {.pwnd = old_pwnd, .message = WM_ACTIVATE, .w_param = WA_INACTIVE, .l_param = second},
+            {.pwnd = new_pwnd, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = 0},
+            {.pwnd = new_pwnd, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = first},
+            {.pwnd = old_pwnd, .message = WM_KILLFOCUS, .w_param = second, .l_param = 0},
+            {.pwnd = new_pwnd, .message = WM_SETFOCUS, .w_param = first, .l_param = 0}};
+        EXPECT_EQ(expected, this->activation_messages);
+        EXPECT_EQ(second, this->thread().focus_window);
+    }
+
+    TEST_F(ShowWindowActivationTest, NonClientDeactivationCanRejectTheForegroundChange)
+    {
+        const auto first = this->create_window();
+        const auto second = this->create_window();
+        ASSERT_TRUE(this->set_foreground_window(first));
+
+        EXPECT_FALSE(this->set_foreground_window(second, false));
+        ASSERT_EQ(1u, this->activation_messages.size());
+        EXPECT_EQ(WM_NCACTIVATE, this->activation_messages.front().message);
+        EXPECT_EQ(first, this->foreground_window());
+        EXPECT_EQ(first, this->thread().focus_window);
     }
 
     TEST_F(ShowWindowActivationTest, ReactivatingTheForegroundThreadKeepsTheRightToTakeTheForeground)

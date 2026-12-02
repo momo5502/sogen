@@ -1,5 +1,7 @@
 #include "std_include.hpp"
 
+#include "foreground_activation_test_utils.hpp"
+
 namespace sogen::syscalls
 {
     uint64_t handle_NtUserCallHwndLock(const syscall_context& c, hwnd hwnd, uint32_t routine);
@@ -52,6 +54,10 @@ namespace sogen::test
                 const auto thread =
                     this->emu.process.threads.store(emulator_thread{this->emu.memory, this->emu.process, 0, 0, 0, 0, 8, true});
                 this->emu.vcpu(0).active_thread = this->emu.process.threads.get(thread);
+                const auto stack = this->emu.memory.allocate_memory(0x10000, memory_permission::read_write);
+                this->context.x64_cpu().reg(x86_register::rsp, stack + 0x10000);
+                const auto code = this->emu.memory.allocate_memory(0x1000, memory_permission::read_exec);
+                this->context.x64_cpu().reg(x86_register::rip, code);
                 this->rect_buffer =
                     this->emu.memory.allocate_memory(static_cast<size_t>(page_align_up(sizeof(RECT))), memory_permission::read_write);
             }
@@ -71,6 +77,15 @@ namespace sogen::test
                 const auto window = this->create_window(WS_VISIBLE);
                 this->emu.process.windows.get(window)->thread_id = other_thread_id;
                 return window;
+            }
+
+            BOOL set_foreground_window(const hwnd window, const bool via_call_hwnd_lock = false)
+            {
+                auto call = this->context;
+                const auto result =
+                    via_call_hwnd_lock ? static_cast<BOOL>(syscalls::handle_NtUserCallHwndLock(call, window, set_foreground_window_routine))
+                                       : syscalls::handle_NtUserSetForegroundWindow(call, window);
+                return complete_foreground_activation(call, result, [] { return TRUE; });
             }
 
             void clip_cursor(const RECT& rect)
@@ -106,7 +121,7 @@ namespace sogen::test
     {
         const auto window = this->create_window();
 
-        EXPECT_TRUE(syscalls::handle_NtUserCallHwndLock(this->context, window, set_foreground_window_routine));
+        EXPECT_TRUE(this->set_foreground_window(window, true));
         EXPECT_EQ(window, this->emu.process.foreground_window);
         EXPECT_EQ(window, this->emu.process.user_handles.get_server_info().read().foregroundWindow);
     }
@@ -119,7 +134,7 @@ namespace sogen::test
 
         for (const auto window : {first, second, first})
         {
-            ASSERT_EQ(TRUE, syscalls::handle_NtUserSetForegroundWindow(this->context, window));
+            ASSERT_EQ(TRUE, this->set_foreground_window(window));
             EXPECT_EQ(window, this->emu.process.user_handles.get_server_info().read().foregroundWindow);
             EXPECT_EQ(window, this->context.thread().active_window);
             EXPECT_EQ(window, this->context.thread().focus_window);
@@ -131,16 +146,16 @@ namespace sogen::test
         this->emu.version.set_windows_build_number(26100);
         const auto window = this->create_window();
         const auto child = this->create_window(WS_CHILD | WS_VISIBLE);
-        ASSERT_EQ(TRUE, syscalls::handle_NtUserSetForegroundWindow(this->context, window));
+        ASSERT_EQ(TRUE, this->set_foreground_window(window));
 
         set_guest_last_error(this->context, 0x5a5a);
-        EXPECT_EQ(FALSE, syscalls::handle_NtUserSetForegroundWindow(this->context, child));
+        EXPECT_EQ(FALSE, this->set_foreground_window(child));
         EXPECT_EQ(0x5a5au, this->context.thread().teb64->read().LastErrorValue);
 
         for (const auto bad : {hwnd{0}, hwnd{0x12345678}})
         {
             set_guest_last_error(this->context, 0x5a5a);
-            EXPECT_EQ(FALSE, syscalls::handle_NtUserSetForegroundWindow(this->context, bad));
+            EXPECT_EQ(FALSE, this->set_foreground_window(bad));
             EXPECT_EQ(1400u, this->context.thread().teb64->read().LastErrorValue);
         }
         EXPECT_EQ(window, this->emu.process.user_handles.get_server_info().read().foregroundWindow);
@@ -152,11 +167,11 @@ namespace sogen::test
         const auto unclipped = this->get_clip_cursor();
         const auto window = this->create_window(WS_VISIBLE);
         const auto other_window = this->create_window_of_another_thread();
-        ASSERT_EQ(TRUE, syscalls::handle_NtUserSetForegroundWindow(this->context, window));
+        ASSERT_EQ(TRUE, this->set_foreground_window(window));
         this->clip_cursor(cursor_clip);
         ASSERT_TRUE(this->ui->clip.has_value());
 
-        ASSERT_EQ(TRUE, syscalls::handle_NtUserSetForegroundWindow(this->context, other_window));
+        ASSERT_EQ(TRUE, this->set_foreground_window(other_window));
 
         EXPECT_EQ(corners(unclipped), corners(this->get_clip_cursor()));
         EXPECT_FALSE(this->ui->clip.has_value());
@@ -166,10 +181,10 @@ namespace sogen::test
     {
         const auto first = this->create_window(WS_VISIBLE);
         const auto second = this->create_window(WS_VISIBLE);
-        ASSERT_EQ(TRUE, syscalls::handle_NtUserSetForegroundWindow(this->context, first));
+        ASSERT_EQ(TRUE, this->set_foreground_window(first));
         this->clip_cursor(cursor_clip);
 
-        ASSERT_EQ(TRUE, syscalls::handle_NtUserSetForegroundWindow(this->context, second));
+        ASSERT_EQ(TRUE, this->set_foreground_window(second));
 
         EXPECT_EQ(corners(cursor_clip), corners(this->get_clip_cursor()));
         EXPECT_TRUE(this->ui->clip.has_value());
@@ -179,7 +194,7 @@ namespace sogen::test
     {
         const auto unclipped = this->get_clip_cursor();
         const auto window = this->create_window(WS_VISIBLE);
-        ASSERT_EQ(TRUE, syscalls::handle_NtUserSetForegroundWindow(this->context, window));
+        ASSERT_EQ(TRUE, this->set_foreground_window(window));
         this->clip_cursor(cursor_clip);
 
         ui_event deactivation{};
