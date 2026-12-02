@@ -1,11 +1,12 @@
 #include "std_include.hpp"
 
-#include "foreground_activation_test_utils.hpp"
+#include "callback_test_utils.hpp"
 
 namespace sogen::syscalls
 {
     uint64_t handle_NtUserCallHwndLock(const syscall_context& c, hwnd hwnd, uint32_t routine);
     BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, hwnd hwnd);
+    BOOL completion_NtUserSetForegroundWindow(const syscall_context& c);
     BOOL handle_NtUserClipCursor(const syscall_context& c, emulator_pointer rect_ptr);
     BOOL handle_NtUserGetClipCursor(const syscall_context& c, emulator_pointer rect_ptr);
 }
@@ -85,7 +86,7 @@ namespace sogen::test
                 const auto result =
                     via_call_hwnd_lock ? static_cast<BOOL>(syscalls::handle_NtUserCallHwndLock(call, window, set_foreground_window_routine))
                                        : syscalls::handle_NtUserSetForegroundWindow(call, window);
-                return complete_foreground_activation(call, result, [] { return TRUE; });
+                return complete_callbacks(call, result, syscalls::completion_NtUserSetForegroundWindow, [] { return TRUE; });
             }
 
             void clip_cursor(const RECT& rect)

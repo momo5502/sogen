@@ -260,6 +260,13 @@ namespace sogen
     // AMD64, ARM64EC and I386 (WoW64) images run on an x86-64 CPU, ARM64 images on an ARM64 CPU.
     machine_type get_machine_type(PEMachineType machine);
 
+    enum class foreground_update
+    {
+        immediate,
+        defer_focus,
+        defer_previous_deactivation,
+    };
+
     class windows_emulator
     {
         uint64_t executed_instructions_{0};
@@ -506,7 +513,7 @@ namespace sogen
         ui_event resolve_injected_event(const ui_event& event) const;
         void apply_cursor_capture();
         void apply_cursor_shape();
-        void set_foreground_window(hwnd window, bool update_focus = true);
+        void set_foreground_window(hwnd window, foreground_update mode = foreground_update::immediate);
 
         // The highest address the process's own code can reach: 32-bit code only reaches the low 2GB unless the
         // executable is large-address aware.

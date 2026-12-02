@@ -2319,7 +2319,7 @@ namespace sogen
                                 keyboard ? keyboard->target : hwnd{});
     }
 
-    void windows_emulator::set_foreground_window(const hwnd window, const bool update_focus)
+    void windows_emulator::set_foreground_window(const hwnd window, const foreground_update mode)
     {
         const auto previous = this->process.foreground_window;
         if (previous == window)
@@ -2339,7 +2339,8 @@ namespace sogen
             this->process.cursor_clip.reset();
         }
 
-        if (previous_window)
+        const bool update_focus = mode == foreground_update::immediate;
+        if (previous_window && mode != foreground_update::defer_previous_deactivation)
         {
             if (auto* owner = get_thread_by_id(this->process, previous_window->thread_id); owner && owner->active_window == previous)
             {
@@ -2880,15 +2881,16 @@ namespace sogen
             if (activating)
             {
                 activate_from_input();
-                thread->post_message(*this, {.window = event.window, .message = WM_SETFOCUS, .wParam = 0, .lParam = 0}, true);
-                thread->post_message(*this, m, true);
             }
             else
             {
                 this->set_foreground_window(0);
-                thread->post_message(*this, m, true);
-                thread->post_message(*this, {.window = event.window, .message = WM_KILLFOCUS, .wParam = 0, .lParam = 0}, true);
             }
+            thread->post_message(*this, m, true);
+            thread->post_message(
+                *this,
+                {.window = event.window, .message = static_cast<UINT>(activating ? WM_SETFOCUS : WM_KILLFOCUS), .wParam = 0, .lParam = 0},
+                true);
             return;
         }
         else if (event.message == WM_SETFOCUS)
