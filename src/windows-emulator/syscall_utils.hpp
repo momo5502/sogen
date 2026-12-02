@@ -257,7 +257,8 @@ namespace sogen
 
     inline uint64_t get_syscall_argument(const syscall_context& context, const size_t index)
     {
-        return context.win_emu.abi().syscall_argument(context.emu, index);
+        const auto argument_stack_pointer = context.is_callback_completion ? std::optional{context.trap_stack_pointer} : std::nullopt;
+        return context.win_emu.abi().syscall_argument(context.emu, index, argument_stack_pointer);
     }
 
     inline void set_engine_last_error(const syscall_context& c, uint32_t last_error)

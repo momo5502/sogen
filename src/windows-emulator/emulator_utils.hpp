@@ -12,6 +12,7 @@
 #include <utils/time.hpp>
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -477,7 +478,8 @@ namespace sogen
         return cp1252_to_u16(ansi_string);
     }
 
-    inline uint64_t get_function_argument_x64_fastcall(x86_64_cpu& emu, const size_t index)
+    inline uint64_t get_function_argument_x64_fastcall(x86_64_cpu& emu, const size_t index,
+                                                       const std::optional<uint64_t> argument_stack_pointer = std::nullopt)
     {
         switch (index)
         {
@@ -489,19 +491,22 @@ namespace sogen
             return emu.reg(x86_register::r8);
         case 3:
             return emu.reg(x86_register::r9);
-        default:
-            return emu.read_stack(index + 1);
+        default: {
+            const auto stack = argument_stack_pointer ? *argument_stack_pointer : emu.read_stack_pointer();
+            return emu.read_memory<uint64_t>(stack + (index + 1) * sizeof(uint64_t));
+        }
         }
     }
 
-    inline uint64_t get_function_argument_x64_syscall(x86_64_cpu& emu, const size_t index)
+    inline uint64_t get_function_argument_x64_syscall(x86_64_cpu& emu, const size_t index,
+                                                      const std::optional<uint64_t> argument_stack_pointer = std::nullopt)
     {
         if (index == 0)
         {
             return emu.reg(x86_register::r10);
         }
 
-        return get_function_argument_x64_fastcall(emu, index);
+        return get_function_argument_x64_fastcall(emu, index, argument_stack_pointer);
     }
 
     inline bool is_32bit_code_segment(x86_64_cpu& emu)

@@ -80,9 +80,10 @@ namespace sogen
                 return raw_id & 0x3FFF;
             }
 
-            uint64_t syscall_argument(cpu_interface& cpu, const size_t index) const override
+            uint64_t syscall_argument(cpu_interface& cpu, const size_t index,
+                                      const std::optional<uint64_t> argument_stack_pointer) const override
             {
-                return get_function_argument_x64_syscall(require_cpu<x86_64_cpu>(cpu), index);
+                return get_function_argument_x64_syscall(require_cpu<x86_64_cpu>(cpu), index, argument_stack_pointer);
             }
 
             uint64_t function_argument(cpu_interface& cpu, const size_t index) const override
@@ -193,24 +194,26 @@ namespace sogen
                 return raw_id;
             }
 
-            uint64_t syscall_argument(cpu_interface& cpu, const size_t index) const override
-            {
-                return function_argument(cpu, index);
-            }
-
-            uint64_t function_argument(cpu_interface& cpu, const size_t index) const override
+            uint64_t syscall_argument(cpu_interface& cpu, const size_t index,
+                                      const std::optional<uint64_t> argument_stack_pointer) const override
             {
                 auto& native = require_cpu<arm64_cpu>(cpu);
                 if (index < 8)
                 {
                     return native.reg(static_cast<arm64_register>(static_cast<int>(arm64_register::x0) + index));
                 }
+                const auto stack = argument_stack_pointer ? *argument_stack_pointer : native.read_stack_pointer();
                 const auto offset = index - 8;
-                if (offset > (UINT64_MAX - native.read_stack_pointer()) / sizeof(uint64_t))
+                if (offset > (UINT64_MAX - stack) / sizeof(uint64_t))
                 {
                     throw std::out_of_range("ARM64 argument index exceeds the guest address space");
                 }
-                return native.read_memory<uint64_t>(native.read_stack_pointer() + offset * sizeof(uint64_t));
+                return native.read_memory<uint64_t>(stack + offset * sizeof(uint64_t));
+            }
+
+            uint64_t function_argument(cpu_interface& cpu, const size_t index) const override
+            {
+                return syscall_argument(cpu, index, std::nullopt);
             }
 
             void install_thread_environment(cpu_interface& cpu, const uint64_t teb) const override
