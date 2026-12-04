@@ -1,5 +1,11 @@
 #include "std_include.hpp"
 
+namespace sogen::syscalls
+{
+    BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
+                                  UINT msg_filter_max, UINT remove_message);
+}
+
 namespace sogen::test
 {
     namespace
@@ -59,6 +65,16 @@ namespace sogen::test
             {
                 const auto l_param = static_cast<uint16_t>(x) | (static_cast<uint64_t>(static_cast<uint16_t>(y)) << 16);
                 this->emu->handle_ui_event({.window = window, .message = message, .wParam = w_param, .lParam = l_param});
+            }
+
+            void read_message(const handle thread_handle)
+            {
+                auto& vcpu = this->emu->vcpu(0);
+                vcpu.active_thread = this->emu->process.threads.get(thread_handle);
+                const syscall_context c{.win_emu = *this->emu, .emu = vcpu.cpu, .vcpu = vcpu, .proc = this->emu->process};
+                const emulator_object<msg> message{this->emu->memory,
+                                                   this->emu->memory.allocate_memory(0x1000, memory_permission::read_write)};
+                (void)syscalls::handle_NtUserPeekMessage(c, message, 0, 0, 0, PM_REMOVE);
             }
 
             std::unique_ptr<windows_emulator> emu{};
@@ -124,13 +140,16 @@ namespace sogen::test
 
         this->send_pointer(first, WM_LBUTTONDOWN, 20, 20, MK_LBUTTON);
         this->send_pointer(first, WM_LBUTTONUP, 20, 20);
+        this->read_message(this->first_handle);
         ASSERT_EQ(first, foreground());
 
         this->send_pointer(second, WM_MOUSEMOVE, 20, 20);
         this->send_pointer(second, WM_LBUTTONUP, 20, 20);
+        this->read_message(this->second_handle);
         EXPECT_EQ(first, foreground());
 
         this->send_pointer(second, WM_RBUTTONDOWN, 20, 20, MK_RBUTTON);
+        this->read_message(this->second_handle);
         EXPECT_EQ(second, foreground());
     }
 }
