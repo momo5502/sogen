@@ -721,7 +721,7 @@ namespace sogen::test
         EXPECT_EQ(k_error_access_denied, this->last_error());
         ASSERT_NE(nullptr, this->thread().find_hook(helper_hook));
 
-        this->emu->process.terminate_thread(*this->emu->process.threads.get(this->gui_helper), STATUS_SUCCESS);
+        this->emu->process.terminate_thread(*this->emu, *this->emu->process.threads.get(this->gui_helper), STATUS_SUCCESS);
         EXPECT_EQ(nullptr, this->thread().find_hook(helper_hook));
         EXPECT_EQ(0u, this->fs_hooks());
         EXPECT_FALSE(this->filters_message());

@@ -1086,10 +1086,9 @@ namespace sogen
                 .exit_status = static_cast<uint32_t>(exit_status),
             });
 
-            c.proc.terminate_thread(*thread, exit_status);
+            c.proc.terminate_thread(c.win_emu, *thread, exit_status);
             registry_notification::end_thread_requests(c, thread->id);
             c.win_emu.callbacks.on_thread_terminated(thread_handle, *thread);
-            c.win_emu.wake_idle_vcpu();
 
             if (thread == c.vcpu.active_thread)
             {

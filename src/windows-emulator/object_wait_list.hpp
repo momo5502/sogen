@@ -15,7 +15,7 @@ namespace sogen
     struct mutant;
 
     // KeWaitForSingleObject and KeWaitForMultipleObjects link each wait block at the tail of the object's wait list, and
-    // KeSetEvent, KeReleaseSemaphoreEx and KeReleaseMutant end the waits from the head.
+    // KeSetEvent, KeReleaseSemaphoreEx and KeReleaseMutant walk it from the head.
     class object_wait_list
     {
       public:
@@ -69,11 +69,12 @@ namespace sogen
     struct event_signal
     {
         bool was_signaled{};
+        size_t readied{};
     };
 
     event_signal signal_event(event& e);
 
-    void release_semaphore_units(semaphore& s, uint32_t previous_count);
+    size_t release_semaphore_units(semaphore& s, uint32_t previous_count);
 
-    void hand_over_mutant(mutant& m, uint32_t process_id);
+    size_t hand_over_mutant(mutant& m, uint32_t process_id);
 }

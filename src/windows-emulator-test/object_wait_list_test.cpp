@@ -325,7 +325,7 @@ namespace sogen::test
         auto& a = this->add_thread(11);
         this->wait(a, {e, m});
 
-        this->emu->synchronize([&] { this->emu->process.terminate_thread(owner, STATUS_SUCCESS); });
+        this->emu->synchronize([&] { this->emu->process.terminate_thread(*this->emu, owner, STATUS_SUCCESS); });
         EXPECT_EQ(this->wait_status(STATUS_ABANDONED_WAIT_0 + 1), a.pending_status);
         EXPECT_EQ(mutant::make_owner(this->emu->process.process_id, a.id), this->mutant_of(m).owner());
         EXPECT_FALSE(this->mutant_of(m).is_abandoned());
@@ -352,24 +352,144 @@ namespace sogen::test
         EXPECT_TRUE(this->semaphore_of(s).waiters.empty());
     }
 
-    TEST_F(ObjectWaitListTest, WaitAllStaysOffTheListsAndEndsInItsOwnCheck)
+    TEST_F(ObjectWaitListTest, WaitAllIsSentToTestItsWholeWaitAgainByEachSignal)
     {
         const auto first = this->store_event(SynchronizationEvent);
         const auto second = this->store_event(SynchronizationEvent);
         auto& a = this->add_thread(11);
+        auto& b = this->add_thread(12);
         this->wait(a, {first, second}, false);
-        EXPECT_TRUE(this->event_of(first).waiters.empty());
-        EXPECT_FALSE(this->parked(a));
+        EXPECT_EQ(this->waiters(this->event_of(first).waiters), (std::vector<uint32_t>{11}));
+        EXPECT_EQ(this->waiters(this->event_of(second).waiters), (std::vector<uint32_t>{11}));
+        EXPECT_TRUE(this->parked(a));
 
+        this->wait(b, {second});
         EXPECT_EQ(STATUS_SUCCESS, this->set_event(first));
         EXPECT_FALSE(a.pending_status.has_value());
         EXPECT_TRUE(this->event_of(first).is_signaled());
+        EXPECT_TRUE(this->event_of(first).waiters.empty());
+        EXPECT_EQ(this->waiters(this->event_of(second).waiters), (std::vector<uint32_t>{12}));
+        EXPECT_FALSE(this->parked(a));
+
+        EXPECT_FALSE(this->check(a));
+        EXPECT_EQ(this->waiters(this->event_of(second).waiters), (std::vector<uint32_t>{12, 11}));
+        EXPECT_TRUE(this->parked(a));
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(second));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), b.pending_status);
+        EXPECT_FALSE(this->check(a));
 
         EXPECT_EQ(STATUS_SUCCESS, this->set_event(second));
         EXPECT_TRUE(this->check(a));
         EXPECT_EQ(this->wait_status(STATUS_SUCCESS), a.pending_status);
         EXPECT_FALSE(this->event_of(first).is_signaled());
         EXPECT_FALSE(this->event_of(second).is_signaled());
+    }
+
+    TEST_F(ObjectWaitListTest, ASignalGoesPastTheWaitsThatNeedMoreThanItsObject)
+    {
+        const auto e = this->store_event(SynchronizationEvent);
+        const auto other = this->store_event(SynchronizationEvent);
+        auto& a = this->add_thread(11);
+        auto& b = this->add_thread(12);
+        auto& c = this->add_thread(13);
+        this->wait(a, {e, other}, false);
+        this->emu->synchronize([&] { b.await_msg_mask = QS_ALLINPUT; });
+        this->wait(b, {e}, false);
+        this->wait(c, {e});
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_FALSE(a.pending_status.has_value());
+        EXPECT_FALSE(b.pending_status.has_value());
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), c.pending_status);
+        EXPECT_FALSE(this->event_of(e).is_signaled());
+        EXPECT_TRUE(this->event_of(other).waiters.empty());
+    }
+
+    TEST_F(ObjectWaitListTest, SignalsCountTheThreadsTheyReadied)
+    {
+        const auto manual = this->store_event(NotificationEvent);
+        const auto other = this->store_event(NotificationEvent);
+        const auto s = this->store_semaphore(0);
+        auto& owner = this->add_thread(20);
+        const auto m = this->store_mutant(owner.id);
+        this->wait(this->add_thread(11), {manual});
+        this->wait(this->add_thread(12), {manual, other}, false);
+        this->wait(this->add_thread(13), {manual});
+        this->wait(this->add_thread(14), {s});
+        this->wait(this->add_thread(15), {s});
+        this->wait(this->add_thread(16), {m});
+
+        const auto count = [&](auto&& signal) { return this->emu->synchronize([&] { return signal(); }); };
+        EXPECT_EQ(3u, count([&] { return sogen::signal_event(this->event_of(manual)).readied; }));
+        EXPECT_EQ(0u, count([&] { return sogen::signal_event(this->event_of(manual)).readied; }));
+        EXPECT_EQ(0u, count([&] {
+                      const auto readied = sogen::signal_event(this->event_of(other)).readied;
+                      this->event_of(other).set_signaled(false);
+                      return readied;
+                  }));
+
+        this->semaphore_of(s).current_count = 1;
+        EXPECT_EQ(1u, count([&] { return sogen::release_semaphore_units(this->semaphore_of(s), 0); }));
+        this->semaphore_of(s).current_count = 2;
+        EXPECT_EQ(0u, count([&] { return sogen::release_semaphore_units(this->semaphore_of(s), 1); }));
+
+        this->mutant_of(m).release(mutant::make_owner(this->emu->process.process_id, owner.id));
+        EXPECT_EQ(1u, count([&] { return sogen::hand_over_mutant(this->mutant_of(m), this->emu->process.process_id); }));
+        EXPECT_EQ(mutant::make_owner(this->emu->process.process_id, 16), this->mutant_of(m).owner());
+    }
+
+#ifndef __EMSCRIPTEN__
+    TEST_F(ObjectWaitListTest, ASharedEventReadiesItsWaitAllWaiterAndLeavesItTheSignal)
+    {
+        const auto e = this->store_event(NotificationEvent);
+        const auto other = this->store_event(NotificationEvent, true);
+        if (!this->emu->process.share_object(e, false))
+        {
+            GTEST_SKIP() << "Sharing kernel objects needs host shared memory";
+        }
+
+        auto& all = this->add_thread(11);
+        auto& any = this->add_thread(12);
+        this->wait(all, {e, other}, false);
+        this->wait(any, {e});
+
+        this->emu->synchronize([&] { this->event_of(e).set_signaled(true); });
+        EXPECT_EQ(2u, this->emu->synchronize([&] { return this->emu->ready_unlisted_waiters(this->event_of(e)); }));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), any.pending_status);
+        EXPECT_FALSE(all.pending_status.has_value());
+        EXPECT_TRUE(this->check(all));
+    }
+
+    TEST_F(ObjectWaitListTest, ASharedMutantGoesToItsWaiterWhenReleased)
+    {
+        auto& owner = this->add_thread(20);
+        const auto m = this->store_mutant(owner.id);
+        if (!this->emu->process.share_object(m, false))
+        {
+            GTEST_SKIP() << "Sharing kernel objects needs host shared memory";
+        }
+
+        auto& waiter = this->add_thread(11);
+        this->wait(waiter, {m});
+
+        EXPECT_EQ(STATUS_SUCCESS, this->release_mutant(m, owner));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), waiter.pending_status);
+        EXPECT_EQ(mutant::make_owner(this->emu->process.process_id, waiter.id), this->mutant_of(m).owner());
+    }
+#endif
+
+    TEST_F(ObjectWaitListTest, TerminatingAThreadEndsTheWaitsOnIt)
+    {
+        auto& dying = this->add_thread(20);
+        auto& first = this->add_thread(11);
+        auto& second = this->add_thread(12);
+        this->wait(first, {this->handle_of(dying)});
+        this->wait(second, {this->handle_of(dying)});
+
+        this->emu->synchronize([&] { this->emu->process.terminate_thread(*this->emu, dying, STATUS_SUCCESS); });
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), first.pending_status);
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), second.pending_status);
     }
 
     TEST_F(ObjectWaitListTest, SuspensionTakesAWaiterOffItsListsAndResumptionPutsItBackAtTheTail)
@@ -420,7 +540,7 @@ namespace sogen::test
         auto& a = this->add_thread(11);
         this->wait(a, {e});
 
-        this->emu->synchronize([&] { this->emu->process.terminate_thread(a, STATUS_SUCCESS); });
+        this->emu->synchronize([&] { this->emu->process.terminate_thread(*this->emu, a, STATUS_SUCCESS); });
         EXPECT_TRUE(this->event_of(e).waiters.empty());
 
         EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));

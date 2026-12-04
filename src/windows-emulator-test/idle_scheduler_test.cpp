@@ -374,7 +374,7 @@ namespace sogen::test
         EXPECT_FALSE(this->check_parked(now + std::chrono::hours(2)));
     }
 
-    TEST_F(IdleSchedulerTest, ObjectWaitsTheListsCannotEndAreNotParked)
+    TEST_F(IdleSchedulerTest, ObjectWaitsForMessagesOrUnlistedObjectsAreNotParked)
     {
         this->create();
         const auto first = this->store_event(false);
@@ -383,7 +383,7 @@ namespace sogen::test
         this->thread->await_objects = {this->emu->process.reference_of(first), this->emu->process.reference_of(second)};
         this->thread->await_any = false;
         EXPECT_FALSE(this->check_ready());
-        EXPECT_FALSE(this->check_parked());
+        EXPECT_TRUE(this->check_parked());
 
         this->thread->await_any = true;
         EXPECT_FALSE(this->check_ready());

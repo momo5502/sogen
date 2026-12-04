@@ -472,7 +472,7 @@ namespace sogen
                 // nothing, so re-signaling one would undo another process's reset.
                 if (auto* event = c.events.get_by_index(ref.index); event && event->type == SynchronizationEvent)
                 {
-                    signal_event(*event);
+                    win_emu.signal_event(*event);
                 }
                 break;
 
@@ -480,14 +480,14 @@ namespace sogen
                 if (auto* mutant = c.mutants.get_by_index(ref.index))
                 {
                     mutant->unlock_and_restore(mutant::make_owner(c.process_id, current_thread_id), taken_as == wait_state::abandoned);
-                    hand_over_mutant(*mutant, c.process_id);
+                    win_emu.hand_over_mutant(*mutant);
                 }
                 break;
 
             case handle_types::semaphore:
                 if (auto* semaphore = c.semaphores.get_by_index(ref.index))
                 {
-                    release_semaphore_units(*semaphore, semaphore->release(1).first);
+                    win_emu.wake_idle_vcpus(release_semaphore_units(*semaphore, semaphore->release(1).first));
                 }
                 break;
 
@@ -2068,6 +2068,23 @@ namespace sogen
                !is_due(wait.timeout);
     }
 
+    bool emulator_thread::try_unwait(windows_emulator& win_emu, const ref_counted_object& object)
+    {
+        if (this->is_terminated() || this->suspended > 0)
+        {
+            return false;
+        }
+
+        const auto refers_to_object = [&](const object_reference& ref) { return win_emu.process.get_object(ref) == &object; };
+        const auto awaited = std::ranges::find_if(this->await_objects, refers_to_object);
+        if (awaited == this->await_objects.end() || observe_object_signal(win_emu, *awaited, this->id) == wait_state::not_signaled)
+        {
+            return false;
+        }
+
+        return !this->ends_on_one_object() || this->is_thread_ready(win_emu);
+    }
+
     void emulator_thread::link_object_wait(windows_emulator& win_emu)
     {
         for (auto i = this->await_objects.size(); i < this->await_object_lists.size(); ++i)
@@ -2078,8 +2095,7 @@ namespace sogen
             }
         }
 
-        const auto one_object_can_end_the_wait = this->await_any || (this->await_objects.size() == 1 && !this->await_msg_mask.has_value());
-        if (this->user_apc_ended_wait || !one_object_can_end_the_wait)
+        if (this->user_apc_ended_wait)
         {
             this->unlink_object_wait();
             return;
