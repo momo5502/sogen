@@ -262,12 +262,6 @@ namespace sogen
         }
     };
 
-    struct foreground_activation_event
-    {
-        hwnd window{};
-        uint32_t next_thread_id{};
-    };
-
     struct sent_message_wait
     {
         uint64_t callback_depth{};
@@ -761,7 +755,6 @@ namespace sogen
         uint64_t next_user_timer_id{1};
         std::vector<msg> message_queue;
         std::vector<sent_window_message> pending_sent_messages;
-        std::vector<foreground_activation_event> pending_foreground_activations;
         std::vector<sent_window_message> active_sent_messages;
         DWORD current_message_time{};
         DWORD current_message_position{};
@@ -1016,7 +1009,6 @@ namespace sogen
             buffer.write_map(this->queued_raw_inputs_);
             buffer.write_optional(this->last_raw_input_);
             buffer.write_vector(this->pending_sent_messages);
-            buffer.write_vector(this->pending_foreground_activations);
             buffer.write_vector(this->active_sent_messages);
             buffer.write(this->current_message_time);
             buffer.write(this->current_message_position);
@@ -1120,7 +1112,6 @@ namespace sogen
             buffer.read_map(this->queued_raw_inputs_);
             buffer.read_optional(this->last_raw_input_);
             buffer.read_vector(this->pending_sent_messages);
-            buffer.read_vector(this->pending_foreground_activations);
             buffer.read_vector(this->active_sent_messages);
             buffer.read(this->current_message_time);
             buffer.read(this->current_message_position);

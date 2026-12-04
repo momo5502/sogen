@@ -3,7 +3,6 @@
 #include "callback_test_utils.hpp"
 
 #include <user_callback_dispatch.hpp>
-#include <utils/finally.hpp>
 
 namespace sogen::syscalls
 {
@@ -11,12 +10,6 @@ namespace sogen::syscalls
     BOOL completion_NtUserShowWindow(const syscall_context& c, hwnd hwnd, LONG cmd_show);
     BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, hwnd hwnd);
     BOOL completion_NtUserSetForegroundWindow(const syscall_context& c);
-    BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd window, UINT min, UINT max, UINT flags);
-    BOOL completion_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd window, UINT min, UINT max, UINT flags);
-    uint64_t handle_NtUserMessageCall(const syscall_context& c, hwnd window, UINT message, uint64_t w_param, uint64_t l_param,
-                                      uint64_t result_info, DWORD type, BOOL ansi);
-    uint64_t completion_NtUserMessageCall(const syscall_context& c, hwnd window, UINT message, uint64_t w_param, uint64_t l_param,
-                                          uint64_t result_info, DWORD type, BOOL ansi);
     BOOL handle_NtUserSetWindowPos(const syscall_context& c, hwnd hWnd, hwnd hwnd_insert_after, int x, int y, int cx, int cy, UINT flags);
     BOOL completion_NtUserSetWindowPos(const syscall_context& c, hwnd hWnd, hwnd hwnd_insert_after, int x, int y, int cx, int cy,
                                        UINT flags);
@@ -83,24 +76,6 @@ namespace sogen::test
                 return *this->emu.vcpu(0).active_thread;
             }
 
-            template <typename F>
-            decltype(auto) on_thread(emulator_thread& thread, F&& fn)
-            {
-                auto& active = this->emu.vcpu(0).active_thread;
-                const auto restore = utils::finally([&active, previous = active] { active = previous; });
-                active = &thread;
-                return std::forward<F>(fn)();
-            }
-
-            emulator_thread& move_window_to_new_thread(const hwnd window)
-            {
-                const auto id = this->thread().id + 1;
-                const auto handle =
-                    this->emu.process.threads.store(emulator_thread{this->emu.memory, this->emu.process, 0, 0, 0, 0, id, false});
-                this->emu.process.windows.get(window)->thread_id = id;
-                return *this->emu.process.threads.get(handle);
-            }
-
             hwnd create_window(const std::u16string_view class_name = k_plain_class, const uint32_t ex_style = 0,
                                const uint32_t style = WS_POPUP, const hwnd owner = 0)
             {
@@ -138,7 +113,7 @@ namespace sogen::test
             // Runs the messages a call sends, as if each window procedure returned 0 right away.
             template <typename Completion>
             void run_sent_messages(const syscall_context& call, const Completion& complete,
-                                   const std::function<void(uint32_t, hwnd)>& on_message = {}, const uint64_t callback_result = 0)
+                                   const std::function<void(uint32_t, hwnd)>& on_message = {})
             {
                 std::pair<uint32_t, hwnd> sent_message{};
                 complete_callbacks(
@@ -155,30 +130,8 @@ namespace sogen::test
                         {
                             sent_message = this->dispatched_message();
                         }
-                        return callback_result;
+                        return 0;
                     });
-            }
-
-            void service_nested_send_while_waiting(const hwnd window)
-            {
-                auto& receiver = this->thread();
-                receiver.sent_message_waits.push_back({.callback_depth = receiver.callback_stack.size()});
-                EXPECT_FALSE(receiver.is_thread_ready(this->emu));
-                receiver.pending_sent_messages.push_back({.window = window, .message = WM_APP});
-                auto send_wait = this->context();
-                syscalls::handle_NtUserMessageCall(send_wait, 0, 0, 0, 0, 0, 0, FALSE);
-                ASSERT_TRUE(send_wait.run_callback);
-                EXPECT_EQ(std::make_pair(static_cast<uint32_t>(WM_APP), window), this->dispatched_message());
-                receiver.sent_message_waits.back().result = 17;
-                const auto send_result = complete_callbacks(
-                    send_wait, uint64_t{},
-                    [&](const syscall_context& completion) {
-                        const auto result = syscalls::completion_NtUserMessageCall(completion, 0, 0, 0, 0, 0, 0, FALSE);
-                        EXPECT_FALSE(completion.run_callback);
-                        return result;
-                    },
-                    [] { return 0; });
-                EXPECT_EQ(17u, send_result);
             }
 
             DWORD min_max_style(const hwnd target)
@@ -652,162 +605,6 @@ namespace sogen::test
         EXPECT_EQ(WM_NCACTIVATE, this->activation_messages.front().message);
         EXPECT_EQ(first, this->foreground_window());
         EXPECT_EQ(first, this->thread().focus_window);
-    }
-
-    TEST_F(ShowWindowActivationTest, SwitchingForegroundThreadsTransfersFocusAndNotifiesBothApplications)
-    {
-        const auto first = this->create_window();
-        const auto second = this->create_window();
-        const auto old_thread_id = this->thread().id;
-        const auto& new_thread = this->move_window_to_new_thread(second);
-        ASSERT_TRUE(this->set_foreground_window(first));
-        ASSERT_EQ(first, this->thread().focus_window);
-
-        ASSERT_TRUE(this->set_foreground_window(second));
-
-        EXPECT_EQ(second, this->foreground_window());
-        EXPECT_EQ(0u, this->thread().active_window);
-        EXPECT_EQ(0u, this->thread().focus_window);
-        EXPECT_EQ(second, new_thread.focus_window);
-        const auto first_pwnd = this->emu.process.windows.get(first)->guest.value();
-        const std::vector<activation_message> expected{
-            {.pwnd = first_pwnd, .message = WM_NCACTIVATE, .w_param = FALSE, .l_param = 0},
-            {.pwnd = first_pwnd, .message = WM_ACTIVATE, .w_param = WA_INACTIVE, .l_param = 0},
-            {.pwnd = first_pwnd, .message = WM_ACTIVATEAPP, .w_param = FALSE, .l_param = new_thread.id},
-            {.pwnd = first_pwnd, .message = WM_KILLFOCUS, .w_param = 0, .l_param = 0}};
-        EXPECT_EQ(expected, this->activation_messages);
-
-        const auto& pending = new_thread.pending_sent_messages;
-        ASSERT_EQ(4u, pending.size());
-        EXPECT_EQ(second, pending.front().window);
-        EXPECT_EQ(WM_ACTIVATEAPP, pending.front().message);
-        EXPECT_EQ(TRUE, pending.front().w_param);
-        EXPECT_EQ(old_thread_id, pending.front().l_param);
-        EXPECT_EQ(WM_NCACTIVATE, pending[1].message);
-        EXPECT_EQ(0u, pending[1].l_param);
-        EXPECT_EQ(WM_ACTIVATE, pending[2].message);
-        EXPECT_EQ(0u, pending[2].l_param);
-        EXPECT_EQ(WM_SETFOCUS, pending[3].message);
-    }
-
-    TEST_F(ShowWindowActivationTest, NonClientDeactivationCannotVetoAnotherThreadsForeground)
-    {
-        const auto first = this->create_window();
-        const auto second = this->create_window();
-        const auto& new_thread = this->move_window_to_new_thread(second);
-        ASSERT_TRUE(this->set_foreground_window(first));
-
-        EXPECT_TRUE(this->set_foreground_window(second, false));
-        EXPECT_EQ(second, this->foreground_window());
-        EXPECT_EQ(first, this->thread().active_window);
-        EXPECT_EQ(first, this->thread().focus_window);
-        EXPECT_EQ(second, new_thread.focus_window);
-        ASSERT_EQ(1u, this->activation_messages.size());
-        EXPECT_EQ(WM_NCACTIVATE, this->activation_messages.front().message);
-        EXPECT_EQ(FALSE, this->activation_messages.front().w_param);
-        ASSERT_FALSE(new_thread.pending_sent_messages.empty());
-        EXPECT_EQ(WM_ACTIVATEAPP, new_thread.pending_sent_messages.front().message);
-    }
-
-    TEST_F(ShowWindowActivationTest, AThirdThreadCannotBypassTheOwningThreadsDeactivationVeto)
-    {
-        const auto first = this->create_window();
-        const auto second = this->create_window();
-        auto& caller = this->move_window_to_new_thread(this->create_window());
-        const auto storage = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
-        ASSERT_NE(0u, storage);
-        const emulator_object<msg> message{this->emu.memory, storage};
-
-        for (const bool allow_deactivation : {false, true})
-        {
-            SCOPED_TRACE(allow_deactivation);
-            this->emu.set_foreground_window(first);
-            ASSERT_TRUE(this->on_thread(caller, [&] { return this->set_foreground_window(second); }));
-            EXPECT_EQ(first, this->foreground_window());
-            EXPECT_EQ(first, this->thread().focus_window);
-
-            this->service_nested_send_while_waiting(first);
-            EXPECT_EQ(first, this->foreground_window());
-
-            this->thread().post_message(this->emu, {.window = first, .message = WM_USER});
-            auto call = this->context();
-            syscalls::handle_NtUserPeekMessage(call, message, 0, 0, 0, PM_REMOVE);
-            std::vector<std::pair<uint32_t, hwnd>> messages;
-            this->run_sent_messages(
-                call,
-                [&](const syscall_context& completion) {
-                    const auto result = syscalls::completion_NtUserPeekMessage(completion, message, 0, 0, 0, PM_REMOVE);
-                    if (!completion.run_callback)
-                    {
-                        EXPECT_TRUE(result);
-                    }
-                    return result;
-                },
-                [&](const uint32_t id, const hwnd window) { messages.emplace_back(id, window); }, allow_deactivation);
-            EXPECT_EQ(WM_USER, message.read().message);
-            std::vector<std::pair<uint32_t, hwnd>> expected{{WM_NCACTIVATE, first}};
-            if (allow_deactivation)
-            {
-                expected.emplace_back(WM_ACTIVATE, first);
-                expected.emplace_back(WM_NCACTIVATE, second);
-                expected.emplace_back(WM_ACTIVATE, second);
-                expected.emplace_back(WM_KILLFOCUS, first);
-                expected.emplace_back(WM_SETFOCUS, second);
-            }
-            EXPECT_EQ(expected, messages);
-            const auto foreground = allow_deactivation ? second : first;
-            EXPECT_EQ(foreground, this->foreground_window());
-            EXPECT_EQ(foreground, this->thread().active_window);
-            EXPECT_EQ(foreground, this->thread().focus_window);
-        }
-    }
-
-    TEST_F(ShowWindowActivationTest, TheIncomingThreadTakesForegroundBeforeTheOldThreadProcessesDeactivation)
-    {
-        const auto first = this->create_window();
-        const auto second = this->create_window();
-        auto& old_thread = this->thread();
-        auto& new_thread = this->move_window_to_new_thread(second);
-        const auto storage = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
-        ASSERT_NE(0u, storage);
-        const emulator_object<msg> message{this->emu.memory, storage};
-
-        for (const bool allow_deactivation : {false, true})
-        {
-            SCOPED_TRACE(allow_deactivation);
-            this->emu.set_foreground_window(first);
-            ASSERT_TRUE(this->on_thread(new_thread, [&] { return this->set_foreground_window(second); }));
-            EXPECT_EQ(second, this->foreground_window());
-            EXPECT_EQ(second, new_thread.focus_window);
-            EXPECT_EQ(first, old_thread.active_window);
-            EXPECT_EQ(first, old_thread.focus_window);
-
-            this->service_nested_send_while_waiting(first);
-            EXPECT_EQ(second, this->foreground_window());
-            EXPECT_EQ(first, old_thread.active_window);
-            EXPECT_EQ(first, old_thread.focus_window);
-
-            auto call = this->context();
-            syscalls::handle_NtUserPeekMessage(call, message, 0, 0, 0, PM_REMOVE);
-            std::vector<std::pair<uint32_t, hwnd>> messages;
-            this->run_sent_messages(
-                call,
-                [&](const syscall_context& completion) {
-                    return syscalls::completion_NtUserPeekMessage(completion, message, 0, 0, 0, PM_REMOVE);
-                },
-                [&](const uint32_t id, const hwnd window) { messages.emplace_back(id, window); }, allow_deactivation);
-            std::vector<std::pair<uint32_t, hwnd>> expected{{WM_NCACTIVATE, first}};
-            if (allow_deactivation)
-            {
-                expected.emplace_back(WM_ACTIVATE, first);
-                expected.emplace_back(WM_ACTIVATEAPP, first);
-                expected.emplace_back(WM_KILLFOCUS, first);
-            }
-            EXPECT_EQ(expected, messages);
-            EXPECT_EQ(second, this->foreground_window());
-            EXPECT_EQ(allow_deactivation ? 0 : first, old_thread.active_window);
-            EXPECT_EQ(allow_deactivation ? 0 : first, old_thread.focus_window);
-        }
     }
 
     TEST_F(ShowWindowActivationTest, ReactivatingTheForegroundThreadKeepsTheRightToTakeTheForeground)

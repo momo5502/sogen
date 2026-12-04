@@ -384,11 +384,7 @@ namespace sogen
         enum class phase : uint8_t
         {
             deactivate_window,
-            change_foreground_without_deactivating_previous,
             change_foreground,
-            finish_queued_deactivation,
-            deactivate_application,
-            clear_previous_thread_focus,
             activate_application,
             activate_frame,
             activate_window,
@@ -400,19 +396,8 @@ namespace sogen
         hwnd target{};
         hwnd previous{};
         hwnd previous_focus{};
-        uint32_t previous_thread_id{};
-        uint32_t target_thread_id{};
-        std::vector<hwnd> previous_app_windows{};
         std::vector<hwnd> app_windows{};
         phase next{};
-        bool queued_deactivation{};
-        bool queued_local_activation{};
-
-        bool awaiting_foreground_change() const
-        {
-            return this->next == phase::deactivate_window || this->next == phase::change_foreground ||
-                   this->next == phase::change_foreground_without_deactivating_previous;
-        }
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -420,13 +405,8 @@ namespace sogen
             buffer.write(this->target);
             buffer.write(this->previous);
             buffer.write(this->previous_focus);
-            buffer.write(this->previous_thread_id);
-            buffer.write(this->target_thread_id);
-            buffer.write(this->previous_app_windows);
             buffer.write(this->app_windows);
             buffer.write(this->next);
-            buffer.write(this->queued_deactivation);
-            buffer.write(this->queued_local_activation);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -434,13 +414,8 @@ namespace sogen
             buffer.read(this->target);
             buffer.read(this->previous);
             buffer.read(this->previous_focus);
-            buffer.read(this->previous_thread_id);
-            buffer.read(this->target_thread_id);
-            buffer.read(this->previous_app_windows);
             buffer.read(this->app_windows);
             buffer.read(this->next);
-            buffer.read(this->queued_deactivation);
-            buffer.read(this->queued_local_activation);
         }
     };
 
@@ -490,7 +465,6 @@ namespace sogen
     {
         get_message_hook,
         sent_message,
-        foreground_activation,
     };
 
     struct message_retrieval_state : completion_state
@@ -498,21 +472,17 @@ namespace sogen
         message_retrieval_callback callback{};
         msg message{};
 
-        std::optional<foreground_activation_state> activation{};
-
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
             buffer.write(this->callback);
             buffer.write(this->message);
-            buffer.write_optional(this->activation);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
             buffer.read(this->callback);
             buffer.read(this->message);
-            buffer.read_optional(this->activation);
         }
     };
 

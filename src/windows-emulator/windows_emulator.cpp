@@ -2319,7 +2319,7 @@ namespace sogen
                                 keyboard ? keyboard->target : hwnd{});
     }
 
-    void windows_emulator::set_foreground_window(const hwnd window, const foreground_update mode)
+    void windows_emulator::set_foreground_window(const hwnd window, const bool update_focus)
     {
         const auto previous = this->process.foreground_window;
         if (previous == window)
@@ -2339,8 +2339,7 @@ namespace sogen
             this->process.cursor_clip.reset();
         }
 
-        const bool update_focus = mode == foreground_update::immediate;
-        if (previous_window && mode != foreground_update::defer_previous_deactivation)
+        if (previous_window)
         {
             if (auto* owner = get_thread_by_id(this->process, previous_window->thread_id); owner && owner->active_window == previous)
             {

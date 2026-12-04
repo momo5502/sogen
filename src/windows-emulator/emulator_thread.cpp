@@ -1030,9 +1030,9 @@ namespace sogen
         this->message_wait_return_register = abi.return_value(emu);
     }
 
-    // GetMessage dispatches pending sent messages and foreground activation events before retrieving a queued message,
-    // and a WH_GETMESSAGE hook sees the queued message before GetMessage returns it. Both cases require a waiting
-    // GetMessage to run again instead of being completed by the scheduler.
+    // GetMessage dispatches pending sent messages before retrieving a queued message, and a WH_GETMESSAGE hook sees
+    // the queued message before GetMessage returns it. Both cases require a waiting GetMessage to run again instead
+    // of being completed by the scheduler.
     bool emulator_thread::needs_message_wait_restart(windows_emulator& win_emu)
     {
         if (!this->await_msg)
@@ -1040,7 +1040,7 @@ namespace sogen
             return false;
         }
 
-        if (!this->pending_sent_messages.empty() || !this->pending_foreground_activations.empty())
+        if (!this->pending_sent_messages.empty())
         {
             return true;
         }
@@ -1480,9 +1480,6 @@ namespace sogen
         this->last_raw_input_.reset();
     }
 
-    // Activating a window moves the keyboard focus to it; losing activation takes the focus away.
-    // Callers that deliver activation and focus messages in separate phases pass update_focus=false so the active
-    // window can change while keyboard focus stays on the previous window until the focus phase.
     void emulator_thread::set_active_window(const hwnd window, const bool update_focus)
     {
         this->active_window = window;
