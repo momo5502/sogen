@@ -245,6 +245,11 @@ namespace sogen
         return result;
     }
 
+    namespace
+    {
+        size_t breakpoint_length(const memory_manager& memory, uint64_t address, bool is_32bit);
+    }
+
     bool dispatch_debug_exception(windows_emulator& win_emu, CONTEXT64& ctx, EMU_EXCEPTION_RECORD<EmulatorTraits<Emu64>>& record)
     {
         std::array<uint8_t, 2> ins = {0};
@@ -332,9 +337,18 @@ namespace sogen
         record.NumberParameters = 0;
 
         bool is_debug_exception = false;
+        std::optional<uint64_t> trapped_rip{};
         if (status == STATUS_BREAKPOINT)
         {
             is_debug_exception = dispatch_debug_exception(win_emu, ctx, record);
+            const auto length =
+                is_debug_exception ? 0 : breakpoint_length(win_emu.memory, ctx.Rip, ctx.SegCs == cpu_context::wow64_code_selector);
+            if (length != 0)
+            {
+                // KiBreakpointTrap: the trapped RIP less one, a prefixed int3's or an int 3's last byte.
+                trapped_rip = ctx.Rip + length;
+                ctx.Rip = *trapped_rip - 1;
+            }
         }
 
         if (!is_debug_exception)
@@ -356,24 +370,8 @@ namespace sogen
 
         if (win_emu.debugger().is_attached())
         {
-            // A debugger sees a breakpoint with RIP past the int3, so continuing it moves on; the guest's handlers see
-            // RIP on the int3.
-            uint64_t debugger_ip = ctx.Rip;
-            if (status == STATUS_BREAKPOINT && !is_debug_exception)
-            {
-                std::array<uint8_t, 2> instruction{};
-                if (win_emu.memory.try_read_memory(ctx.Rip, instruction.data(), instruction.size()))
-                {
-                    if (instruction[0] == 0xCC)
-                    {
-                        debugger_ip += 1;
-                    }
-                    else if (instruction[0] == 0xCD && instruction[1] == 0x03)
-                    {
-                        debugger_ip += 2;
-                    }
-                }
-            }
+            // A debugger sees a breakpoint with the RIP it trapped with, past the int3, so continuing it moves on.
+            const auto debugger_ip = trapped_rip.value_or(ctx.Rip);
 
             // Like KiDispatchException, a breakpoint or single step in WoW64's 32-bit code reaches the debugger as its
             // WX86 variant, which a 32-bit debugger's WoW64 layer turns back into the plain one.
@@ -814,6 +812,41 @@ namespace sogen
 
             return instruction;
         }
+
+        bool is_prefix(const uint8_t value, const bool is_32bit)
+        {
+            const auto is_rex = !is_32bit && (value & rex_prefix_mask) == rex_prefix;
+            return is_rex || find_instruction_prefix(value);
+        }
+
+        constexpr uint8_t opcode_int3 = 0xCC;
+        constexpr uint8_t opcode_int = 0xCD;
+        constexpr uint8_t breakpoint_vector = 3;
+        constexpr size_t max_instruction_length = 15;
+
+        size_t breakpoint_length(const memory_manager& memory, const uint64_t address, const bool is_32bit)
+        {
+            uint8_t value{};
+            for (size_t offset = 0; offset < max_instruction_length && memory.try_read_memory(address + offset, &value, 1); ++offset)
+            {
+                if (is_prefix(value, is_32bit))
+                {
+                    continue;
+                }
+
+                if (value == opcode_int3)
+                {
+                    return offset + 1;
+                }
+
+                uint8_t vector{};
+                const auto is_int_3 =
+                    value == opcode_int && memory.try_read_memory(address + offset + 1, &vector, 1) && vector == breakpoint_vector;
+                return is_int_3 ? offset + 2 : 0;
+            }
+
+            return 0;
+        }
     }
 
     // A Jcc or a LOOP leaves the flags as they were, and a LOOP has counted RCX down.
@@ -824,8 +857,7 @@ namespace sogen
         for (; offset < instruction.size(); ++offset)
         {
             const auto value = instruction[offset];
-            const auto is_rex = !is_32bit && (value & rex_prefix_mask) == rex_prefix;
-            if (!is_rex && !find_instruction_prefix(value))
+            if (!is_prefix(value, is_32bit))
             {
                 break;
             }
@@ -952,6 +984,12 @@ namespace sogen
 
     void dispatch_breakpoint(windows_emulator& win_emu, vcpu_context& vcpu)
     {
+        if (dynamic_cast<x86_64_cpu*>(&vcpu.cpu))
+        {
+            dispatch_exception(win_emu, vcpu, STATUS_BREAKPOINT, {BREAKPOINT_BREAK});
+            return;
+        }
+
         dispatch_exception(win_emu, vcpu, STATUS_BREAKPOINT, {});
     }
 
