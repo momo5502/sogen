@@ -123,6 +123,7 @@ namespace sogen
         window_show_data show_data{};
         int requested_width{};
         int requested_height{};
+        std::optional<uint8_t> show_command{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -139,6 +140,7 @@ namespace sogen
             this->show_data.serialize(buffer);
             buffer.write(this->requested_width);
             buffer.write(this->requested_height);
+            buffer.write_optional(this->show_command);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -155,6 +157,7 @@ namespace sogen
             this->show_data.deserialize(buffer);
             buffer.read(this->requested_width);
             buffer.read(this->requested_height);
+            buffer.read_optional(this->show_command);
         }
     };
 
