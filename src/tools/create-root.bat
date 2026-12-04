@@ -110,6 +110,7 @@ CALL :collect dciman32.dll
 CALL :collect ddraw.dll
 CALL :collect devenum.dll
 CALL :collect devobj.dll
+CALL :collect devrtl.dll
 CALL :collect dhcpcsvc.dll
 CALL :collect dhcpcsvc6.dll
 CALL :collect diagnosticdatasettings.dll
@@ -117,6 +118,7 @@ CALL :collect dinput.dll
 CALL :collect dinput8.dll
 CALL :collect dnsapi.dll
 CALL :collect dpapi.dll
+CALL :collect drvstore.dll
 CALL :collect dsound.dll
 CALL :collect dsparse.dll
 CALL :collect dwmapi.dll
@@ -217,10 +219,12 @@ CALL :collect rstrtmgr.dll
 CALL :collect rsaenh.dll
 CALL :collect samcli.dll
 CALL :collect samlib.dll
+CALL :collect scecli.dll
 CALL :collect schannel.dll
 CALL :collect sechost.dll
 CALL :collect secur32.dll
 CALL :collect sensapi.dll
+CALL :collect servicingcommon.dll
 CALL :collect setupapi.dll
 CALL :collect shcore.dll
 CALL :collect shell32.dll
@@ -229,6 +233,8 @@ CALL :collect_file "%WINDIR%\SysWOW64\en-US", shell32.dll.mui, %EMU_SYSDIR_WOW64
 CALL :collect shfolder.dll
 CALL :collect shlwapi.dll
 CALL :collect slwga.dll
+CALL :collect spfileq.dll
+CALL :collect spinf.dll
 CALL :collect sppc.dll
 CALL :collect srvcli.dll
 CALL :collect sspicli.dll
