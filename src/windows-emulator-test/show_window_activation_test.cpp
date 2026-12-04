@@ -1,6 +1,7 @@
 #include "std_include.hpp"
 
 #include <user_callback_dispatch.hpp>
+#include <window_hooks.hpp>
 
 namespace sogen::syscalls
 {
@@ -17,6 +18,10 @@ namespace sogen::syscalls
                                                 int x, int y, int width, int height, UINT flags, uint32_t band, BOOL use_band);
     BOOL handle_NtUserEndDeferWindowPosEx(const syscall_context& c, uint64_t batch_handle, BOOL async);
     BOOL completion_NtUserEndDeferWindowPosEx(const syscall_context& c, uint64_t batch_handle, BOOL async);
+    BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
+                                  UINT msg_filter_max, UINT remove_message);
+    BOOL handle_NtUserGetMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
+                                 UINT msg_filter_max);
 }
 
 namespace sogen::test
@@ -25,6 +30,7 @@ namespace sogen::test
     {
         constexpr std::u16string_view k_plain_class = u"ShowWindowActivationTestClass";
         constexpr std::u16string_view k_save_bits_class = u"ShowWindowActivationTestSaveBitsClass";
+        constexpr UINT k_wm_app = 0x8000;
 
         struct dword_callback_args
         {
@@ -97,7 +103,6 @@ namespace sogen::test
                 return {args.msg, 0};
             }
 
-            // Runs the messages a call sends, as if each window procedure returned 0 right away.
             template <typename Completion>
             void run_sent_messages(const syscall_context& call, const Completion& complete,
                                    const std::function<void(uint32_t, hwnd)>& on_message = {})
@@ -119,6 +124,7 @@ namespace sogen::test
                     auto completion = this->context();
                     completion.is_callback_completion = true;
                     completion.current_completion_state = frame.state.get();
+                    completion.previous_callback_result.value = default_window_procedure_result(message);
                     (void)complete(completion);
                     callback_pending = completion.run_callback;
                 }
@@ -196,6 +202,26 @@ namespace sogen::test
             void click(const hwnd target)
             {
                 this->emu.handle_ui_event({.window = target, .message = WM_LBUTTONDOWN, .wParam = MK_LBUTTON});
+            }
+
+            void activate_from_host(const hwnd target)
+            {
+                this->emu.handle_ui_event({.window = target, .message = WM_ACTIVATE, .wParam = WA_ACTIVE});
+            }
+
+            void read_message()
+            {
+                const emulator_object<msg> message{this->emu.memory,
+                                                   this->emu.memory.allocate_memory(0x1000, memory_permission::read_write)};
+                (void)syscalls::handle_NtUserPeekMessage(this->context(), message, 0, 0, 0, PM_REMOVE);
+            }
+
+            void wait_for_message(const UINT filter_min, const UINT filter_max)
+            {
+                const emulator_object<msg> message{this->emu.memory,
+                                                   this->emu.memory.allocate_memory(0x1000, memory_permission::read_write)};
+                this->emu.synchronize(
+                    [&] { (void)syscalls::handle_NtUserGetMessage(this->context(), message, 0, filter_min, filter_max); });
             }
 
             BOOL set_foreground_window(const hwnd target)
@@ -489,6 +515,7 @@ namespace sogen::test
         const auto next = this->create_window();
         this->show_window(clicked, SW_SHOWNA);
         this->click(clicked);
+        this->read_message();
         EXPECT_EQ(clicked, this->foreground_window());
         this->activate_another_application(clicked);
 
@@ -720,5 +747,69 @@ namespace sogen::test
 
         this->show_window(next, SW_SHOW);
         EXPECT_EQ(next, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, TheHostActivatesAWindowWhenItsThreadNextReadsItsMessages)
+    {
+        for (const auto& [message, w_param] :
+             {std::pair<uint32_t, uint64_t>{WM_ACTIVATE, WA_ACTIVE}, std::pair<uint32_t, uint64_t>{WM_SETFOCUS, 0},
+              std::pair<uint32_t, uint64_t>{WM_LBUTTONDOWN, MK_LBUTTON}})
+        {
+            const auto window = this->create_window();
+            this->show_window(window, SW_SHOWNA);
+
+            this->emu.handle_ui_event({.window = window, .message = message, .wParam = w_param});
+            EXPECT_NE(window, this->thread().active_window) << message;
+            EXPECT_NE(window, this->foreground_window()) << message;
+
+            this->read_message();
+            EXPECT_EQ(window, this->thread().active_window) << message;
+            EXPECT_EQ(window, this->foreground_window()) << message;
+            this->activate_another_application(window);
+        }
+    }
+
+    TEST_F(ShowWindowActivationTest, AWindowTheThreadActivatesBeforeReadingItsMessagesTakesThePlaceOfTheHostsActivation)
+    {
+        const auto first = this->create_window();
+        const auto activated_by_host = this->create_window();
+        const auto shown = this->create_window();
+        this->show_window(first, SW_SHOW);
+        this->activate_another_application(first);
+        this->show_window(activated_by_host, SW_SHOWNA);
+
+        this->activate_from_host(activated_by_host);
+        this->show_window(shown, SW_SHOW);
+        this->read_message();
+
+        EXPECT_EQ(shown, this->thread().active_window);
+        EXPECT_EQ(shown, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, AHostActivationTheHostTakesBackBeforeTheThreadReadsItsMessagesActivatesNothing)
+    {
+        const auto window = this->create_window();
+        this->show_window(window, SW_SHOWNA);
+
+        this->activate_from_host(window);
+        this->activate_another_application(window);
+        this->read_message();
+
+        EXPECT_EQ(0u, this->thread().active_window);
+        EXPECT_NE(window, this->foreground_window());
+    }
+
+    TEST_F(ShowWindowActivationTest, AHookedGetMessageWaitingOutsideItsFilterStillTakesTheHostsActivation)
+    {
+        const auto window = this->create_window();
+        this->show_window(window, SW_SHOWNA);
+        this->thread().thread_hooks.push_back(user_thread_hook{.handle = 1, .id = k_wh_getmessage});
+        this->wait_for_message(k_wm_app, k_wm_app);
+
+        this->activate_from_host(window);
+
+        EXPECT_FALSE(this->emu.synchronize([&] { return this->thread().is_thread_ready(this->emu); }));
+        EXPECT_EQ(window, this->thread().active_window);
+        EXPECT_EQ(window, this->foreground_window());
     }
 }

@@ -507,6 +507,7 @@ namespace sogen
         void apply_cursor_capture();
         void apply_cursor_shape();
         void set_foreground_window(hwnd window);
+        void apply_input_activation(emulator_thread& thread);
 
         // The highest address the process's own code can reach: 32-bit code only reaches the low 2GB unless the
         // executable is large-address aware.
@@ -864,6 +865,7 @@ namespace sogen
         bool save_dispatching_thread(vcpu_context* vcpu);
         void reload_dispatching_thread(vcpu_context& vcpu) const;
         void deliver_ui_event(const ui_event& event);
+        void cancel_input_activations();
         void resize_window_from_host(hwnd window_handle, bool maximized, int32_t client_width, int32_t client_height);
         void move_window_from_host(hwnd window_handle, int32_t x, int32_t y);
 
