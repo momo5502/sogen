@@ -1283,6 +1283,8 @@ namespace sogen
         buffer.write(this->registry_display_width);
         buffer.write(this->registry_display_height);
         buffer.write(this->events);
+        buffer.write(this->dxgk_shared_objects);
+        buffer.write(this->composition_surfaces);
         buffer.write(this->files);
         buffer.write_map(this->file_locks);
         buffer.write(this->sections);
@@ -1426,6 +1428,8 @@ namespace sogen
         buffer.read(this->registry_display_width);
         buffer.read(this->registry_display_height);
         buffer.read(this->events);
+        buffer.read(this->dxgk_shared_objects);
+        buffer.read(this->composition_surfaces);
         buffer.read(this->files);
         buffer.read_map(this->file_locks);
         buffer.read(this->sections);
@@ -1707,6 +1711,10 @@ namespace sogen
             return &threads;
         case handle_types::event:
             return &events;
+        case handle_types::dxgk_shared_object:
+            return &dxgk_shared_objects;
+        case handle_types::composition_surface:
+            return &composition_surfaces;
         case handle_types::file:
             return &files;
         case handle_types::device:
@@ -1846,7 +1854,8 @@ namespace sogen
         }
 
         return thread_handles + this->processes.handle_count() + this->managed_threads.handle_count() + this->debug_objects.handle_count() +
-               this->events.handle_count() + this->files.handle_count() + this->devices.handle_count() + this->semaphores.handle_count() +
+               this->events.handle_count() + this->dxgk_shared_objects.handle_count() + this->composition_surfaces.handle_count() +
+               this->files.handle_count() + this->devices.handle_count() + this->semaphores.handle_count() +
                this->io_completions.handle_count() + this->wait_completion_packets.handle_count() + this->worker_factories.handle_count() +
                this->jobs.handle_count() + this->thread_state_changes.handle_count() + this->registry_keys.handle_count() +
                this->mutants.handle_count() + this->timers.handle_count() + this->desktops.handle_count() +

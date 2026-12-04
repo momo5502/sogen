@@ -5,6 +5,16 @@ namespace sogen::test
     class page_memory final : public memory_interface
     {
       public:
+        explicit page_memory(const uint64_t guest_address_end = std::numeric_limits<uint64_t>::max())
+            : guest_address_end_(guest_address_end)
+        {
+        }
+
+        uint64_t guest_address_end() const override
+        {
+            return this->guest_address_end_;
+        }
+
         void read_memory(const uint64_t address, void* data, const size_t size) const override
         {
             if (!this->try_read_memory(address, data, size))
@@ -95,5 +105,6 @@ namespace sogen::test
         }
 
         std::map<uint64_t, std::array<std::byte, page_size>> pages_{};
+        uint64_t guest_address_end_{};
     };
 }

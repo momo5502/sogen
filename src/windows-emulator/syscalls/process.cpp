@@ -736,7 +736,7 @@ namespace sogen
                 const emulator_object<PROCESS_MITIGATION_POLICY> policy_obj{c.emu, process_information};
                 const auto policy = policy_obj.read();
 
-                if (policy != ProcessDynamicCodePolicy && policy != ProcessChildProcessPolicy)
+                if (policy != ProcessDynamicCodePolicy && policy != ProcessChildProcessPolicy && policy != ProcessUserShadowStackPolicy)
                 {
                     return STATUS_NOT_SUPPORTED;
                 }

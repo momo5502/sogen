@@ -419,7 +419,8 @@ namespace sogen
 
         void perform_context_switch_work(windows_emulator& win_emu, vcpu_context& vcpu)
         {
-            win_emu.apply_pending_guest_event_signals();
+            win_emu.apply_pending_guest_completions();
+            win_emu.process.dxgk.advance(win_emu);
 
             auto& threads = win_emu.process.threads;
             auto& terminated = win_emu.process.terminated_thread_count;
@@ -3060,7 +3061,7 @@ namespace sogen
     void windows_emulator::request_guest_event_signal(const handle event_handle, const uint32_t maximum_pending)
     {
         {
-            const std::lock_guard lock{this->pending_event_signals_mutex_};
+            const std::lock_guard lock{this->guest_completion_mutex_};
             auto& pending = this->pending_event_signals_[event_handle.bits];
             pending = std::min(pending + 1, maximum_pending);
         }
@@ -3072,7 +3073,7 @@ namespace sogen
     {
         this->kernel_lock_.assert_held();
 
-        const std::lock_guard lock{this->pending_event_signals_mutex_};
+        const std::lock_guard lock{this->guest_completion_mutex_};
 
         for (auto it = this->pending_event_signals_.begin(); it != this->pending_event_signals_.end();)
         {
@@ -3093,6 +3094,61 @@ namespace sogen
             }
 
             ++it;
+        }
+    }
+
+    std::function<void()> windows_emulator::defer_guest_completion(std::function<void(process_context&)> apply)
+    {
+        const std::lock_guard lock{this->guest_completion_mutex_};
+        const auto id = ++this->next_guest_completion_;
+        auto completion = [this, id] { this->finish_guest_completion(id); };
+        std::function<void()> notify = completion;
+        this->guest_completions_.emplace(id, guest_completion{.apply = std::move(apply)});
+        return notify;
+    }
+
+    void windows_emulator::finish_guest_completion(const uint64_t id)
+    {
+        {
+            const std::lock_guard lock{this->guest_completion_mutex_};
+            const auto it = this->guest_completions_.find(id);
+            if (it == this->guest_completions_.end() || it->second.ready)
+            {
+                return;
+            }
+            it->second.ready = true;
+        }
+        this->credit_idle_wakeup();
+    }
+
+    void windows_emulator::apply_pending_guest_completions()
+    {
+        this->kernel_lock_.assert_held();
+        this->apply_pending_guest_event_signals();
+        this->apply_guest_completions(false);
+    }
+
+    void windows_emulator::apply_guest_completions(const bool finish_all)
+    {
+        std::vector<std::function<void(process_context&)>> ready;
+        {
+            const std::lock_guard lock{this->guest_completion_mutex_};
+            for (auto it = this->guest_completions_.begin(); it != this->guest_completions_.end();)
+            {
+                if (finish_all || it->second.ready)
+                {
+                    ready.push_back(std::move(it->second.apply));
+                    it = this->guest_completions_.erase(it);
+                }
+                else
+                {
+                    ++it;
+                }
+            }
+        }
+        for (auto& apply : ready)
+        {
+            apply(this->process);
         }
     }
 
@@ -3167,6 +3223,7 @@ namespace sogen
             }
         }
 
+        this->process.dxgk.notify_event_signal(this->process, e);
         this->wake_idle_vcpu();
         return signal.was_signaled;
     }
@@ -3279,6 +3336,7 @@ namespace sogen
     void windows_emulator::prepare_serialization()
     {
         this->ensure_serialization_support();
+        this->apply_guest_completions(true);
         for (auto& device : this->process.devices | std::views::values)
         {
             device.prepare_serialization(*this);
@@ -3406,6 +3464,7 @@ namespace sogen
         this->version.deserialize(buffer);
         this->registry.deserialize_runtime_state(buffer);
 
+        this->apply_guest_completions(true);
         this->process.prepare_for_state_restore(*this);
         this->memory.unmap_all_memory();
         this->clear_section_first_execution_hooks();
@@ -3611,6 +3670,7 @@ namespace sogen
         this->version.deserialize(buffer);
         this->registry.deserialize_runtime_state(buffer);
 
+        this->apply_guest_completions(true);
         this->process.prepare_for_state_restore(*this);
         this->memory.unmap_all_memory();
         this->clear_section_first_execution_hooks();
