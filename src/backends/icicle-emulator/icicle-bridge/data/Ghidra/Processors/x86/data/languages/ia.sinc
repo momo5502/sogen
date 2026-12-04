@@ -4536,14 +4536,24 @@ macro _fxsave(Mem) {
 # not saved in the same spacing as the actual processor
   *:2  (Mem)      = FPUControlWord;
   *:2  (Mem +  2) = FPUStatusWord;
-  *:2  (Mem +  4) = FPUTagWord; #The real implementation saves an 'abridged' tag word, but that is a non-trivial operation
+  local abridgedTag:1 =
+      zext((FPUTagWord & 0x0003) != 0x0003)
+    | (zext((FPUTagWord & 0x000c) != 0x000c) << 1)
+    | (zext((FPUTagWord & 0x0030) != 0x0030) << 2)
+    | (zext((FPUTagWord & 0x00c0) != 0x00c0) << 3)
+    | (zext((FPUTagWord & 0x0300) != 0x0300) << 4)
+    | (zext((FPUTagWord & 0x0c00) != 0x0c00) << 5)
+    | (zext((FPUTagWord & 0x3000) != 0x3000) << 6)
+    | (zext((FPUTagWord & 0xc000) != 0xc000) << 7);
+  *:1  (Mem +  4) = abridgedTag;
+  *:1  (Mem +  5) = 0;
   *:2  (Mem +  6) = FPULastInstructionOpcode;
   *:4  (Mem +  8) = FPUInstructionPointer;
   *:2  (Mem + 12) = FPUPointerSelector;
   *:4  (Mem + 16) = FPUDataPointer;
   *:2  (Mem + 20) = FPUDataSelector;
   *:4  (Mem + 24) = MXCSR;
-  # MXCSR_MASK not modeled, since it is processor specific, set to 0.
+  *:4  (Mem + 28) = 0x0000ffff;
 
 # saved the FPU ST registers to the ST/MM area of the structure,
   *:10 (Mem +  32) = ST0;
@@ -4579,17 +4589,20 @@ define pcodeop _fxsave;
 @endif
 
 @ifdef ICICLE
+# FXRSTOR rebuilds the full tag of each register in use from its restored contents (zero, special or valid). The
+# Icicle bridge classifies them as it does for a written tag word.
+define pcodeop x87_restored_tag_word;
+
 macro _fxrstor(Mem) {
 FPUControlWord           = *:2  (Mem);
   FPUStatusWord            = *:2  (Mem +  2);
-  FPUTagWord               = *:2  (Mem +  4); #The real implementation saves an 'abridged' tag word, but that is a non-trivial operation
+  local abridgedTag:1 = *:1 (Mem + 4);
   FPULastInstructionOpcode = *:2  (Mem +  6);
   FPUInstructionPointer    = *:4  (Mem +  8);
   FPUPointerSelector       = *:2  (Mem + 12);
   FPUDataPointer           = *:4  (Mem + 16);
   FPUDataSelector          = *:2  (Mem + 20);
   MXCSR                    = *:4  (Mem + 24);
-  # MXCSR_MASK not modeled, since it is processor specific, set to 0.
 
 # saved the FPU ST registers to the ST/MM area of the structure,
   ST0 = *:10 (Mem +  32);
@@ -4600,6 +4613,7 @@ FPUControlWord           = *:2  (Mem);
   ST5 = *:10 (Mem + 112);
   ST6 = *:10 (Mem + 128);
   ST7 = *:10 (Mem + 144);
+  FPUTagWord = x87_restored_tag_word(abridgedTag);
 
 
   XMM0 = *:16 (Mem + 160);

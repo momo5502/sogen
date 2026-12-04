@@ -15,7 +15,13 @@ fn create_x64_vm() -> icicle_vm::Vm {
     cpu_config.optimize_instructions = true;
     cpu_config.optimize_block = false;
 
-    return icicle_vm::build(&cpu_config).unwrap();
+    let mut vm = icicle_vm::build(&cpu_config).unwrap();
+
+    if let Some(id) = vm.cpu.arch.sleigh.get_userop("x87_restored_tag_word") {
+        vm.cpu.set_helper(id, x87_restored_tag_word);
+    }
+
+    vm
 }
 
 const FOREIGN_READ: u8 = 1 << 0;
@@ -74,6 +80,42 @@ fn x87_full_tag_of(value: &[u8; 10]) -> u16 {
     }
 
     return X87_FULL_TAG_VALID;
+}
+
+// FSAVE's form of an abridged tag word, from the registers. The abridged form is in physical register order, so
+// physical register i is classified from ST((i - TOP) mod 8).
+fn x87_full_tag_from_registers(
+    cpu: &mut icicle_cpu::Cpu,
+    status: pcode::VarNode,
+    stack: &[pcode::VarNode; 8],
+    abridged: u16,
+) -> u16 {
+    let top = (cpu.read_reg(status) as u16 >> X87_STATUS_TOP_SHIFT) % X87_REGISTER_COUNT;
+
+    let mut full = 0;
+    for i in 0..X87_REGISTER_COUNT {
+        let mut tag = X87_FULL_TAG_EMPTY;
+        if abridged & (1 << i) != 0 {
+            let stack_index = (i + X87_REGISTER_COUNT - top) % X87_REGISTER_COUNT;
+            let value: [u8; 32] = cpu
+                .read_dynamic(pcode::Value::Var(stack[usize::from(stack_index)]))
+                .zxt();
+            tag = x87_full_tag_of(value[..10].try_into().unwrap());
+        }
+
+        full |= tag << (i * X87_FULL_TAG_BITS);
+    }
+
+    return full;
+}
+
+fn x87_restored_tag_word(cpu: &mut icicle_cpu::Cpu, dst: pcode::VarNode, args: [pcode::Value; 2]) {
+    let abridged: u8 = cpu.read(args[0]);
+    let node = |name: &str| cpu.arch.sleigh.get_reg(name).unwrap().get_raw_var();
+    let status = node("FPUStatusWord");
+    let stack = ["ST0", "ST1", "ST2", "ST3", "ST4", "ST5", "ST6", "ST7"].map(node);
+    let full = x87_full_tag_from_registers(cpu, status, &stack, u16::from(abridged));
+    cpu.write_var(dst, full);
 }
 
 #[repr(C)]
@@ -914,30 +956,10 @@ impl IcicleEmulator {
         return self.write_generic_register(registers::X86Register::Fptag, &full.to_ne_bytes());
     }
 
-    // FSAVE's form of an abridged tag word, from the registers. The abridged form is in physical register order, so
-    // physical register i is classified from ST((i - TOP) mod 8).
     fn x87_full_tag(&mut self, abridged: u16) -> u16 {
-        let mut status = [0u8; 2];
-        self.read_generic_register(registers::X86Register::Fpsw, &mut status);
-        let top = (u16::from_ne_bytes(status) >> X87_STATUS_TOP_SHIFT) % X87_REGISTER_COUNT;
-
-        let mut full = 0;
-        for i in 0..X87_REGISTER_COUNT {
-            let mut tag = X87_FULL_TAG_EMPTY;
-            if abridged & (1 << i) != 0 {
-                let mut stack_register = [0u8; 10];
-                let stack_index = (i + X87_REGISTER_COUNT - top) % X87_REGISTER_COUNT;
-                self.read_generic_register(
-                    X87_STACK[usize::from(stack_index)],
-                    &mut stack_register,
-                );
-                tag = x87_full_tag_of(&stack_register);
-            }
-
-            full |= tag << (i * X87_FULL_TAG_BITS);
-        }
-
-        return full;
+        let status = self.reg.get_node(registers::X86Register::Fpsw);
+        let stack = X87_STACK.map(|reg| self.reg.get_node(reg));
+        return x87_full_tag_from_registers(&mut self.vm.cpu, status, &stack, abridged);
     }
 
     pub fn read_register(&mut self, reg: registers::X86Register, data: &mut [u8]) -> usize {
