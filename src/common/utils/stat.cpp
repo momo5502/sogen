@@ -3,8 +3,8 @@
 #include "stat.hpp"
 #include "time.hpp"
 
-#if defined(_WIN32) && !defined(__MINGW64__)
-#include <corecrt_io.h>
+#ifdef _WIN32
+#include <io.h>
 #include <windows.h>
 #else
 #include <unistd.h>
@@ -24,7 +24,7 @@ namespace sogen
         return {.QuadPart = (timespec.tv_sec * HUNDRED_NANOSECONDS_IN_ONE_SECOND) + (timespec.tv_nsec / 100) + WINDOWS_EPOCH_DIFFERENCE};
     }
 
-#if defined(_WIN32) && !defined(__MINGW64__)
+#ifdef _WIN32
 
     static timespec convert_filetime_to_timespec(const FILETIME windows_time)
     {
@@ -48,7 +48,7 @@ namespace sogen
             return false;
         }
 
-        stat->st_dev = 0;
+        stat->st_dev = file_info.dwVolumeSerialNumber;
         stat->st_rdev = 0;
         stat->st_uid = 0;
         stat->st_gid = 0;
@@ -105,18 +105,9 @@ namespace sogen
 
 #else
 
-#if defined(__MINGW64__)
-
-    static constexpr timespec time64_to_timespec(int64_t time64)
-    {
-        return {.tv_sec = time64, .tv_nsec = 0};
-    }
-
-#endif
-
     static void set_stat(struct compat_stat* dst, const struct stat* src)
     {
-        dst->st_dev = 0;
+        dst->st_dev = static_cast<uint32_t>(src->st_dev);
         dst->st_rdev = 0;
         dst->st_uid = 0;
         dst->st_gid = 0;
@@ -130,10 +121,6 @@ namespace sogen
         dst->st_atimespec = src->st_atimespec;
         dst->st_mtimespec = src->st_mtimespec;
         dst->st_ctimespec = src->st_ctimespec;
-#elif defined(__MINGW64__)
-        dst->st_atimespec = time64_to_timespec(src->st_atime);
-        dst->st_mtimespec = time64_to_timespec(src->st_mtime);
-        dst->st_ctimespec = time64_to_timespec(src->st_ctime);
 #else
         dst->st_atimespec = src->st_atim;
         dst->st_mtimespec = src->st_mtim;

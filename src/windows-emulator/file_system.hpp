@@ -29,6 +29,26 @@ namespace sogen
         }
     };
 
+    struct file_identity
+    {
+        std::u16string mount{};
+        file_number number{};
+
+        auto operator<=>(const file_identity&) const = default;
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->mount);
+            buffer.write(this->number);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->mount);
+            buffer.read(this->number);
+        }
+    };
+
     class file_system
     {
       public:
@@ -43,6 +63,7 @@ namespace sogen
         uint8_t drive_type(char drive) const;
 
         std::optional<struct compat_stat> stat(const windows_path& path) const;
+        std::optional<file_identity> get_file_identity(const windows_path& path, i_file& file) const;
         std::vector<directory_entry> list_directory(const windows_path& path) const;
         std::vector<std::u16string> list_directory_names(const windows_path& path) const;
         bool is_writable(const windows_path& path) const;

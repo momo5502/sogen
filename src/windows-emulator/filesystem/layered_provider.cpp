@@ -1,6 +1,7 @@
 #include "layered_provider.hpp"
 #include "host_directory_provider.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <cstdio>
 #include <filesystem>
@@ -37,6 +38,30 @@ namespace sogen
         bool is_directory(const struct compat_stat& file_stat)
         {
             return (file_stat.st_mode & S_IFMT) == S_IFDIR;
+        }
+
+        std::string to_record(const file_number& number)
+        {
+            return std::to_string(number.device) + '\t' + std::to_string(number.index);
+        }
+
+        template <size_t Count>
+        std::optional<std::array<uint64_t, Count>> read_record_numbers(std::string_view record)
+        {
+            std::array<uint64_t, Count> numbers{};
+            for (auto& number : numbers)
+            {
+                const auto field = record.substr(0, record.find('\t'));
+                const auto [rest, error] = std::from_chars(field.data(), field.data() + field.size(), number);
+                if (error != std::errc{} || rest != field.data() + field.size())
+                {
+                    return std::nullopt;
+                }
+
+                record.remove_prefix(std::min(field.size() + 1, record.size()));
+            }
+
+            return numbers;
         }
 
         bool same_filesystem(const std::filesystem::path& first, const std::filesystem::path& second)
@@ -181,6 +206,7 @@ namespace sogen
         this->hidden_.clear();
         this->opaque_.clear();
         this->generations_.clear();
+        this->lower_numbers_.clear();
 
         if (journal_status.type() != std::filesystem::file_type::regular)
         {
@@ -273,17 +299,31 @@ namespace sogen
                 continue;
             }
 
-            const windows_path path{std::filesystem::path{u8_to_u16(std::string_view{line}.substr(2))}};
+            const auto record = std::string_view{line}.substr(2);
+            const auto path = [&] { return windows_path{std::filesystem::path{u8_to_u16(record)}}; };
             switch (line[0])
             {
             case 'H':
-                this->hidden_.insert(path);
+                this->hidden_.insert(path());
                 break;
             case 'O':
-                this->opaque_.insert(path);
+                this->opaque_.insert(path());
                 break;
             case 'G':
-                ++this->generations_[path];
+                ++this->generations_[path()];
+                break;
+            case 'N':
+                if (const auto numbers = read_record_numbers<4>(record))
+                {
+                    const auto& [upper_device, upper_index, lower_device, lower_index] = *numbers;
+                    this->lower_numbers_[{.device = upper_device, .index = upper_index}] = {.device = lower_device, .index = lower_index};
+                }
+                break;
+            case 'F':
+                if (const auto numbers = read_record_numbers<2>(record))
+                {
+                    this->lower_numbers_.erase(file_number{.device = (*numbers)[0], .index = (*numbers)[1]});
+                }
                 break;
             default:
                 break;
@@ -309,6 +349,17 @@ namespace sogen
         return entry == this->generations_.end() ? 0 : entry->second;
     }
 
+    std::optional<file_number> layer_journal::get_lower_number(const file_number& upper) const
+    {
+        const auto entry = this->lower_numbers_.find(upper);
+        if (entry == this->lower_numbers_.end())
+        {
+            return std::nullopt;
+        }
+
+        return entry->second;
+    }
+
     bool layer_journal::hide(const windows_path& path)
     {
         return this->hidden_.contains(path) || this->append("H\t" + path.string() + '\n');
@@ -328,6 +379,17 @@ namespace sogen
         }
 
         return this->append(records);
+    }
+
+    bool layer_journal::keep_lower_number(const file_number& upper, const file_number& lower)
+    {
+        return this->append("N\t" + to_record(upper) + '\t' + to_record(lower) + '\n');
+    }
+
+    // A host can give a removed file's number to an unrelated file it creates later.
+    bool layer_journal::forget_lower_number(const file_number& upper)
+    {
+        return !this->lower_numbers_.contains(upper) || this->append("F\t" + to_record(upper) + '\n');
     }
 
     bool layer_journal::append(const std::string& records)
@@ -669,7 +731,12 @@ namespace sogen
             }
         }
 
-        if (const auto source_stat = input.file->stat())
+        const auto source_stat = input.file->stat();
+        if (!source_stat)
+        {
+            return false;
+        }
+
         {
             using std::chrono::duration_cast;
             using std::chrono::system_clock;
@@ -681,8 +748,23 @@ namespace sogen
             std::filesystem::last_write_time(temporary, file_now - duration_cast<std::filesystem::file_time_type::duration>(age), ec);
         }
 
+        // The copy is still the lower file to the guest. Its own number, which any rename in the upper keeps, is recorded
+        // with the lower file's before the copy is published.
+        struct compat_stat copy_stat{};
+        if (!compat_stat(temporary, &copy_stat) ||
+            !this->journal_.keep_lower_number(to_file_number(copy_stat), to_file_number(*source_stat)))
+        {
+            return false;
+        }
+
         std::filesystem::rename(temporary, *target, ec);
-        return !ec;
+        if (ec)
+        {
+            (void)this->journal_.forget_lower_number(to_file_number(copy_stat));
+            return false;
+        }
+
+        return true;
     }
 
     bool layered_provider::copy_up(const windows_path& path)
@@ -744,7 +826,22 @@ namespace sogen
                 return {.status = status};
             }
 
-            return this->upper_->open(path, mode);
+            auto opened = this->upper_->open(path, mode);
+            if (!lower || !opened.file)
+            {
+                return opened;
+            }
+
+            // A truncated lower file is still the same file to the guest.
+            const auto truncated = opened.file->stat();
+            if (!truncated || !this->journal_.keep_lower_number(to_file_number(*truncated), to_file_number(*lower)))
+            {
+                opened.file.reset();
+                (void)this->upper_->remove(path);
+                return {.status = STATUS_ACCESS_DENIED};
+            }
+
+            return opened;
         }
 
         auto input = this->lower_->open(path, u"rb");
@@ -818,7 +915,8 @@ namespace sogen
             return status;
         }
 
-        const auto in_upper = this->upper_->stat(from).has_value();
+        const auto upper_source = this->upper_->stat(from);
+        const auto in_upper = upper_source.has_value();
         const auto in_lower = this->lower_stat(from).has_value();
 
         if (const auto destination = this->stat(to); destination && is_directory(*destination))
@@ -851,6 +949,13 @@ namespace sogen
         {
             // The old name is hidden first: the upper file keeps shadowing it until the rename is done.
             if (in_lower && !this->journal_.hide(from))
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            const auto replaced = this->upper_->stat(to);
+            if (replaced && to_file_number(*replaced) != to_file_number(*upper_source) &&
+                !this->journal_.forget_lower_number(to_file_number(*replaced)))
             {
                 return STATUS_ACCESS_DENIED;
             }
@@ -906,8 +1011,13 @@ namespace sogen
             return STATUS_ACCESS_DENIED;
         }
 
-        if (this->upper_->stat(path))
+        if (const auto upper = this->upper_->stat(path))
         {
+            if (!this->journal_.forget_lower_number(to_file_number(*upper)))
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
             return this->upper_->remove(path);
         }
 
@@ -923,6 +1033,18 @@ namespace sogen
         }
 
         return this->upper_->get_host_path(path);
+    }
+
+    std::optional<file_number> layered_provider::get_file_number(const windows_path& path, i_file& file) const
+    {
+        const auto number = mount_provider::get_file_number(path, file);
+        if (!number)
+        {
+            return std::nullopt;
+        }
+
+        this->journal_.refresh();
+        return this->journal_.get_lower_number(*number).value_or(*number);
     }
 
 } // namespace sogen

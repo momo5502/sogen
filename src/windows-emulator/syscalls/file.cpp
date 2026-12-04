@@ -1861,6 +1861,24 @@ namespace sogen
 
                 return cancelled;
             }
+
+            // On Windows the file cache and the file's mapped views share pages, so a write shows in its views.
+            void write_to_mapped_views(const syscall_context& c, const guest_file& file, const int64_t position,
+                                       const std::span<const std::byte> written)
+            {
+                if (written.empty() || position < 0 || !c.proc.section_views.has_file_storages())
+                {
+                    return;
+                }
+
+                const auto identity = file.get_identity();
+                const auto info = file.stat();
+                if (identity && info)
+                {
+                    c.proc.section_views.write_file_storage(*identity, static_cast<uint64_t>(position), written,
+                                                            section_view_manager::get_file_stamp(*info));
+                }
+            }
         }
 
         NTSTATUS handle_NtCancelIoFile(const syscall_context& c, const handle file_handle,
@@ -2017,9 +2035,12 @@ namespace sogen
                 }
             }
 
-            const auto bytes_written = f->handle.write(std::as_bytes(std::span(temp_buffer)));
+            const auto position = f->handle.tell();
+            const auto data = std::as_bytes(std::span(temp_buffer));
+            const auto bytes_written = f->handle.write(data);
             const auto flushed = f->handle.flush();
             const auto status = flushed && bytes_written == temp_buffer.size() ? STATUS_SUCCESS : STATUS_UNSUCCESSFUL;
+            write_to_mapped_views(c, f->handle, position, data.first(bytes_written));
 
             if (io_status_block)
             {
@@ -2074,8 +2095,11 @@ namespace sogen
                 }
             }
 
-            const auto bytes_written = destination->handle.write(std::as_bytes(std::span(temp_buffer).first(bytes_read)));
+            const auto position = destination->handle.tell();
+            const auto chunk = std::as_bytes(std::span(temp_buffer).first(bytes_read));
+            const auto bytes_written = destination->handle.write(chunk);
             (void)destination->handle.flush();
+            write_to_mapped_views(c, destination->handle, position, chunk.first(bytes_written));
 
             if (io_status_block)
             {

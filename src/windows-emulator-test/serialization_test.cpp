@@ -138,6 +138,26 @@ namespace sogen::test
         dump_and_expect_equal("DeserializedEmulatorBehavesLikeSource", serializer1.get_buffer(), serializer2.get_buffer());
     }
 
+    TEST(SerializationTest, EqualMemoryRegionsSerializeToTheSameBytes)
+    {
+        const auto serialize_region = [](const std::byte padding) {
+            std::array<std::byte, sizeof(basic_memory_region<nt_memory_permission>)> bytes{};
+            bytes.fill(padding);
+
+            basic_memory_region<nt_memory_permission> region{};
+            std::memcpy(&region, bytes.data(), sizeof(region));
+            region.start = 0x10000;
+            region.length = 0x2000;
+            region.permissions = memory_permission::read;
+
+            utils::buffer_serializer buffer{};
+            buffer.write_span(std::span(&region, 1));
+            return buffer.move_buffer();
+        };
+
+        EXPECT_EQ(serialize_region(std::byte{0x00}), serialize_region(std::byte{0xff}));
+    }
+
     TEST(SerializationTest, RestorePointsEveryVcpuAtTheRestoredGdt)
     {
         utils::buffer_serializer serializer{};
