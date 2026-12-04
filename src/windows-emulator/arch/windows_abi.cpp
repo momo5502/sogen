@@ -106,6 +106,7 @@ namespace sogen
                 install_thread_environment(cpu, bootstrap.teb);
                 native.reg<uint16_t>(x86_register::fpcw, cpu_context::initial_x87_control);
                 native.reg<uint32_t>(x86_register::mxcsr, cpu_context::initial_mxcsr);
+                native.reg<uint16_t>(x86_register::fptag, cpu_context::x87_stack_empty);
                 native.reg(x86_register::rsp, initial_sp);
                 // KiInitializeContextThread puts a new thread's context, whose EFlags is 0, through KxContextToKframes:
                 // its trap frame's EFlags holds IF only. PspInitializeThunkContext hands LdrInitializeThunk that frame
