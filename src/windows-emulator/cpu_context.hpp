@@ -53,6 +53,9 @@ namespace sogen
             unverified,
         };
 
+        // The 48-bit virtual address space: bit 47 extends into the upper bits of a canonical address.
+        uint64_t canonical_address(uint64_t address);
+
         // Puts a user context's control registers as KxContextToKframes keeps them in the trap frame, where
         // KeContextFromKframes reads them back for an exception's handlers; bit 1 of EFlags stays clear there.
         void sanitize_control(CONTEXT64& context, bool wow64_process, context_verification verification);
