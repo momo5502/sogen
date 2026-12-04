@@ -435,6 +435,14 @@ namespace sogen::whp
         using snapshot_register_values = std::array<WHV_REGISTER_VALUE, snapshot_register_count>;
         using snapshot_register_slots = std::array<size_t, snapshot_register_count>;
 
+        // Whole words, so the saved bytes hold no padding.
+        struct saved_execution_hook_step
+        {
+            uint64_t deferred{};
+            uint64_t instruction{};
+            uint64_t page_base{};
+        };
+
         template <size_t N>
         std::array<WHV_REGISTER_VALUE, N> copy_from_slots(const snapshot_register_values& values, const std::array<size_t, N>& slots)
         {
@@ -833,7 +841,7 @@ namespace sogen::whp
             {
                 snapshot_register_values values{};
                 const auto register_bytes = sizeof(values);
-                std::vector<std::byte> bytes(register_bytes + sizeof(UINT32));
+                std::vector<std::byte> bytes(register_bytes + sizeof(UINT32) + sizeof(saved_execution_hook_step));
 
                 UINT32 xsave_size = 0;
                 if (this->xsave_enabled_)
@@ -856,7 +864,7 @@ namespace sogen::whp
                         WHP_CHECK_HR(size_hr);
                     }
 
-                    bytes.resize(register_bytes + sizeof(xsave_size) + required_size);
+                    bytes.resize(register_bytes + sizeof(xsave_size) + required_size + sizeof(saved_execution_hook_step));
                     WHP_CHECK_HR(WHvGetVirtualProcessorXsaveState(
                         this->partition_, this->vp_index_, bytes.data() + register_bytes + sizeof(xsave_size), required_size, &xsave_size));
 #pragma warning(pop)
@@ -888,7 +896,16 @@ namespace sogen::whp
 
                 std::memcpy(bytes.data(), values.data(), register_bytes);
                 std::memcpy(bytes.data() + register_bytes, &xsave_size, sizeof(xsave_size));
-                bytes.resize(register_bytes + sizeof(xsave_size) + xsave_size);
+
+                const auto deferred = this->deferred_execution_hook_.value_or(deferred_execution_hook{});
+                const saved_execution_hook_step step{
+                    .deferred = this->deferred_execution_hook_.has_value(),
+                    .instruction = deferred.instruction,
+                    .page_base = deferred.page_base,
+                };
+                const auto step_offset = register_bytes + sizeof(xsave_size) + xsave_size;
+                bytes.resize(step_offset + sizeof(step));
+                std::memcpy(bytes.data() + step_offset, &step, sizeof(step));
                 return bytes;
             }
 
@@ -905,10 +922,17 @@ namespace sogen::whp
 
                 UINT32 xsave_size = 0;
                 std::memcpy(&xsave_size, register_data.data() + register_bytes, sizeof(xsave_size));
-                if (register_data.size() != register_bytes + sizeof(xsave_size) + xsave_size || (xsave_size != 0 && !this->xsave_enabled_))
+                const auto step_offset = register_bytes + sizeof(xsave_size) + xsave_size;
+                if (register_data.size() != step_offset + sizeof(saved_execution_hook_step) || (xsave_size != 0 && !this->xsave_enabled_))
                 {
                     throw std::runtime_error("Unexpected WHP register snapshot size");
                 }
+
+                saved_execution_hook_step step{};
+                std::memcpy(&step, register_data.data() + step_offset, sizeof(step));
+                this->deferred_execution_hook_ =
+                    step.deferred ? std::optional{deferred_execution_hook{.instruction = step.instruction, .page_base = step.page_base}}
+                                  : std::nullopt;
 
                 // The register page goes first, on its own, which keeps the segment registers ahead of CR0 and EFER. The
                 // virtual processor keeps its own processor registers for every thread (its GDTR points at its own GDT), so
