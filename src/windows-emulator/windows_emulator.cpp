@@ -2319,7 +2319,7 @@ namespace sogen
                                 keyboard ? keyboard->target : hwnd{});
     }
 
-    void windows_emulator::set_foreground_window(const hwnd window)
+    void windows_emulator::set_foreground_window(const hwnd window, const bool update_focus)
     {
         const auto previous = this->process.foreground_window;
         if (previous == window)
@@ -2343,7 +2343,7 @@ namespace sogen
         {
             if (auto* owner = get_thread_by_id(this->process, previous_window->thread_id); owner && owner->active_window == previous)
             {
-                owner->set_active_window(0);
+                owner->set_active_window(0, update_focus);
             }
         }
 
@@ -2351,7 +2351,7 @@ namespace sogen
         {
             if (auto* owner = get_thread_by_id(this->process, new_window->thread_id))
             {
-                owner->set_active_window(window);
+                owner->set_active_window(window, update_focus);
             }
         }
 
@@ -2867,15 +2867,34 @@ namespace sogen
             // messages which carry client coordinates. Keep the routed target but preserve screen coords.
             m.lParam = is_mouse_wheel_message(event.message) ? pack_point(new_cursor_x, new_cursor_y) : pack_point(target.x, target.y);
         }
-        else if ((event.message == WM_ACTIVATE && event.wParam != 0) || event.message == WM_SETFOCUS)
+        else if (event.message == WM_ACTIVATE)
         {
-            // The window just became active/focused: make it the foreground window so polling APIs
-            // (GetForegroundWindow/GetActiveWindow) agree with the activation the game just received.
-            activate_from_input();
+            // Backends report activation as one event so a guest activation and its host echo can be compared once.
+            const bool activating = (event.wParam & 0xFFFF) != WA_INACTIVE;
+            const bool is_foreground = this->process.foreground_window == event.window;
+            if (activating == is_foreground)
+            {
+                return;
+            }
+
+            if (activating)
+            {
+                activate_from_input();
+            }
+            else
+            {
+                this->set_foreground_window(0);
+            }
+            thread->post_message(*this, m, true);
+            thread->post_message(
+                *this,
+                {.window = event.window, .message = static_cast<UINT>(activating ? WM_SETFOCUS : WM_KILLFOCUS), .wParam = 0, .lParam = 0},
+                true);
+            return;
         }
-        else if ((event.message == WM_ACTIVATE && event.wParam == 0) && this->process.foreground_window == event.window)
+        else if (event.message == WM_SETFOCUS)
         {
-            this->set_foreground_window(0);
+            activate_from_input();
         }
 
         // Maintain the polled key state from key and mouse-button transitions. GetKeyState reports the high

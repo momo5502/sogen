@@ -1018,11 +1018,9 @@ namespace sogen::android
         if (this->active_window_ != 0)
         {
             this->queue_event(this->active_window_, WM_ACTIVATE, WA_INACTIVE, 0);
-            this->queue_event(this->active_window_, WM_KILLFOCUS, 0, 0);
         }
 
         this->active_window_ = top_level;
-        this->queue_event(top_level, WM_SETFOCUS, 0, 0);
         this->queue_event(top_level, WM_ACTIVATE, WA_ACTIVE, 0);
         return true;
     }

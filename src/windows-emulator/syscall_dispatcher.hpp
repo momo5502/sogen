@@ -379,6 +379,46 @@ namespace sogen
         }
     };
 
+    struct foreground_activation_state : completion_state
+    {
+        enum class phase : uint8_t
+        {
+            deactivate_window,
+            change_foreground,
+            activate_application,
+            activate_frame,
+            activate_window,
+            change_focus,
+            notify_focus,
+            done,
+        };
+
+        hwnd target{};
+        hwnd previous{};
+        hwnd previous_focus{};
+        std::vector<hwnd> app_windows{};
+        phase next{};
+
+      private:
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write(this->target);
+            buffer.write(this->previous);
+            buffer.write(this->previous_focus);
+            buffer.write(this->app_windows);
+            buffer.write(this->next);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read(this->target);
+            buffer.read(this->previous);
+            buffer.read(this->previous_focus);
+            buffer.read(this->app_windows);
+            buffer.read(this->next);
+        }
+    };
+
     struct focus_change_state : completion_state
     {
         uint64_t previous{};
