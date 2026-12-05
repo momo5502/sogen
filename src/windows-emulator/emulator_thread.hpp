@@ -514,6 +514,8 @@ namespace sogen
         bool is_wow64_process{};
         uint64_t native_environment{};
         uint64_t compatibility_environment{};
+        // The command line the process was created with, when this process created it.
+        std::u16string command_line{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -524,6 +526,7 @@ namespace sogen
             buffer.write(this->is_wow64_process);
             buffer.write(this->native_environment);
             buffer.write(this->compatibility_environment);
+            buffer.write_string(this->command_line);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -534,6 +537,7 @@ namespace sogen
             buffer.read(this->is_wow64_process);
             buffer.read(this->native_environment);
             buffer.read(this->compatibility_environment);
+            buffer.read_string(this->command_line);
         }
     };
 

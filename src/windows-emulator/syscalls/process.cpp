@@ -491,8 +491,10 @@ namespace sogen
             const auto process_id = result.process.identity.process_id;
             const auto thread_id = result.thread_id;
 
+            auto child_process = make_emulator_process(result.process);
+            child_process.command_line = original_command_line;
             const auto child_process_handle =
-                c.proc.processes.store(make_emulator_process(result.process), get_handle_attributes(process_object_attributes));
+                c.proc.processes.store(std::move(child_process), get_handle_attributes(process_object_attributes));
 
             if (auto* debugger = c.proc.debug_objects.get(debug_object_handle))
             {
@@ -584,6 +586,32 @@ namespace sogen
                         return handle_query<EmulatorTraits<Emu64>::ULONG_PTR>(
                             c.emu, process_information, process_information_length, return_length,
                             [&](EmulatorTraits<Emu64>::ULONG_PTR& peb32) { peb32 = managed->compatibility_environment; });
+                    }
+
+                    if (info_class == ProcessCommandLineInformation)
+                    {
+                        if (managed->command_line.empty())
+                        {
+                            return STATUS_NOT_FOUND;
+                        }
+
+                        const auto length = static_cast<USHORT>(managed->command_line.size() * sizeof(char16_t));
+                        const auto max_length = static_cast<USHORT>(length + sizeof(char16_t));
+                        const auto required_length = static_cast<uint32_t>(max_length + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>));
+                        if (return_length)
+                        {
+                            return_length.write(required_length);
+                        }
+                        if (process_information_length < required_length)
+                        {
+                            return STATUS_INFO_LENGTH_MISMATCH;
+                        }
+
+                        const auto buffer_start = process_information + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
+                        c.emu.write_memory(process_information, UNICODE_STRING<EmulatorTraits<Emu64>>{
+                                                                    .Length = length, .MaximumLength = max_length, .Buffer = buffer_start});
+                        c.emu.write_memory(buffer_start, managed->command_line.c_str(), max_length);
+                        return STATUS_SUCCESS;
                     }
 
                     if (info_class == ProcessTimes)
@@ -1182,6 +1210,26 @@ namespace sogen
 
             if (!c.proc.is_current_process_handle(process_handle))
             {
+                // kernelbase enables UAC virtualization on a legacy image's child. NtSetInformationToken already
+                // accepts this flag; Sogen does not model UAC redirection.
+                if (info_class == ProcessTokenVirtualizationEnabled)
+                {
+                    if (!c.proc.processes.get(process_handle))
+                    {
+                        return STATUS_INVALID_HANDLE;
+                    }
+                    if (process_information_length != sizeof(ULONG))
+                    {
+                        return STATUS_INFO_LENGTH_MISMATCH;
+                    }
+                    ULONG enabled{};
+                    if (!c.emu.try_read_memory(process_information, &enabled, sizeof(enabled)))
+                    {
+                        return STATUS_ACCESS_VIOLATION;
+                    }
+                    return STATUS_SUCCESS;
+                }
+
                 return STATUS_NOT_SUPPORTED;
             }
 
