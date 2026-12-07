@@ -16,6 +16,10 @@ namespace sogen::syscalls
                                               emulator_object<uint32_t> return_length);
     NTSTATUS handle_NtSetInformationProcess(const syscall_context& c, handle process_handle, uint32_t info_class,
                                             uint64_t process_information, uint32_t process_information_length);
+    NTSTATUS handle_NtOpenProcess(const syscall_context& c, emulator_object<handle> process_handle, ACCESS_MASK desired_access,
+                                  emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                  emulator_object<CLIENT_ID64> client_id);
+    NTSTATUS handle_NtClose(const syscall_context& c, handle h);
 }
 
 namespace sogen::test
@@ -27,15 +31,26 @@ namespace sogen::test
           public:
             size_t creations{};
             bool succeed{};
+            process_identity created{};
 
-            process_create_result create_process(process_create_request) override
+            process_create_result create_process(process_create_request request) override
             {
                 ++this->creations;
                 if (this->succeed)
                 {
-                    return {.process = {.handle = managed_process{0x77}, .identity = {.process_id = 0x1234}}, .thread_id = 0x1238};
+                    this->created = {.process_id = 0x1234, .command_line = std::move(request.command_line)};
+                    return {.process = {.handle = managed_process{0x77}, .identity = this->created}, .thread_id = 0x1238};
                 }
                 return {.error = process_error::unavailable};
+            }
+
+            process_open_result open_process(const uint32_t process_id) override
+            {
+                if (!this->created.process_id || process_id != this->created.process_id)
+                {
+                    return {.error = process_error::invalid_process};
+                }
+                return {.process = {.handle = managed_process{0x78}, .identity = this->created}};
             }
 
             process_error resume_process(managed_process) override
@@ -448,7 +463,7 @@ namespace sogen::test
         EXPECT_EQ(information.AuditProhibitChildProcesses, FALSE);
     }
 
-    TEST_F(ChildProcessPolicyTest, ACreatedProcessReportsItsCommandLine)
+    TEST_F(ChildProcessPolicyTest, ACreatedProcessReportsItsCommandLineThroughEveryHandle)
     {
         this->start(true);
         this->manager.succeed = true;
@@ -457,27 +472,40 @@ namespace sogen::test
         handle child{};
         ASSERT_EQ(STATUS_SUCCESS, this->create_process(existing_image, command_line, &child));
 
-        const auto query = [&](const uint32_t length) {
-            return this->emu->synchronize([&] {
-                return syscalls::handle_NtQueryInformationProcess(this->context(), child, ProcessCommandLineInformation,
-                                                                  this->storage + 0x13000, length,
-                                                                  {this->emu->memory, this->storage + 0x12000});
-            });
-        };
-        const auto header = static_cast<uint32_t>(sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>));
-        const auto required = static_cast<uint32_t>(header + (command_line.size() + 1) * sizeof(char16_t));
-        EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, query(header));
-        EXPECT_EQ(this->emu->memory.read_memory<uint32_t>(this->storage + 0x12000), required);
+        const auto expect_command_line = [&](const handle process) {
+            const auto query = [&](const uint32_t length) {
+                return this->emu->synchronize([&] {
+                    return syscalls::handle_NtQueryInformationProcess(this->context(), process, ProcessCommandLineInformation,
+                                                                      this->storage + 0x13000, length,
+                                                                      {this->emu->memory, this->storage + 0x12000});
+                });
+            };
+            const auto header = static_cast<uint32_t>(sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>));
+            const auto required = static_cast<uint32_t>(header + (command_line.size() + 1) * sizeof(char16_t));
+            EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, query(header));
+            EXPECT_EQ(this->emu->memory.read_memory<uint32_t>(this->storage + 0x12000), required);
 
-        ASSERT_EQ(STATUS_SUCCESS, query(required));
-        const auto string = this->emu->memory.read_memory<UNICODE_STRING<EmulatorTraits<Emu64>>>(this->storage + 0x13000);
-        EXPECT_EQ(string.Length, command_line.size() * sizeof(char16_t));
-        EXPECT_EQ(string.MaximumLength, (command_line.size() + 1) * sizeof(char16_t));
-        EXPECT_EQ(string.Buffer, this->storage + 0x13000 + header);
-        std::u16string read(command_line.size(), u'?');
-        this->emu->memory.read_memory(string.Buffer, read.data(), string.Length);
-        EXPECT_EQ(read, command_line);
-        EXPECT_EQ(this->emu->memory.read_memory<char16_t>(string.Buffer + string.Length), char16_t{0});
+            ASSERT_EQ(STATUS_SUCCESS, query(required));
+            const auto string = this->emu->memory.read_memory<UNICODE_STRING<EmulatorTraits<Emu64>>>(this->storage + 0x13000);
+            EXPECT_EQ(string.Length, command_line.size() * sizeof(char16_t));
+            EXPECT_EQ(string.MaximumLength, (command_line.size() + 1) * sizeof(char16_t));
+            EXPECT_EQ(string.Buffer, this->storage + 0x13000 + header);
+            std::u16string read(command_line.size(), u'?');
+            this->emu->memory.read_memory(string.Buffer, read.data(), string.Length);
+            EXPECT_EQ(read, command_line);
+            EXPECT_EQ(this->emu->memory.read_memory<char16_t>(string.Buffer + string.Length), char16_t{0});
+        };
+        expect_command_line(child);
+
+        ASSERT_EQ(STATUS_SUCCESS, this->emu->synchronize([&] { return syscalls::handle_NtClose(this->context(), child); }));
+        const auto client_id = this->storage + 0x14000;
+        this->emu->memory.write_memory(client_id, CLIENT_ID64{.UniqueProcess = 0x1234});
+        const auto reopened = this->storage + 0x14100;
+        ASSERT_EQ(STATUS_SUCCESS, this->emu->synchronize([&] {
+            return syscalls::handle_NtOpenProcess(this->context(), {this->emu->memory, reopened}, 0, {this->emu->memory},
+                                                  {this->emu->memory, client_id});
+        }));
+        expect_command_line(this->emu->memory.read_memory<handle>(reopened));
     }
 
     TEST_F(ChildProcessPolicyTest, ACreatedProcessAcceptsTokenVirtualization)

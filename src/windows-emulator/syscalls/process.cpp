@@ -491,10 +491,8 @@ namespace sogen
             const auto process_id = result.process.identity.process_id;
             const auto thread_id = result.thread_id;
 
-            auto child_process = make_emulator_process(result.process);
-            child_process.command_line = original_command_line;
             const auto child_process_handle =
-                c.proc.processes.store(std::move(child_process), get_handle_attributes(process_object_attributes));
+                c.proc.processes.store(make_emulator_process(result.process), get_handle_attributes(process_object_attributes));
 
             if (auto* debugger = c.proc.debug_objects.get(debug_object_handle))
             {

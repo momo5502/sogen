@@ -519,6 +519,21 @@ namespace sogen::test
         EXPECT_EQ(first.process.handle, reopened.process.handle);
     }
 
+    TEST(ProcessSession, AnotherProcessOpeningAChildSeesItsCommandLine)
+    {
+        subprocess_process_manager launcher{"unused", unused_arguments};
+        launcher.initialize_current_process({.process_id = 100});
+        process_session registry{launcher.session_endpoint()};
+        const process_identity child_identity{.process_id = 200, .parent_process_id = 100, .command_line = "child.exe /sogen"};
+        ASSERT_TRUE(registry.register_process(child_identity));
+        subprocess_process_manager observer{"unused", unused_arguments, create_subprocess_launcher(), launcher.session_endpoint()};
+        observer.initialize_current_process({.process_id = 300, .parent_process_id = 100});
+
+        const auto opened = observer.open_process(200);
+        ASSERT_TRUE(opened);
+        EXPECT_EQ("child.exe /sogen", opened.process.identity.command_line);
+    }
+
     TEST(ProcessSession, DiscardingAnUnpublishedProcessPreservesOtherProcesses)
     {
         process_session registry{};

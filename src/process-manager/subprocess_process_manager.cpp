@@ -980,7 +980,8 @@ namespace sogen
         const process_identity identity{.process_id = request.process_id,
                                         .parent_process_id = request.parent_process_id,
                                         .native_environment = process_started.native_environment,
-                                        .compatibility_environment = process_started.compatibility_environment};
+                                        .compatibility_environment = process_started.compatibility_environment,
+                                        .command_line = request.command_line};
         const std::scoped_lock publication(this->publication_mutex_);
         const auto registration = this->session_.publish_process(identity);
         if (!registration)

@@ -21,6 +21,7 @@ namespace sogen
         result.is_wow64_process = process.identity.compatibility_environment != 0;
         result.native_environment = process.identity.native_environment;
         result.compatibility_environment = process.identity.compatibility_environment;
+        result.command_line = u8_to_u16(process.identity.command_line);
         return result;
     }
 

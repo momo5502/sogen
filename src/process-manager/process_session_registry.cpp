@@ -162,7 +162,8 @@ namespace sogen
                     const auto& update = *request.update;
                     if (previous.parent_process_id != update.parent_process_id ||
                         previous.native_environment != update.native_environment ||
-                        previous.compatibility_environment != update.compatibility_environment)
+                        previous.compatibility_environment != update.compatibility_environment ||
+                        (!update.command_line.empty() && previous.command_line != update.command_line))
                     {
                         response.error = ProcessProtocol::ProcessError_Unavailable;
                         return response;
@@ -174,6 +175,7 @@ namespace sogen
                     record.process.parent_process_id = request.update->parent_process_id;
                     record.process.native_environment = request.update->native_environment;
                     record.process.compatibility_environment = request.update->compatibility_environment;
+                    record.process.command_line = request.update->command_line;
                     this->reservations.erase(record.reservation);
                     record.published = true;
                 }

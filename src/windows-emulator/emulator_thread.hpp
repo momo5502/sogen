@@ -514,7 +514,7 @@ namespace sogen
         bool is_wow64_process{};
         uint64_t native_environment{};
         uint64_t compatibility_environment{};
-        // The command line the process was created with, when this process created it.
+        // The command line the process was created with, as its process manager keeps it.
         std::u16string command_line{};
 
       private:
