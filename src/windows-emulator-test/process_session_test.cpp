@@ -534,6 +534,38 @@ namespace sogen::test
         EXPECT_EQ("child.exe /sogen", opened.process.identity.command_line);
     }
 
+    TEST(ProcessSession, RefreshLeavesTheCommandLineOut)
+    {
+        process_session_registry registry{std::chrono::steady_clock::now};
+        ProcessProtocol::SessionRequestT reserve{};
+        reserve.operation = ProcessProtocol::SessionOperation_Reserve;
+        reserve.process_id = 200;
+        ASSERT_EQ(ProcessProtocol::ProcessError_None, registry.handle(reserve).error);
+        ProcessProtocol::SessionRequestT publish{};
+        publish.operation = ProcessProtocol::SessionOperation_Publish;
+        publish.process_id = 200;
+        publish.update = std::make_unique<ProcessProtocol::SessionProcessT>();
+        publish.update->process_id = 200;
+        publish.update->parent_process_id = 100;
+        publish.update->command_line = "child.exe /sogen";
+        ASSERT_EQ(ProcessProtocol::ProcessError_None, registry.handle(publish).error);
+
+        ProcessProtocol::SessionRequestT refresh{};
+        refresh.operation = ProcessProtocol::SessionOperation_Refresh;
+        refresh.process_ids = {200};
+        const auto refreshed = registry.handle(refresh);
+        ASSERT_EQ(1u, refreshed.processes.size());
+        EXPECT_EQ(200u, refreshed.processes[0]->process_id);
+        EXPECT_EQ(100u, refreshed.processes[0]->parent_process_id);
+        EXPECT_TRUE(refreshed.processes[0]->command_line.empty());
+
+        ProcessProtocol::SessionRequestT lookup{};
+        lookup.process_id = 200;
+        const auto looked_up = registry.handle(lookup);
+        ASSERT_TRUE(looked_up.process);
+        EXPECT_EQ("child.exe /sogen", looked_up.process->command_line);
+    }
+
     TEST(ProcessSession, DiscardingAnUnpublishedProcessPreservesOtherProcesses)
     {
         process_session registry{};
