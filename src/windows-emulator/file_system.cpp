@@ -213,6 +213,23 @@ namespace sogen
         return resolved->provider->stat(resolved->relative);
     }
 
+    std::optional<file_identity> file_system::get_file_identity(const windows_path& path, i_file& file) const
+    {
+        const auto resolved = this->resolve(path);
+        if (!resolved)
+        {
+            return std::nullopt;
+        }
+
+        const auto number = resolved->provider->get_file_number(resolved->relative, file);
+        if (!number)
+        {
+            return std::nullopt;
+        }
+
+        return file_identity{.mount = resolved->mount_point.u16string(), .number = *number};
+    }
+
     std::vector<directory_entry> file_system::list_directory(const windows_path& path) const
     {
         std::vector<directory_entry> entries{};
