@@ -1856,7 +1856,7 @@ namespace sogen
 
                 if (cancelled != 0)
                 {
-                    c.win_emu.wake_idle_vcpu();
+                    c.win_emu.wake_idle_vcpus(c.win_emu.ready_unlisted_waiters(directory));
                 }
 
                 return cancelled;

@@ -60,7 +60,7 @@ namespace sogen::test
         receiver.active_sent_messages.push_back({.sender_thread_id = active.id});
         receiver.active_sent_messages.push_back({.sender_thread_id = replied.id});
         this->emu.process.reply_to_sent_message(receiver.active_sent_messages.back(), 23);
-        this->emu.process.terminate_thread(receiver, STATUS_SUCCESS);
+        this->emu.process.terminate_thread(this->emu, receiver, STATUS_SUCCESS);
 
         EXPECT_TRUE(queued.is_thread_ready(this->emu));
         EXPECT_TRUE(active.is_thread_ready(this->emu));

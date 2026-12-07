@@ -2163,7 +2163,7 @@ namespace sogen
         return true;
     }
 
-    void process_context::terminate_thread(emulator_thread& thread, const NTSTATUS thread_exit_status)
+    void process_context::terminate_thread(windows_emulator& win_emu, emulator_thread& thread, const NTSTATUS thread_exit_status)
     {
         if (!thread.is_terminated())
         {
@@ -2176,13 +2176,21 @@ namespace sogen
             other.destroy_hooks_installed_by(thread.id);
         }
         thread.clear_raw_input();
+
+        size_t readied = 0;
         for (auto& sent : thread.pending_sent_messages)
         {
-            this->reply_to_sent_message(sent, 0);
+            if (this->reply_to_sent_message(sent, 0))
+            {
+                ++readied;
+            }
         }
         for (auto& sent : thread.active_sent_messages)
         {
-            this->reply_to_sent_message(sent, 0);
+            if (this->reply_to_sent_message(sent, 0))
+            {
+                ++readied;
+            }
             if (sent.scratch_text != 0)
             {
                 thread.memory_ptr->release_memory(sent.scratch_text, 0);
@@ -2197,7 +2205,7 @@ namespace sogen
         for (auto& entry : this->mutants | std::views::values)
         {
             entry.abandon_if_owned_by(mutant::make_owner(this->process_id, thread.id));
-            hand_over_mutant(entry, this->process_id);
+            win_emu.hand_over_mutant(entry);
         }
 
         this->release_update_lock_of_thread(thread.id);
@@ -2216,6 +2224,9 @@ namespace sogen
             this->gdi_window_surfaces.erase(static_cast<uint32_t>(i->second.handle));
             i = this->windows.erase(i).first;
         }
+
+        readied += win_emu.ready_unlisted_waiters(thread);
+        win_emu.wake_idle_vcpus(readied);
     }
 
     std::optional<uint16_t> process_context::find_atom(const std::u16string_view name)

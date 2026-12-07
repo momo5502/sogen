@@ -15,6 +15,17 @@ namespace sogen
                 e.thread->await_object_lists[e.index] = list;
             }
         }
+
+        bool nudge_if_waiting_for_more(const object_wait_list::entry& first)
+        {
+            if (first.thread->ends_on_one_object())
+            {
+                return false;
+            }
+
+            first.thread->unlink_object_wait();
+            return true;
+        }
     }
 
     object_wait_list::~object_wait_list()
@@ -155,6 +166,7 @@ namespace sogen
             return {.was_signaled = true};
         }
 
+        size_t readied = 0;
         while (e.is_signaled() && !e.waiters.empty())
         {
             const auto first = e.waiters.take_front();
@@ -163,24 +175,32 @@ namespace sogen
                 continue;
             }
 
+            if (nudge_if_waiting_for_more(first))
+            {
+                ++readied;
+                continue;
+            }
+
             if (!e.try_acquire())
             {
                 break;
             }
 
+            ++readied;
             first.thread->satisfy_object_wait(first.index, false);
         }
 
-        return {.was_signaled = false};
+        return {.was_signaled = false, .readied = readied};
     }
 
-    void release_semaphore_units(semaphore& s, const uint32_t previous_count)
+    size_t release_semaphore_units(semaphore& s, const uint32_t previous_count)
     {
         if (previous_count != 0)
         {
-            return;
+            return 0;
         }
 
+        size_t readied = 0;
         while (s.current_count > 0 && !s.waiters.empty())
         {
             const auto first = s.waiters.take_front();
@@ -189,13 +209,22 @@ namespace sogen
                 continue;
             }
 
+            ++readied;
+            if (nudge_if_waiting_for_more(first))
+            {
+                continue;
+            }
+
             --s.current_count;
             first.thread->satisfy_object_wait(first.index, false);
         }
+
+        return readied;
     }
 
-    void hand_over_mutant(mutant& m, const uint32_t process_id)
+    size_t hand_over_mutant(mutant& m, const uint32_t process_id)
     {
+        size_t readied = 0;
         while (!m.is_locked() && !m.waiters.empty())
         {
             const auto first = m.waiters.take_front();
@@ -204,8 +233,16 @@ namespace sogen
                 continue;
             }
 
+            ++readied;
+            if (nudge_if_waiting_for_more(first))
+            {
+                continue;
+            }
+
             const auto abandoned = m.try_lock(mutant::make_owner(process_id, first.thread->id)).value_or(false);
             first.thread->satisfy_object_wait(first.index, abandoned);
         }
+
+        return readied;
     }
 }

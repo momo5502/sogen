@@ -888,6 +888,17 @@ namespace sogen
         bool is_parked(std::chrono::steady_clock::time_point now, const process_context& process) const;
 
         void link_object_wait(windows_emulator& win_emu);
+
+        bool ends_on_one_object() const
+        {
+            return this->await_any || (this->await_objects.size() == 1 && !this->await_msg_mask.has_value());
+        }
+
+        // KiTryUnwaitThread for an object this thread waits on without a wait list (a shared event or mutant, a thread, a
+        // file): a wait the object ends is ended, and a wait-all is readied to test its whole wait again, the signal staying
+        // for that test.
+        bool try_unwait(windows_emulator& win_emu, const ref_counted_object& object);
+
         void unlink_object_wait();
         void satisfy_object_wait(uint32_t index, bool abandoned);
         // KiResumeThread: the wait goes back to the tails of its objects' lists.
