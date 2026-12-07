@@ -534,6 +534,68 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 3u);
     }
 
+    TEST_F(X8664BackendTest, BasicBlockHooksReportEachBlockBeforeItRuns)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)
+        {
+            GTEST_SKIP() << "Basic-block hooks that run before the block and can redirect it are umi's (EMULATOR_UMI=1)";
+        }
+
+        // mov eax, 1; jmp +0; add eax, 2; syscall
+        load_code(std::array<uint8_t, 12>{0xB8, 0x01, 0x00, 0x00, 0x00, 0xEB, 0x00, 0x83, 0xC0, 0x02, 0x0F, 0x05});
+
+        struct reported_block
+        {
+            uint64_t address;
+            size_t size;
+            size_t instruction_count;
+            uint32_t eax;
+            bool operator==(const reported_block&) const = default;
+        };
+
+        std::vector<reported_block> blocks{};
+        machine->hook_basic_block([&](cpu_interface&, const basic_block& block) {
+            blocks.push_back({block.address, block.size, block.instruction_count, machine->reg<uint32_t>(x86_register::eax)});
+        });
+        stop_on_syscall();
+
+        // Again once the blocks are translated and linked.
+        for (int run = 0; run < 2; ++run)
+        {
+            blocks.clear();
+            machine->reg(x86_register::rip, code_address);
+            machine->reg(x86_register::rax, uint64_t{0});
+            ASSERT_TRUE(run_to_syscall());
+            EXPECT_EQ(blocks, (std::vector<reported_block>{{code_address, 7, 2, 0}, {code_address + 7, 5, 2, 1}}));
+            EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 3u);
+        }
+    }
+
+    TEST_F(X8664BackendTest, BasicBlockHooksCanRedirectAndRemoveThemselves)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)
+        {
+            GTEST_SKIP() << "Basic-block hooks that run before the block and can redirect it are umi's (EMULATOR_UMI=1)";
+        }
+
+        // mov eax, 1; jmp +0; add eax, 2; syscall
+        load_code(std::array<uint8_t, 12>{0xB8, 0x01, 0x00, 0x00, 0x00, 0xEB, 0x00, 0x83, 0xC0, 0x02, 0x0F, 0x05});
+        std::vector<uint64_t> reported{};
+        emulator_hook* hook{};
+        hook = machine->hook_basic_block([&](cpu_interface&, const basic_block& block) {
+            reported.push_back(block.address);
+            // Skip the first block, and stop listening.
+            machine->reg(x86_register::rip, code_address + 7);
+            machine->delete_hook(hook);
+        });
+        stop_on_syscall();
+        machine->reg(x86_register::rax, uint64_t{0});
+
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(reported, (std::vector<uint64_t>{code_address}));
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 2u);
+    }
+
     TEST_F(X8664BackendTest, ExecutionHooksPreserveFlagsBetweenInstructions)
     {
         // sub rdx, rcx; jb +7; mov eax, 1; syscall; mov eax, 2; syscall

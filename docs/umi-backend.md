@@ -42,9 +42,12 @@ address of. Use unicorn, icicle or a hypervisor backend for code you do not trus
   (`reports_faults_without_a_writable_stack()` is false), and guarded stack growth is off there: thread stacks are
   committed in full. Linux delivers faults on a per-thread signal stack instead and grows stacks through guard pages.
 - **No MMIO.** `map_mmio` throws.
-- **Memory read, memory write and basic block hooks never fire.** They are accepted and ignored. Execution hooks
-  (per address, per range and global), syscall, cpuid, rdtsc, rdtscp, invalid instruction, interrupt and violation
-  hooks work. A global execution hook leaves the translated code before every instruction and is slow.
+- **Memory read and memory write hooks never fire.** They are accepted and ignored. Execution hooks (per address,
+  per range and global), basic block, syscall, cpuid, rdtsc, rdtscp, invalid instruction, interrupt and violation
+  hooks work. A global execution hook leaves the translated code before every instruction and is slow. A basic block
+  hook leaves it at every block entry that passes its stop and budget checks, before the block's first instruction
+  runs (after an execution hook there), and reports the block's address, size and instruction count; a hook that
+  moves `rip` redirects execution, and the block it was told about does not run.
 - **Backend-native snapshots** (`serialize_state(..., true)`) are unsupported. Sogen's own process snapshots work:
   they save the machine through its registers and memory. Saved register state includes the host's XSAVE layout and
   restores only on hosts with the same layout.
