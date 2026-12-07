@@ -794,7 +794,7 @@ namespace sogen
         return this->session_.endpoint();
     }
 
-    void subprocess_process_manager::initialize_current_process(const process_identity identity, const uint32_t initial_thread_id)
+    void subprocess_process_manager::initialize_current_process(const process_identity& identity, const uint32_t initial_thread_id)
     {
         if (identity.process_id == 0)
         {
@@ -980,7 +980,8 @@ namespace sogen
         const process_identity identity{.process_id = request.process_id,
                                         .parent_process_id = request.parent_process_id,
                                         .native_environment = process_started.native_environment,
-                                        .compatibility_environment = process_started.compatibility_environment};
+                                        .compatibility_environment = process_started.compatibility_environment,
+                                        .command_line = request.command_line};
         const std::scoped_lock publication(this->publication_mutex_);
         const auto registration = this->session_.publish_process(identity);
         if (!registration)

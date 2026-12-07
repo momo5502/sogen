@@ -586,6 +586,32 @@ namespace sogen
                             [&](EmulatorTraits<Emu64>::ULONG_PTR& peb32) { peb32 = managed->compatibility_environment; });
                     }
 
+                    if (info_class == ProcessCommandLineInformation)
+                    {
+                        if (managed->command_line.empty())
+                        {
+                            return STATUS_NOT_FOUND;
+                        }
+
+                        const auto length = static_cast<USHORT>(managed->command_line.size() * sizeof(char16_t));
+                        const auto max_length = static_cast<USHORT>(length + sizeof(char16_t));
+                        const auto required_length = static_cast<uint32_t>(max_length + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>));
+                        if (return_length)
+                        {
+                            return_length.write(required_length);
+                        }
+                        if (process_information_length < required_length)
+                        {
+                            return STATUS_INFO_LENGTH_MISMATCH;
+                        }
+
+                        const auto buffer_start = process_information + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
+                        c.emu.write_memory(process_information, UNICODE_STRING<EmulatorTraits<Emu64>>{
+                                                                    .Length = length, .MaximumLength = max_length, .Buffer = buffer_start});
+                        c.emu.write_memory(buffer_start, managed->command_line.c_str(), max_length);
+                        return STATUS_SUCCESS;
+                    }
+
                     if (info_class == ProcessTimes)
                     {
                         return handle_query<KERNEL_USER_TIMES>(c.emu, process_information, process_information_length, return_length,
@@ -1182,6 +1208,26 @@ namespace sogen
 
             if (!c.proc.is_current_process_handle(process_handle))
             {
+                // kernelbase enables UAC virtualization on a legacy image's child. NtSetInformationToken already
+                // accepts this flag; Sogen does not model UAC redirection.
+                if (info_class == ProcessTokenVirtualizationEnabled)
+                {
+                    if (!c.proc.processes.get(process_handle))
+                    {
+                        return STATUS_INVALID_HANDLE;
+                    }
+                    if (process_information_length != sizeof(ULONG))
+                    {
+                        return STATUS_INFO_LENGTH_MISMATCH;
+                    }
+                    ULONG enabled{};
+                    if (!c.emu.try_read_memory(process_information, &enabled, sizeof(enabled)))
+                    {
+                        return STATUS_ACCESS_VIOLATION;
+                    }
+                    return STATUS_SUCCESS;
+                }
+
                 return STATUS_NOT_SUPPORTED;
             }
 

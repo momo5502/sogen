@@ -181,6 +181,7 @@ namespace sogen
         uint32_t parent_process_id{};
         uint64_t native_environment{};
         uint64_t compatibility_environment{};
+        std::string command_line{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -188,6 +189,7 @@ namespace sogen
             buffer.write(this->parent_process_id);
             buffer.write(this->native_environment);
             buffer.write(this->compatibility_environment);
+            buffer.write_string(this->command_line);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -196,6 +198,7 @@ namespace sogen
             buffer.read(this->parent_process_id);
             buffer.read(this->native_environment);
             buffer.read(this->compatibility_environment);
+            buffer.read_string(this->command_line);
         }
     };
 
@@ -387,7 +390,7 @@ namespace sogen
     {
         virtual ~process_manager() = default;
 
-        virtual void initialize_current_process(process_identity, uint32_t = 8)
+        virtual void initialize_current_process(const process_identity&, uint32_t = 8)
         {
         }
 

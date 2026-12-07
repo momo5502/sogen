@@ -103,7 +103,17 @@ namespace sogen
                     response.missing_process_ids.push_back(process_id);
                     continue;
                 }
-                response.processes.push_back(std::make_unique<ProcessProtocol::SessionProcessT>(entry->second.process));
+                const auto& record = entry->second.process;
+                auto process = std::make_unique<ProcessProtocol::SessionProcessT>();
+                process->process_id = record.process_id;
+                process->parent_process_id = record.parent_process_id;
+                process->native_environment = record.native_environment;
+                process->compatibility_environment = record.compatibility_environment;
+                process->exited = record.exited;
+                process->exit_code = record.exit_code;
+                process->exit_kind = record.exit_kind;
+                process->cycles = record.cycles;
+                response.processes.push_back(std::move(process));
             }
             return response;
         }
@@ -162,7 +172,8 @@ namespace sogen
                     const auto& update = *request.update;
                     if (previous.parent_process_id != update.parent_process_id ||
                         previous.native_environment != update.native_environment ||
-                        previous.compatibility_environment != update.compatibility_environment)
+                        previous.compatibility_environment != update.compatibility_environment ||
+                        (!update.command_line.empty() && previous.command_line != update.command_line))
                     {
                         response.error = ProcessProtocol::ProcessError_Unavailable;
                         return response;
@@ -174,6 +185,7 @@ namespace sogen
                     record.process.parent_process_id = request.update->parent_process_id;
                     record.process.native_environment = request.update->native_environment;
                     record.process.compatibility_environment = request.update->compatibility_environment;
+                    record.process.command_line = request.update->command_line;
                     this->reservations.erase(record.reservation);
                     record.published = true;
                 }
