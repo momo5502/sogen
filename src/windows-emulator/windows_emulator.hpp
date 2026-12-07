@@ -506,7 +506,7 @@ namespace sogen
         ui_event resolve_injected_event(const ui_event& event) const;
         void apply_cursor_capture();
         void apply_cursor_shape();
-        void set_foreground_window(hwnd window);
+        void set_foreground_window(hwnd window, bool update_focus = true);
 
         // The highest address the process's own code can reach: 32-bit code only reaches the low 2GB unless the
         // executable is large-address aware.

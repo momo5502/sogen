@@ -789,6 +789,7 @@ namespace sogen
         BOOL handle_NtUserEndDeferWindowPosEx(const syscall_context& c, uint64_t batch_handle, BOOL async);
         BOOL completion_NtUserEndDeferWindowPosEx(const syscall_context& c, uint64_t batch_handle, BOOL async);
         BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, hwnd hwnd);
+        BOOL completion_NtUserSetForegroundWindow(const syscall_context& c);
         hwnd handle_NtUserGetForegroundWindow(const syscall_context& c);
         hwnd handle_NtUserSetFocus(const syscall_context& c, hwnd hwnd);
         hwnd completion_NtUserSetFocus(const syscall_context& c, hwnd hwnd);
@@ -2555,6 +2556,7 @@ namespace sogen
         add_callback(NtUserSetWindowLong, window_style_change_state);
         add_callback(NtUserSetWindowLongPtr, window_style_change_state);
         add_callback(NtUserUpdateWindow, window_update_state);
+        add_callback(NtUserSetForegroundWindow, foreground_activation_state);
         add_callback(NtUserSetFocus, focus_change_state);
         add_callback(NtUserEmptyClipboard, clipboard_message_state);
         add_callback(NtUserCloseClipboard, clipboard_message_state);

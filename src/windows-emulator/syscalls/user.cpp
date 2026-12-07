@@ -2168,6 +2168,24 @@ namespace sogen
             }
         }
 
+        bool focus_is_within_target(const process_context& proc, hwnd focused, const hwnd target)
+        {
+            for (size_t depth = 0; focused && depth < proc.windows.size(); ++depth)
+            {
+                if (focused == target)
+                {
+                    return true;
+                }
+                const auto* win = proc.windows.get(focused);
+                if (!win || proc.is_surface_root(*win))
+                {
+                    break;
+                }
+                focused = win->parent_handle;
+            }
+            return false;
+        }
+
     }
 
     namespace syscalls
@@ -5568,7 +5586,7 @@ namespace sogen
             const bool was_visible = (win->style & WS_VISIBLE) != 0;
             const bool is_child = (win->style & WS_CHILD) != 0 && (win->style & WS_POPUP) == 0;
             const bool command_allows_activation = cmd_show != SW_SHOWNOACTIVATE && cmd_show != SW_SHOWMINNOACTIVE && cmd_show != SW_SHOWNA;
-            const bool activate_window = command_allows_activation && !is_child;
+            const bool activate_window = command_allows_activation && !is_child && c.thread().active_window != hwnd;
 
             if (want_visible == was_visible)
             {
@@ -7395,31 +7413,174 @@ namespace sogen
             return advance_deferred_window_positions(c, state);
         }
 
-        BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, const hwnd hwnd)
+        BOOL continue_foreground_activation(const syscall_context& c, foreground_activation_state state)
         {
-            const auto* win = c.proc.windows.get(hwnd);
+            using phase = foreground_activation_state::phase;
+
+            const auto send = [&](const window* win, const UINT message, const wparam w_param, const lparam l_param = 0) {
+                if (!win || win->thread_id != c.thread().id)
+                {
+                    return false;
+                }
+                dispatch_window_message(c, callback_id::NtUserSetForegroundWindow, std::move(state), *win, message, w_param, l_param);
+                return true;
+            };
+
+            const auto window_activation_word = [&](const window& win, const uint32_t action) {
+                return action | ((win.style & WS_MINIMIZE) != 0 ? 0x10000u : 0u);
+            };
+
+            while (const auto* target = c.proc.windows.get(state.target))
+            {
+                const bool changing_foreground = state.next == phase::deactivate_window || state.next == phase::change_foreground;
+                const auto expected = changing_foreground ? state.previous : state.target;
+                if (c.proc.foreground_window != expected)
+                {
+                    return c.proc.foreground_window == state.target;
+                }
+
+                switch (state.next)
+                {
+                case phase::deactivate_window:
+                    state.next = phase::change_foreground;
+                    if (const auto* previous = c.proc.windows.get(state.previous);
+                        previous && send(previous, WM_ACTIVATE, window_activation_word(*previous, WA_INACTIVE), state.target))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                case phase::change_foreground:
+                    c.win_emu.set_foreground_window(state.target, /*update_focus=*/false);
+                    state.next = phase::activate_application;
+                    break;
+                case phase::activate_application: {
+                    if (state.app_windows.empty())
+                    {
+                        state.next = phase::activate_frame;
+                        break;
+                    }
+                    const auto recipient = state.app_windows.back();
+                    state.app_windows.pop_back();
+                    if (send(c.proc.windows.get(recipient), WM_ACTIVATEAPP, TRUE))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                }
+                case phase::activate_frame:
+                    state.next = phase::activate_window;
+                    if (send(target, WM_NCACTIVATE, TRUE, state.previous))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                case phase::activate_window:
+                    state.next = phase::change_focus;
+                    if (send(target, WM_ACTIVATE, window_activation_word(*target, WA_ACTIVE), state.previous))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                case phase::change_focus: {
+                    if ((target->style & (WS_MINIMIZE | WS_DISABLED)) != 0)
+                    {
+                        return TRUE;
+                    }
+                    if (focus_is_within_target(c.proc, c.thread().focus_window, state.target))
+                    {
+                        return TRUE;
+                    }
+                    state.previous_focus = c.thread().focus_window;
+                    c.thread().set_focus_window(state.target);
+                    state.next = phase::notify_focus;
+                    if (send(c.proc.windows.get(state.previous_focus), WM_KILLFOCUS, state.target))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                }
+                case phase::notify_focus:
+                    state.next = phase::done;
+                    if (c.thread().focus_window == state.target && send(target, WM_SETFOCUS, state.previous_focus))
+                    {
+                        return FALSE;
+                    }
+                    break;
+                case phase::done:
+                    return TRUE;
+                }
+            }
+            return FALSE;
+        }
+
+        BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, const hwnd window_handle)
+        {
+            const auto* win = c.proc.windows.get(window_handle);
             if (!win)
             {
                 set_guest_last_error(c, 1400); // ERROR_INVALID_WINDOW_HANDLE
                 return FALSE;
             }
 
-            if ((win->style & WS_CHILD) != 0 && (win->style & WS_POPUP) == 0)
+            if (win->message_only || ((win->style & WS_CHILD) != 0 && (win->style & WS_POPUP) == 0))
             {
                 return FALSE;
             }
 
-            // win32kfull's xxxSetForegroundWindowWithOptions.
-            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
-            if (foreground == nullptr || foreground->thread_id != win->thread_id)
+            const auto previous = c.proc.foreground_window;
+            if (previous == window_handle)
+            {
+                return TRUE;
+            }
+
+            const auto* foreground = c.proc.windows.get(previous);
+            if (!foreground || foreground->thread_id != win->thread_id)
             {
                 c.thread().foreground_activation_allowed = false;
                 c.thread().foreground_activation_allowed_by_hide = false;
                 c.proc.foreground_activation_allowed = false;
             }
 
-            c.win_emu.set_foreground_window(hwnd);
-            return TRUE;
+            // TODO: Queue activation, deactivation, and focus notifications on the threads that own the windows.
+            //       When either window belongs to a thread other than the caller, we currently update the foreground,
+            //       active window, and focus state immediately.
+            if (win->thread_id != c.thread().id || (foreground && foreground->thread_id != c.thread().id))
+            {
+                c.win_emu.set_foreground_window(window_handle);
+                return TRUE;
+            }
+
+            foreground_activation_state state{};
+            state.target = window_handle;
+            state.previous = previous;
+            if (foreground)
+            {
+                dispatch_window_message(c, callback_id::NtUserSetForegroundWindow, std::move(state), *foreground, WM_NCACTIVATE, FALSE,
+                                        window_handle);
+                return FALSE;
+            }
+
+            for (const auto& candidate : c.proc.windows | std::views::values)
+            {
+                const bool is_child = (candidate.style & WS_CHILD) != 0 && (candidate.style & WS_POPUP) == 0;
+                if (candidate.thread_id == c.thread().id && !candidate.message_only && !is_child &&
+                    candidate.handle != c.proc.default_desktop_window_handle.bits)
+                {
+                    state.app_windows.push_back(candidate.handle);
+                }
+            }
+            state.next = foreground_activation_state::phase::change_foreground;
+            return continue_foreground_activation(c, std::move(state));
+        }
+
+        BOOL completion_NtUserSetForegroundWindow(const syscall_context& c)
+        {
+            auto& state = c.get_completion_state<foreground_activation_state>();
+            if (state.next == foreground_activation_state::phase::deactivate_window && !c.get_callback_result<uint64_t>())
+            {
+                return FALSE;
+            }
+            return continue_foreground_activation(c, std::move(state));
         }
 
         hwnd find_foreground_window(const syscall_context& c)
