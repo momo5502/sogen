@@ -283,8 +283,38 @@ namespace sogen::umi
         {
             memory_access_kind kind{};
             uint64_t address{};
+            size_t offset{};
+            size_t size{};
+        };
+
+        struct memory_events
+        {
+            std::vector<memory_event> events{};
             std::vector<uint8_t> data{};
         };
+
+        using watch_ranges = std::vector<std::array<uint64_t, 2>>;
+
+        // On a Windows host the guest's KUSER_SHARED_DATA is the host's own page, which umi cannot report accesses to: it is
+        // left out of the watched ranges.
+        void add_watch_range(watch_ranges& ranges, const uint64_t start, const uint64_t end)
+        {
+            if (!host_owns_shared_data || end <= host_shared_start || start >= host_shared_end)
+            {
+                ranges.push_back({start, end});
+                return;
+            }
+
+            if (start < host_shared_start)
+            {
+                ranges.push_back({start, host_shared_start});
+            }
+
+            if (end > host_shared_end)
+            {
+                ranges.push_back({host_shared_end, end});
+            }
+        }
 
         uint64_t end_of_range(const uint64_t address, const uint64_t size)
         {
@@ -541,6 +571,7 @@ namespace sogen::umi
 
         std::shared_ptr<const hook_table> hooks_{};
         std::map<const hook_record*, uint64_t> applied_execution_hooks_{};
+        memory_events memory_events_{};
 
         struct finally_reset
         {
@@ -640,38 +671,47 @@ namespace sogen::umi
             }
         }
 
-        std::vector<memory_event> take_memory_events() const
+        void take_memory_events(memory_events& out) const
         {
-            std::vector<memory_event> events{};
+            out.events.clear();
+            out.data.clear();
             umi_vcpu_memory_events(
                 this->vcpu_,
                 [](void* user, const uint32_t kind, const uint64_t address, const uint8_t* data, const size_t size) {
-                    static_cast<std::vector<memory_event>*>(user)->push_back({
+                    auto& events = *static_cast<memory_events*>(user);
+                    events.events.push_back({
                         .kind = static_cast<memory_access_kind>(kind),
                         .address = address,
-                        .data = {data, data + size},
+                        .offset = events.data.size(),
+                        .size = size,
                     });
+                    events.data.insert(events.data.end(), data, data + size);
                 },
-                &events);
-            return events;
+                &out);
         }
 
         // umi reports an instruction's watched accesses once it completed, with `rip` still at it: a hook that moves `rip`
         // redirects execution.
         void run_memory_hooks()
         {
-            for (const auto& event : this->take_memory_events())
+            auto events = std::move(this->memory_events_);
+            this->take_memory_events(events);
+
+            for (const auto& event : events.events)
             {
                 const auto type = event.kind == memory_access_kind::read ? hook_record::kind::memory_read : hook_record::kind::memory_write;
-                const auto end = end_of_range(event.address, event.data.size());
+                const auto* data = events.data.data() + event.offset;
+                const auto end = end_of_range(event.address, event.size);
                 for (const auto& record : this->hooks_of(type))
                 {
                     if (!record->deleted && event.address < record->end && record->start < end)
                     {
-                        record->memory_access(*this, event.address, event.data.data(), event.data.size());
+                        record->memory_access(*this, event.address, data, event.size);
                     }
                 }
             }
+
+            this->memory_events_ = std::move(events);
         }
 
         [[noreturn]] static void throw_unwatchable(const umi_exit& exit)
@@ -1938,7 +1978,7 @@ namespace sogen::umi
         bool global{};
         bool block{};
         bool traps[3]{};
-        std::array<std::vector<std::array<uint64_t, 2>>, 2> watched{};
+        std::array<watch_ranges, 2> watched{};
         std::map<const hook_record*, uint64_t> execution{};
         for (const auto& [id, record] : table->hooks)
         {
@@ -1966,7 +2006,7 @@ namespace sogen::umi
             case hook_record::kind::memory_read:
             case hook_record::kind::memory_write: {
                 const auto kind = record->type == hook_record::kind::memory_read ? memory_access_kind::read : memory_access_kind::write;
-                watched[static_cast<size_t>(kind)].push_back({record->start, record->end});
+                add_watch_range(watched[static_cast<size_t>(kind)], record->start, record->end);
                 break;
             }
             case hook_record::kind::cpuid:

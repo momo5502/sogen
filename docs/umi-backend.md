@@ -56,9 +56,11 @@ address of. Use unicorn, icicle or a hypervisor backend for code you do not trus
   or scatter each enabled lane. An instruction that touches watched memory runs alone, which is slow when the watched
   ranges are hot. XSAVE-family instructions report their requested state components whole, even where XSAVEOPT skipped
   one. A few instructions cannot be watched (AVX-512 masked instructions with a memory operand other than masked moves,
-  AMX tile loads and stores, and instructions that fault on Intel and AMD CPUs in user mode): while any memory hook is
-  active, emulation stops with an error naming the first one that runs, whatever its address. A half-open hook range
-  cannot express an end past `0xFFFFFFFFFFFFFFFF`, so that byte cannot be watched.
+  AMX tile loads and stores, and instructions that fault on Intel and AMD CPUs in user mode): one runs unwatched where
+  its whole memory operand (an embedded broadcast's element) overlaps no hooked range, and emulation stops with an error
+  naming it where it may, or where its size is not known. A half-open hook range cannot express an end past
+  `0xFFFFFFFFFFFFFFFF`, so that byte cannot be watched. On Windows hosts the guest's KUSER_SHARED_DATA is the host's own
+  page: hooks on it are accepted, but its reads and writes are not reported.
 - **Backend-native snapshots** (`serialize_state(..., true)`) are unsupported. Sogen's own process snapshots work:
   they save the machine through its registers and memory. Saved register state includes the host's XSAVE layout and
   restores only on hosts with the same layout.

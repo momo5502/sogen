@@ -717,6 +717,26 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint64_t>(x86_register::rbx), second_value);
     }
 
+    TEST_F(X8664BackendTest, MemoryHooksLeaveOutTheHostsSharedData)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::umi || !machine->guest_sees_host_shared_data())
+        {
+            GTEST_SKIP() << "Only where the guest's KUSER_SHARED_DATA is the host's page (umi on Windows)";
+        }
+
+        // mov rax, [0x7FFE0014]; mov rbx, [rdx]; syscall
+        load_code(std::array<uint8_t, 15>{0x48, 0xA1, 0x14, 0x00, 0xFE, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1A, 0x0F, 0x05});
+        std::vector<uint64_t> reads{};
+        const auto record = [&](cpu_interface&, const uint64_t address, const void*, size_t) { reads.push_back(address); };
+        machine->hook_memory_read(0x7FFD0000, 0x28000, record);
+        machine->hook_memory_read(data_address, 8, record);
+        stop_on_syscall();
+        machine->reg(x86_register::rdx, data_address);
+
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(reads, (std::vector<uint64_t>{data_address}));
+    }
+
     TEST_F(X8664BackendTest, ExecutionHooksPreserveFlagsBetweenInstructions)
     {
         // sub rdx, rcx; jb +7; mov eax, 1; syscall; mov eax, 2; syscall
