@@ -128,11 +128,12 @@ namespace sogen
                 return context_address;
             }
 
+            // Windows enters the callback with the syscall's return address (after the SYSCALL) in R10.
             void redirect_instrumentation_callback(cpu_interface& cpu, const uint64_t callback) const override
             {
-                const auto previous_ip = instruction_pointer(cpu);
+                const auto return_address = instruction_pointer(cpu) + syscall_abi().syscall_instruction_size();
                 rewind_syscall(cpu, callback);
-                require_cpu<x86_64_cpu>(cpu).reg(x86_register::r10, previous_ip);
+                require_cpu<x86_64_cpu>(cpu).reg(x86_register::r10, return_address);
             }
         };
 

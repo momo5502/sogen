@@ -1,5 +1,6 @@
 #include "../std_include.hpp"
 #include "../emulator_utils.hpp"
+#include "../cpu_context.hpp"
 #include "../syscall_utils.hpp"
 #include "../devices/named_pipe.hpp"
 #include "../module/module_mapping.hpp"
@@ -1403,17 +1404,29 @@ namespace sogen
 
             if (info_class == ProcessInstrumentationCallback)
             {
-                if (process_information_length != sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION))
+                // x64 Windows also takes the bare callback pointer, the form it accepted before the structure existed.
+                uint64_t callback{};
+                if (process_information_length == sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION))
+                {
+                    callback = c.emu.read_memory<PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION>(process_information).Callback;
+                }
+                else if (process_information_length == sizeof(callback))
+                {
+                    callback = c.emu.read_memory<uint64_t>(process_information);
+                }
+                else
                 {
                     return STATUS_BUFFER_OVERFLOW;
                 }
 
-                PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION info;
+                if (cpu_context::canonical_address(callback) != callback)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
 
-                c.emu.read_memory(process_information, &info, sizeof(PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION));
                 c.win_emu.callbacks.on_suspicious_activity("Setting ProcessInstrumentationCallback");
 
-                c.proc.instrumentation_callback = info.Callback;
+                c.proc.instrumentation_callback = callback;
 
                 return STATUS_SUCCESS;
             }

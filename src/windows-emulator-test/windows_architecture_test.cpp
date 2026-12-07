@@ -837,7 +837,7 @@ namespace sogen::test
         {
             this->abi_.redirect_instrumentation_callback(*this->machine_, code_base + 0x60);
             EXPECT_EQ(this->abi_.instruction_pointer(*this->machine_), code_base + 0x60 - 2);
-            EXPECT_EQ(this->machine_->reg(x86_register::r10), code_base + 0x20);
+            EXPECT_EQ(this->machine_->reg(x86_register::r10), code_base + 0x22);
         }
     }
 

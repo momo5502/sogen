@@ -7,17 +7,15 @@ namespace sogen
 
     namespace cpu_context
     {
+        uint64_t canonical_address(const uint64_t address)
+        {
+            constexpr int virtual_address_bits = 48;
+            constexpr int upper_bits = 64 - virtual_address_bits;
+            return static_cast<uint64_t>(static_cast<int64_t>(address << upper_bits) >> upper_bits);
+        }
+
         namespace
         {
-            // The 48-bit virtual address space: bit 47 extends into the upper bits of a canonical address.
-            constexpr int virtual_address_bits = 48;
-
-            uint64_t canonical_address(const uint64_t address)
-            {
-                constexpr int upper_bits = 64 - virtual_address_bits;
-                return static_cast<uint64_t>(static_cast<int64_t>(address << upper_bits) >> upper_bits);
-            }
-
             struct control_registers
             {
                 uint16_t code_selector{};
