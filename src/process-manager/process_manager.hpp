@@ -390,7 +390,7 @@ namespace sogen
     {
         virtual ~process_manager() = default;
 
-        virtual void initialize_current_process(process_identity, uint32_t = 8)
+        virtual void initialize_current_process(const process_identity&, uint32_t = 8)
         {
         }
 

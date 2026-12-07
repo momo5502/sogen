@@ -461,7 +461,7 @@ namespace sogen
         return result;
     }
 
-    process_session_lookup_result process_session::publish_process(const process_identity identity)
+    process_session_lookup_result process_session::publish_process(const process_identity& identity)
     {
         ProcessProtocol::SessionRequestT request{};
         request.operation = ProcessProtocol::SessionOperation_Publish;

@@ -794,7 +794,7 @@ namespace sogen
         return this->session_.endpoint();
     }
 
-    void subprocess_process_manager::initialize_current_process(const process_identity identity, const uint32_t initial_thread_id)
+    void subprocess_process_manager::initialize_current_process(const process_identity& identity, const uint32_t initial_thread_id)
     {
         if (identity.process_id == 0)
         {
