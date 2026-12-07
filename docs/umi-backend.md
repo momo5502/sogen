@@ -42,12 +42,23 @@ address of. Use unicorn, icicle or a hypervisor backend for code you do not trus
   (`reports_faults_without_a_writable_stack()` is false), and guarded stack growth is off there: thread stacks are
   committed in full. Linux delivers faults on a per-thread signal stack instead and grows stacks through guard pages.
 - **No MMIO.** `map_mmio` throws.
-- **Memory read and memory write hooks never fire.** They are accepted and ignored. Execution hooks (per address,
-  per range and global), basic block, syscall, cpuid, rdtsc, rdtscp, invalid instruction, interrupt and violation
-  hooks work. A global execution hook leaves the translated code before every instruction and is slow. A basic block
-  hook leaves it at every block entry that passes its stop and budget checks, before the block's first instruction
-  runs (after an execution hook there), and reports the block's address, size and instruction count; a hook that
-  moves `rip` redirects execution, and the block it was told about does not run.
+- **Hooks.** Execution hooks (per address, per range and global), basic block, memory read, memory write, syscall,
+  cpuid, rdtsc, rdtscp, invalid instruction, interrupt and violation hooks work. A global execution hook leaves the
+  translated code before every instruction and is slow. A basic block hook leaves it at every block entry that passes
+  its stop and budget checks, before the block's first instruction runs (after an execution hook there), and reports
+  the block's address, size and instruction count; a hook that moves `rip` redirects execution, and the block it was
+  told about does not run.
+- **Memory hooks run after the instruction.** Unlike unicorn, whose write hooks run before the write, umi reports an
+  instruction's watched accesses once it completed: registers and memory are as after it, while `rip` is still the
+  instruction's address, and a hook that moves `rip` redirects execution. Each access is reported whole and once, with
+  its address, size and data (bytes read as the instruction consumed them, bytes written as committed), to every hook
+  whose range it overlaps, in the instruction's access order; a REP string instruction reports each element, a gather
+  or scatter each enabled lane. An instruction that touches watched memory runs alone, which is slow when the watched
+  ranges are hot. XSAVE-family instructions report their requested state components whole, even where XSAVEOPT skipped
+  one. A few instructions cannot be watched (AVX-512 masked instructions with a memory operand other than masked moves,
+  AMX tile loads and stores, and instructions that fault on Intel and AMD CPUs in user mode): while any memory hook is
+  active, emulation stops with an error naming the first one that runs, whatever its address. A half-open hook range
+  cannot express an end past `0xFFFFFFFFFFFFFFFF`, so that byte cannot be watched.
 - **Backend-native snapshots** (`serialize_state(..., true)`) are unsupported. Sogen's own process snapshots work:
   they save the machine through its registers and memory. Saved register state includes the host's XSAVE layout and
   restores only on hosts with the same layout.
