@@ -499,7 +499,7 @@ namespace sogen::test
 
         ASSERT_EQ(STATUS_SUCCESS, this->emu->synchronize([&] { return syscalls::handle_NtClose(this->context(), child); }));
         const auto client_id = this->storage + 0x14000;
-        this->emu->memory.write_memory(client_id, CLIENT_ID64{.UniqueProcess = 0x1234});
+        this->emu->memory.write_memory(client_id, CLIENT_ID64{.UniqueProcess = 0x1234, .UniqueThread = 0});
         const auto reopened = this->storage + 0x14100;
         ASSERT_EQ(STATUS_SUCCESS, this->emu->synchronize([&] {
             return syscalls::handle_NtOpenProcess(this->context(), {this->emu->memory, reopened}, 0, {this->emu->memory},
