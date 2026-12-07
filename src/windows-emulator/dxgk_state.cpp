@@ -64,14 +64,15 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        void release_present_semaphore(process_context& proc, object_reference& reference)
+        void release_present_semaphore(windows_emulator& win_emu, object_reference& reference)
         {
+            auto& proc = win_emu.process;
             if (auto* entry = proc.get_object_as<semaphore>(reference))
             {
                 const auto [previous_count, released] = entry->release(1);
                 if (released)
                 {
-                    release_semaphore_units(*entry, previous_count);
+                    win_emu.wake_idle_vcpus(release_semaphore_units(*entry, previous_count));
                 }
             }
             proc.release_object(reference);
@@ -909,7 +910,7 @@ namespace sogen
     NTSTATUS dxgk_state::execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
                                          const std::optional<RECT>& source)
     {
-        const auto cleanup = utils::finally([&] { release_present_semaphore(win_emu.process, present.present_limit_semaphore); });
+        const auto cleanup = utils::finally([&] { release_present_semaphore(win_emu, present.present_limit_semaphore); });
         if (!source)
         {
             return STATUS_SUCCESS;
@@ -947,8 +948,8 @@ namespace sogen
         std::function<void()> completion;
         if (present.present_limit_semaphore)
         {
-            completion = win_emu.defer_guest_completion([reference = present.present_limit_semaphore](process_context& process) mutable {
-                release_present_semaphore(process, reference);
+            completion = win_emu.defer_guest_completion([&win_emu, reference = present.present_limit_semaphore](process_context&) mutable {
+                release_present_semaphore(win_emu, reference);
             });
             present.present_limit_semaphore = {};
         }
@@ -1037,7 +1038,7 @@ namespace sogen
             else if (auto* present = std::get_if<pending_present>(&operation.value))
             {
                 this->allocations.release(win_emu.memory, present->request.source_handle);
-                release_present_semaphore(proc, present->present_limit_semaphore);
+                release_present_semaphore(win_emu, present->present_limit_semaphore);
             }
             else if (auto signal = this->gpu_signals.extract(std::get<uint64_t>(operation.value)); !signal.empty())
             {
