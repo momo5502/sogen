@@ -346,30 +346,49 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 5u);
     }
 
-    TEST_F(X8664BackendTest, AesencRaisesInvalidOpcodeWhenCpuidHidesAesNi)
+    TEST_F(X8664BackendTest, ClzeroRaisesInvalidOpcodeWhenCpuidHidesIt)
     {
-        constexpr uint32_t aes_ni = 1u << 25;
-        const auto aesenc_address = code_address + 0x10;
-        // mov eax, 1; xor ecx, ecx; cpuid; syscall; nop padding
-        // aesenc xmm0, xmm1; mov eax, 9; syscall
-        load_code(std::array<uint8_t, 28>{0xB8, 0x01, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2, 0x0F, 0x05, 0x90, 0x90, 0x90,
-                                          0x90, 0x90, 0x66, 0x0F, 0x38, 0xDC, 0xC1, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05});
+        constexpr uint32_t clzero_leaf = 0x80000008;
+        constexpr uint32_t clzero = 1u << 0;
+        const auto clzero_leaf_address = code_address + 0x10;
+        const auto clzero_address = code_address + 0x20;
+        // mov eax, 0x80000000; cpuid; syscall
+        // mov eax, 0x80000008; xor ecx, ecx; cpuid; syscall
+        // clzero; mov eax, 9; syscall
+        load_code(std::array<uint8_t, 42>{0xB8, 0x00, 0x00, 0x00, 0x80, 0x0F, 0xA2, 0x0F, 0x05, 0x90, 0x90, 0x90, 0x90, 0x90,
+                                          0x90, 0x90, 0xB8, 0x08, 0x00, 0x00, 0x80, 0x31, 0xC9, 0x0F, 0xA2, 0x0F, 0x05, 0x90,
+                                          0x90, 0x90, 0x90, 0x90, 0x0F, 0x01, 0xFC, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05});
         stop_on_syscall();
         ASSERT_TRUE(run_to_syscall());
-        if (machine->reg<uint32_t>(x86_register::ecx) & aes_ni)
+        if (machine->reg<uint32_t>(x86_register::eax) >= clzero_leaf)
         {
-            GTEST_SKIP() << "The " << machine->get_name() << " backend advertises AES-NI";
+            machine->reg(x86_register::rip, clzero_leaf_address);
+            ASSERT_TRUE(run_to_syscall());
+            if (machine->reg<uint32_t>(x86_register::ebx) & clzero)
+            {
+                GTEST_SKIP() << "The " << machine->get_name() << " backend advertises CLZERO";
+            }
         }
 
-        machine->reg(x86_register::rip, aesenc_address);
-        std::vector<int> interrupts{};
+        int invalid_opcodes{};
+        const auto skip_clzero = [&](x86_64_cpu& cpu) {
+            ++invalid_opcodes;
+            EXPECT_EQ(cpu.read_instruction_pointer(), clzero_address);
+            cpu.reg(x86_register::rip, clzero_address + 3);
+        };
         machine->hook_interrupt([&](cpu_interface& raw, const int interrupt) {
-            interrupts.push_back(interrupt);
-            dynamic_cast<x86_64_cpu&>(raw).reg(x86_register::rip, aesenc_address + 5);
+            EXPECT_EQ(interrupt, 6);
+            skip_clzero(dynamic_cast<x86_64_cpu&>(raw));
         });
+        machine->hook_instruction(x86_hookable_instructions::invalid, [&](cpu_interface& raw, uint64_t) {
+            skip_clzero(dynamic_cast<x86_64_cpu&>(raw));
+            return instruction_hook_continuation::skip_instruction;
+        });
+        machine->reg(x86_register::rax, data_address);
+        machine->reg(x86_register::rip, clzero_address);
 
         ASSERT_TRUE(run_to_syscall());
-        EXPECT_EQ(interrupts, std::vector<int>{6});
+        EXPECT_EQ(invalid_opcodes, 1);
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 9u);
     }
 

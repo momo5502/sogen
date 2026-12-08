@@ -65,6 +65,7 @@ namespace sogen
 
         // SIGILL si_code
         constexpr int LINUX_ILL_ILLOPC = 1; // illegal opcode
+        constexpr int LINUX_ILL_ILLOPN = 2; // illegal operand
 
         // SIGFPE si_code
         constexpr int LINUX_FPE_INTDIV = 1; // integer divide by zero
