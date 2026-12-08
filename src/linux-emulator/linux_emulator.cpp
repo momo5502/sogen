@@ -636,8 +636,8 @@ namespace sogen
 
         // Linux reports #UD as ILL_ILLOPN at the faulting instruction (handle_invalid_op, arch/x86/kernel/traps.c).
         const auto raise_invalid_opcode = [this] {
-            this->signals.deliver_signal(*this, linux_signals::LINUX_SIGILL, this->emu().read_instruction_pointer(),
-                                         linux_signals::LINUX_ILL_ILLOPN);
+            this->signals.force_fault_signal(*this, linux_signals::LINUX_SIGILL, this->emu().read_instruction_pointer(),
+                                             linux_signals::LINUX_ILL_ILLOPN, linux_signals::LINUX_X86_TRAP_UD);
         };
 
         this->emu().hook_instruction(x86_hookable_instructions::invalid, [raise_invalid_opcode](cpu_interface&, uint64_t) {
