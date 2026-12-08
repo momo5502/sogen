@@ -562,6 +562,25 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 3u);
     }
 
+    TEST_F(X8664BackendTest, HooksInstalledFromAnExecutionHookTakeEffect)
+    {
+        // nop; jmp next; next: mov rax, [rdi]; syscall
+        load_code(std::array<uint8_t, 8>{0x90, 0xEB, 0x00, 0x48, 0x8B, 0x07, 0x0F, 0x05});
+        machine->reg(x86_register::rdi, data_address);
+        std::vector<uint64_t> executed{};
+        std::vector<uint64_t> reads{};
+        machine->hook_memory_execution(code_address, [&](cpu_interface&, uint64_t) {
+            machine->hook_memory_execution(code_address + 3, [&](cpu_interface&, const uint64_t address) { executed.push_back(address); });
+            machine->hook_memory_read(data_address, 8,
+                                      [&](cpu_interface&, const uint64_t address, const void*, size_t) { reads.push_back(address); });
+        });
+        stop_on_syscall();
+
+        machine->start();
+        EXPECT_EQ(executed, std::vector<uint64_t>{code_address + 3});
+        EXPECT_EQ(reads, std::vector<uint64_t>{data_address});
+    }
+
     TEST_F(X8664BackendTest, BasicBlockHooksReportEachBlockBeforeItRuns)
     {
         if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)

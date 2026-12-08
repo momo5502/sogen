@@ -242,14 +242,16 @@ impl<Func: ?Sized> HookContainer<Func> {
     pub fn add_hook(&mut self, callback: Box<Func>) -> u32 {
         self.hook_id += 1;
         let id = self.hook_id;
+        self.insert_hook(id, callback);
+        return id;
+    }
 
+    pub fn insert_hook(&mut self, id: u32, callback: Box<Func>) {
         if self.is_iterating {
             self.hooks_to_add.insert(id, callback);
         } else {
             self.hooks.insert(id, callback);
         }
-
-        return id;
     }
 
     pub fn for_each_hook<F>(&mut self, mut callback: F)
@@ -365,6 +367,8 @@ impl icicle_vm::CodeInjector for InstructionHookInjector {
     }
 }
 
+type ExecutionHookChange = Box<dyn FnOnce(&mut ExecutionHooks)>;
+
 struct ExecutionHooks {
     stop: Rc<RefCell<bool>>,
     generic_hooks: HookContainer<dyn Fn(u64)>,
@@ -373,10 +377,14 @@ struct ExecutionHooks {
     block_hooks: HookContainer<dyn Fn(u64, u64)>,
     address_mapping: HashMap<u64, Vec<u32>>,
     one_time_callbacks: Vec<Box<dyn Fn()>>,
+    pending_changes: Rc<RefCell<Vec<ExecutionHookChange>>>,
 }
 
 impl ExecutionHooks {
-    pub fn new(stop_value: Rc<RefCell<bool>>) -> Self {
+    pub fn new(
+        stop_value: Rc<RefCell<bool>>,
+        pending_changes: Rc<RefCell<Vec<ExecutionHookChange>>>,
+    ) -> Self {
         Self {
             stop: stop_value,
             generic_hooks: HookContainer::new(),
@@ -385,6 +393,14 @@ impl ExecutionHooks {
             block_hooks: HookContainer::new(),
             address_mapping: HashMap::new(),
             one_time_callbacks: Vec::new(),
+            pending_changes,
+        }
+    }
+
+    fn apply_pending_changes(&mut self) {
+        let changes = std::mem::take(&mut *self.pending_changes.borrow_mut());
+        for change in changes {
+            change(self);
         }
     }
 
@@ -417,12 +433,14 @@ impl ExecutionHooks {
     }
 
     pub fn on_block(&mut self, address: u64, instructions: u64) {
+        self.apply_pending_changes();
         self.block_hooks.for_each_hook(|func| {
             func(address, instructions);
         });
     }
 
     pub fn execute(&mut self, cpu: &mut icicle_cpu::Cpu, address: u64) {
+        self.apply_pending_changes();
         self.run_hooks(address);
 
         if *self.stop.borrow() {
@@ -431,33 +449,35 @@ impl ExecutionHooks {
         }
     }
 
-    pub fn add_block_hook(&mut self, callback: Box<dyn Fn(u64, u64)>) -> u32 {
-        self.block_hooks.add_hook(callback)
+    pub fn add_block_hook(&mut self, id: u32, callback: Box<dyn Fn(u64, u64)>) {
+        self.block_hooks.insert_hook(id, callback);
     }
 
     pub fn remove_block_hook(&mut self, id: u32) {
         self.block_hooks.remove_hook(id);
     }
 
-    pub fn add_generic_hook(&mut self, callback: Box<dyn Fn(u64)>) -> u32 {
-        self.generic_hooks.add_hook(callback)
+    pub fn add_generic_hook(&mut self, id: u32, callback: Box<dyn Fn(u64)>) {
+        self.generic_hooks.insert_hook(id, callback);
     }
 
-    pub fn add_range_hook(&mut self, start: u64, size: u64, callback: Box<dyn Fn(u64)>) -> u32 {
-        self.ranged_hooks
-            .add_hook(Box::new(move |address: u64| {
+    pub fn add_range_hook(&mut self, id: u32, start: u64, size: u64, callback: Box<dyn Fn(u64)>) {
+        self.ranged_hooks.insert_hook(
+            id,
+            Box::new(move |address: u64| {
                 if size != 0 && is_within_start_and_length(address, start, size) {
                     callback(address);
                 }
-            }))
+            }),
+        );
     }
 
-    pub fn add_specific_hook(&mut self, address: u64, callback: Box<dyn Fn(u64)>) -> u32 {
-        let id = self.specific_hooks.add_hook(callback);
-        let mapping = self.address_mapping.entry(address).or_insert_with(Vec::new);
-        mapping.push(id);
-
-        return id;
+    pub fn add_specific_hook(&mut self, id: u32, address: u64, callback: Box<dyn Fn(u64)>) {
+        self.specific_hooks.insert_hook(id, callback);
+        self.address_mapping
+            .entry(address)
+            .or_insert_with(Vec::new)
+            .push(id);
     }
 
     pub fn schedule(&mut self, callback: Box<dyn Fn()>) {
@@ -491,6 +511,8 @@ pub struct IcicleEmulator {
     interrupt_hooks: HookContainer<dyn Fn(i32)>,
     violation_hooks: HookContainer<dyn Fn(u64, u8, bool) -> bool>,
     execution_hooks: Rc<RefCell<ExecutionHooks>>,
+    execution_hook_changes: Rc<RefCell<Vec<ExecutionHookChange>>>,
+    next_execution_hook_id: u32,
     stop: Rc<RefCell<bool>>,
     snapshots: Vec<Box<icicle_vm::Snapshot>>,
 }
@@ -553,7 +575,11 @@ impl IcicleEmulator {
         virtual_machine.cpu.mem.set_capacity(capacity);
 
         let stop_value = Rc::new(RefCell::new(false));
-        let exec_hooks = Rc::new(RefCell::new(ExecutionHooks::new(stop_value.clone())));
+        let execution_hook_changes = Rc::new(RefCell::new(Vec::new()));
+        let exec_hooks = Rc::new(RefCell::new(ExecutionHooks::new(
+            stop_value.clone(),
+            execution_hook_changes.clone(),
+        )));
 
         let inst_exec_hooks = Rc::clone(&exec_hooks);
 
@@ -585,6 +611,8 @@ impl IcicleEmulator {
             interrupt_hooks: HookContainer::new(),
             violation_hooks: HookContainer::new(),
             execution_hooks: exec_hooks,
+            execution_hook_changes,
+            next_execution_hook_id: 0,
             snapshots: Vec::new(),
         }
     }
@@ -702,8 +730,29 @@ impl IcicleEmulator {
         }
     }
 
+    // Hooks run while the execution hooks are borrowed, so a change a hook makes to them waits for the next
+    // instruction. Changes are applied in order, so a later direct change cannot overtake a queued one.
+    fn change_execution_hooks(&mut self, change: impl FnOnce(&mut ExecutionHooks) + 'static) {
+        match self.execution_hooks.try_borrow_mut() {
+            Ok(mut hooks) => {
+                hooks.apply_pending_changes();
+                change(&mut hooks);
+            }
+            Err(_) => self
+                .execution_hook_changes
+                .borrow_mut()
+                .push(Box::new(change)),
+        }
+    }
+
+    fn allocate_execution_hook_id(&mut self) -> u32 {
+        self.next_execution_hook_id += 1;
+        return self.next_execution_hook_id;
+    }
+
     pub fn add_block_hook(&mut self, callback: Box<dyn Fn(u64, u64)>) -> u32 {
-        let hook_id = self.execution_hooks.borrow_mut().add_block_hook(callback);
+        let hook_id = self.allocate_execution_hook_id();
+        self.change_execution_hooks(move |hooks| hooks.add_block_hook(hook_id, callback));
         return qualify_hook_id(hook_id, HookType::Block);
     }
 
@@ -713,15 +762,16 @@ impl IcicleEmulator {
     }
 
     pub fn add_execution_hook(&mut self, address: u64, callback: Box<dyn Fn(u64)>) -> u32 {
-        let hook_id = self
-            .execution_hooks
-            .borrow_mut()
-            .add_specific_hook(address, callback);
+        let hook_id = self.allocate_execution_hook_id();
+        self.change_execution_hooks(move |hooks| {
+            hooks.add_specific_hook(hook_id, address, callback)
+        });
         return qualify_hook_id(hook_id, HookType::ExecuteSpecific);
     }
 
     pub fn add_generic_execution_hook(&mut self, callback: Box<dyn Fn(u64)>) -> u32 {
-        let hook_id = self.execution_hooks.borrow_mut().add_generic_hook(callback);
+        let hook_id = self.allocate_execution_hook_id();
+        self.change_execution_hooks(move |hooks| hooks.add_generic_hook(hook_id, callback));
         return qualify_hook_id(hook_id, HookType::ExecuteGeneric);
     }
 
@@ -731,10 +781,10 @@ impl IcicleEmulator {
         size: u64,
         callback: Box<dyn Fn(u64)>,
     ) -> u32 {
-        let hook_id = self
-            .execution_hooks
-            .borrow_mut()
-            .add_range_hook(start, size, callback);
+        let hook_id = self.allocate_execution_hook_id();
+        self.change_execution_hooks(move |hooks| {
+            hooks.add_range_hook(hook_id, start, size, callback)
+        });
         return qualify_hook_id(hook_id, HookType::ExecuteRange);
     }
 
@@ -787,16 +837,18 @@ impl IcicleEmulator {
             HookType::Syscall => self.syscall_hooks.remove_hook(hook_id),
             HookType::Violation => self.violation_hooks.remove_hook(hook_id),
             HookType::Interrupt => self.interrupt_hooks.remove_hook(hook_id),
-            HookType::ExecuteGeneric => self
-                .execution_hooks
-                .borrow_mut()
-                .remove_generic_hook(hook_id),
-            HookType::ExecuteSpecific => self
-                .execution_hooks
-                .borrow_mut()
-                .remove_specific_hook(hook_id),
-            HookType::ExecuteRange => self.execution_hooks.borrow_mut().remove_range_hook(hook_id),
-            HookType::Block => self.execution_hooks.borrow_mut().remove_block_hook(hook_id),
+            HookType::ExecuteGeneric => {
+                self.change_execution_hooks(move |hooks| hooks.remove_generic_hook(hook_id))
+            }
+            HookType::ExecuteSpecific => {
+                self.change_execution_hooks(move |hooks| hooks.remove_specific_hook(hook_id))
+            }
+            HookType::ExecuteRange => {
+                self.change_execution_hooks(move |hooks| hooks.remove_range_hook(hook_id))
+            }
+            HookType::Block => {
+                self.change_execution_hooks(move |hooks| hooks.remove_block_hook(hook_id))
+            }
             HookType::Read => {
                 self.get_mem().remove_read_after_hook(hook_id);
                 ()
@@ -810,7 +862,7 @@ impl IcicleEmulator {
     }
 
     pub fn run_on_next_instruction(&mut self, callback: Box<dyn Fn()>) {
-        self.execution_hooks.borrow_mut().schedule(callback);
+        self.change_execution_hooks(move |hooks| hooks.schedule(callback));
     }
 
     pub fn map_memory(&mut self, address: u64, length: u64, permissions: u8) -> bool {
