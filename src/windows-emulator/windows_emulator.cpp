@@ -2313,6 +2313,14 @@ namespace sogen
 
     void windows_emulator::set_foreground_window(const hwnd window, const bool update_focus)
     {
+        // A later foreground change removes or undoes the host's pending activation (win32kfull's xxxLocalActivateWindow
+        // and xxxSetForegroundWindow2). That activation already took the foreground from the current foreground window
+        // there, so naming that window again is such a change too.
+        if (window != 0)
+        {
+            this->cancel_input_activations();
+        }
+
         const auto previous = this->process.foreground_window;
         if (previous == window)
         {
@@ -2358,6 +2366,33 @@ namespace sogen
         });
 
         this->apply_cursor_capture();
+    }
+
+    void windows_emulator::apply_input_activation(emulator_thread& thread)
+    {
+        const auto window = std::exchange(thread.pending_input_activation, hwnd{});
+        const auto* win = this->process.windows.get(window);
+        if (!win || win->thread_id != thread.id)
+        {
+            return;
+        }
+
+        if (thread.active_window != window)
+        {
+            thread.foreground_activation_allowed = false;
+            thread.foreground_activation_allowed_by_hide = false;
+            this->process.foreground_activation_allowed = false;
+        }
+
+        this->set_foreground_window(window);
+    }
+
+    void windows_emulator::cancel_input_activations()
+    {
+        for (auto& thread : this->process.threads | std::views::values)
+        {
+            thread.pending_input_activation = 0;
+        }
     }
 
     void windows_emulator::handle_ui_event(const ui_event& event)
@@ -2781,15 +2816,9 @@ namespace sogen
             }
         }
 
-        // win32kfull's xxxMouseActivate.
-        const auto activate_from_input = [&] {
-            if (thread->active_window != event.window)
-            {
-                thread->foreground_activation_allowed = false;
-                thread->foreground_activation_allowed_by_hide = false;
-                this->process.foreground_activation_allowed = false;
-            }
-            this->set_foreground_window(event.window);
+        const auto post_activation = [&] {
+            this->cancel_input_activations();
+            thread->pending_input_activation = event.window;
         };
 
         if (is_pointer_message(event.message))
@@ -2844,7 +2873,7 @@ namespace sogen
             // CMouseProcessor::UpdateForegroundForInput does: motion, releases and the wheel leave it.
             if (is_mouse_button_down_message(event.message))
             {
-                activate_from_input();
+                post_activation();
             }
 
             const auto target = route_pointer(this->process, event.window, point_x(l_param), point_y(l_param));
@@ -2863,7 +2892,16 @@ namespace sogen
         {
             // Backends report activation as one event so a guest activation and its host echo can be compared once.
             const bool activating = (event.wParam & 0xFFFF) != WA_INACTIVE;
-            const bool is_foreground = this->process.foreground_window == event.window;
+            auto foreground = this->process.foreground_window;
+            for (const auto& candidate : this->process.threads | std::views::values)
+            {
+                if (candidate.pending_input_activation != 0)
+                {
+                    foreground = candidate.pending_input_activation;
+                }
+            }
+
+            const bool is_foreground = foreground == event.window;
             if (activating == is_foreground)
             {
                 return;
@@ -2871,10 +2909,11 @@ namespace sogen
 
             if (activating)
             {
-                activate_from_input();
+                post_activation();
             }
             else
             {
+                this->cancel_input_activations();
                 this->set_foreground_window(0);
             }
             thread->post_message(*this, m, true);
@@ -2886,7 +2925,7 @@ namespace sogen
         }
         else if (event.message == WM_SETFOCUS)
         {
-            activate_from_input();
+            post_activation();
         }
 
         // Maintain the polled key state from key and mouse-button transitions. GetKeyState reports the high

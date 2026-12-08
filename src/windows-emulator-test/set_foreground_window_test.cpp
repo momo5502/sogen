@@ -9,6 +9,8 @@ namespace sogen::syscalls
     BOOL completion_NtUserSetForegroundWindow(const syscall_context& c);
     BOOL handle_NtUserClipCursor(const syscall_context& c, emulator_pointer rect_ptr);
     BOOL handle_NtUserGetClipCursor(const syscall_context& c, emulator_pointer rect_ptr);
+    BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
+                                  UINT msg_filter_max, UINT remove_message);
 }
 
 namespace sogen::test
@@ -99,6 +101,16 @@ namespace sogen::test
             {
                 EXPECT_EQ(TRUE, syscalls::handle_NtUserGetClipCursor(this->context, this->rect_buffer));
                 return this->emu.memory.read_memory<RECT>(this->rect_buffer);
+            }
+
+            void read_message(emulator_thread& reader)
+            {
+                auto& active_thread = this->emu.vcpu(0).active_thread;
+                auto* const caller = std::exchange(active_thread, &reader);
+                const emulator_object<msg> message{this->emu.memory,
+                                                   this->emu.memory.allocate_memory(0x1000, memory_permission::read_write)};
+                (void)syscalls::handle_NtUserPeekMessage(this->context, message, 0, 0, 0, PM_REMOVE);
+                active_thread = caller;
             }
 
             emulator_interfaces recording_ui()
@@ -206,5 +218,36 @@ namespace sogen::test
 
         EXPECT_EQ(corners(unclipped), corners(this->get_clip_cursor()));
         EXPECT_FALSE(this->ui->clip.has_value());
+    }
+
+    TEST_F(SetForegroundWindowTest, SettingTheForegroundWindowAgainCancelsAHostActivationAnotherThreadHasNotRead)
+    {
+        const auto window = this->create_window(WS_VISIBLE);
+        const auto other_window = this->create_window_of_another_thread();
+        ASSERT_EQ(TRUE, this->set_foreground_window(window));
+        this->emu.handle_ui_event({.window = other_window, .message = WM_ACTIVATE, .wParam = WA_ACTIVE});
+
+        ASSERT_EQ(TRUE, this->set_foreground_window(window));
+        auto& other_thread = *this->emu.process.find_thread_by_id(other_thread_id);
+        this->read_message(other_thread);
+
+        EXPECT_EQ(window, this->emu.process.user_handles.get_server_info().read().foregroundWindow);
+        EXPECT_NE(other_window, other_thread.active_window);
+    }
+
+    TEST_F(SetForegroundWindowTest, TheHostActivatingTheForegroundWindowAgainCancelsAHostActivationAnotherThreadHasNotRead)
+    {
+        const auto window = this->create_window(WS_VISIBLE);
+        const auto other_window = this->create_window_of_another_thread();
+        ASSERT_EQ(TRUE, this->set_foreground_window(window));
+        this->emu.handle_ui_event({.window = other_window, .message = WM_ACTIVATE, .wParam = WA_ACTIVE});
+
+        this->emu.handle_ui_event({.window = window, .message = WM_ACTIVATE, .wParam = WA_ACTIVE});
+        auto& other_thread = *this->emu.process.find_thread_by_id(other_thread_id);
+        this->read_message(other_thread);
+        this->read_message(this->context.thread());
+
+        EXPECT_EQ(window, this->emu.process.user_handles.get_server_info().read().foregroundWindow);
+        EXPECT_NE(other_window, other_thread.active_window);
     }
 }

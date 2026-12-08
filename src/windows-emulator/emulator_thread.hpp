@@ -732,6 +732,8 @@ namespace sogen
         // The same right, given back by hiding the last visible window: 10.0.26100's AllowForegroundActivateReason 16,
         // which IncVisWindows leaves alone.
         bool foreground_activation_allowed_by_hide{};
+        // QEVENT_ACTIVATE: the window the host activated, which the thread activates when it next reads its messages.
+        hwnd pending_input_activation{};
 
         std::vector<std::byte> last_registers{};
         // Set while the thread has not run since it was created or a context was written to it: what KxContextToKframes
@@ -1001,6 +1003,7 @@ namespace sogen
             buffer.write(this->focus_window);
             buffer.write(this->foreground_activation_allowed);
             buffer.write(this->foreground_activation_allowed_by_hide);
+            buffer.write(this->pending_input_activation);
 
             buffer.write_vector(this->last_registers);
             buffer.write_optional(this->trap_frame);
@@ -1104,6 +1107,7 @@ namespace sogen
             buffer.read(this->focus_window);
             buffer.read(this->foreground_activation_allowed);
             buffer.read(this->foreground_activation_allowed_by_hide);
+            buffer.read(this->pending_input_activation);
 
             buffer.read_vector(this->last_registers);
             buffer.read_optional(this->trap_frame);
