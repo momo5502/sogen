@@ -11,7 +11,7 @@ endif()
 
 file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/*.cpp")
 
-nanobind_add_module(sogen NB_SUPPRESS_WARNINGS ${SRC_FILES})
+nanobind_add_module(sogen NB_SUPPRESS_WARNINGS BACKEND_MODULE nanobind_backend ${SRC_FILES})
 
 if(SOGEN_DISABLE_NANOBIND_LEAK_WARNINGS)
   target_compile_definitions(sogen PRIVATE SOGEN_DISABLE_NANOBIND_LEAK_WARNINGS=1)
