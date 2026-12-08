@@ -1147,6 +1147,31 @@ namespace sogen::test
         EXPECT_EQ(gdt_base(), data_address);
     }
 
+    TEST_F(X8664BackendTest, UserCodeReloadsTheUserStackSegment)
+    {
+        constexpr uint16_t user_data_selector = 0x2B;
+        constexpr uint16_t user_code_selector = 0x33;
+        machine->write_memory<uint64_t>(data_address + (user_data_selector & ~7), 0x00CFF3000000FFFF);
+        machine->write_memory<uint64_t>(data_address + (user_code_selector & ~7), 0x00AFFB000000FFFF);
+        machine->load_gdt(data_address, 0x7F);
+        machine->reg<uint16_t>(x86_register::cs, user_code_selector);
+        machine->reg<uint16_t>(x86_register::ss, user_data_selector);
+
+        // mov ax, ss; mov ss, ax; mov eax, 9; syscall
+        load_code(std::array<uint8_t, 12>{0x66, 0x8C, 0xD0, 0x8E, 0xD0, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05});
+        std::vector<int> interrupts{};
+        machine->hook_interrupt([&](cpu_interface& raw, const int interrupt) {
+            interrupts.push_back(interrupt);
+            dynamic_cast<x86_64_cpu&>(raw).reg(x86_register::rip, code_address + 5);
+        });
+        stop_on_syscall();
+
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(interrupts, std::vector<int>{});
+        EXPECT_EQ(machine->reg<uint16_t>(x86_register::ss), user_data_selector);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 9u);
+    }
+
     TEST_F(X8664BackendTest, GuestAccessesMemoryThroughItsTranslationsAcrossRuns)
     {
         if constexpr (!host_reaches_high_addresses)
