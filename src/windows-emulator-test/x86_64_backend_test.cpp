@@ -346,6 +346,33 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 5u);
     }
 
+    TEST_F(X8664BackendTest, AesencRaisesInvalidOpcodeWhenCpuidHidesAesNi)
+    {
+        constexpr uint32_t aes_ni = 1u << 25;
+        const auto aesenc_address = code_address + 0x10;
+        // mov eax, 1; xor ecx, ecx; cpuid; syscall; nop padding
+        // aesenc xmm0, xmm1; mov eax, 9; syscall
+        load_code(std::array<uint8_t, 28>{0xB8, 0x01, 0x00, 0x00, 0x00, 0x31, 0xC9, 0x0F, 0xA2, 0x0F, 0x05, 0x90, 0x90, 0x90,
+                                          0x90, 0x90, 0x66, 0x0F, 0x38, 0xDC, 0xC1, 0xB8, 0x09, 0x00, 0x00, 0x00, 0x0F, 0x05});
+        stop_on_syscall();
+        ASSERT_TRUE(run_to_syscall());
+        if (machine->reg<uint32_t>(x86_register::ecx) & aes_ni)
+        {
+            GTEST_SKIP() << "The " << machine->get_name() << " backend advertises AES-NI";
+        }
+
+        machine->reg(x86_register::rip, aesenc_address);
+        std::vector<int> interrupts{};
+        machine->hook_interrupt([&](cpu_interface& raw, const int interrupt) {
+            interrupts.push_back(interrupt);
+            dynamic_cast<x86_64_cpu&>(raw).reg(x86_register::rip, aesenc_address + 5);
+        });
+
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(interrupts, std::vector<int>{6});
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 9u);
+    }
+
     TEST_F(X8664BackendTest, MemoryFaultsReachTheViolationHookAtTheFaultingInstruction)
     {
         ASSERT_TRUE(memory.allocate_memory(read_only_address, 0x1000, memory_permission::read));

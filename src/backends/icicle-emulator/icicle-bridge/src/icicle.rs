@@ -636,6 +636,11 @@ impl IcicleEmulator {
     }
 
     fn handle_interrupt(&mut self, code: i32) -> bool {
+        // Resuming without a hook would run the faulting instruction again forever.
+        if self.interrupt_hooks.is_empty() {
+            return false;
+        }
+
         self.interrupt_hooks.for_each_hook(|func| {
             func(code);
         });
@@ -654,6 +659,9 @@ impl IcicleEmulator {
             ExceptionCode::SelfModifyingCode => self.handle_self_modifying_code(),
             ExceptionCode::SoftwareBreakpoint => self.handle_interrupt(3),
             ExceptionCode::InvalidInstruction => self.handle_interrupt(6),
+            // The specification decodes these instructions but cannot run them, so the guest gets the #UD a
+            // processor without the extension raises, instead of the emulator stopping.
+            ExceptionCode::UnimplementedOp => self.handle_interrupt(6),
             ExceptionCode::DivisionException => self.handle_interrupt(0),
             _ => false,
         };
