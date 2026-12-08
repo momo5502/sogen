@@ -170,6 +170,20 @@ namespace sogen
 
     using FS_INFORMATION_CLASS = enum _FSINFOCLASS;
 
+    typedef enum _STORAGE_RESERVE_ID
+    {
+        StorageReserveIdNone = 0,
+        StorageReserveIdHard,
+        StorageReserveIdSoft,
+        StorageReserveIdUpdateScratch,
+        StorageReserveIdMax
+    } STORAGE_RESERVE_ID, *PSTORAGE_RESERVE_ID;
+
+    typedef struct _FILE_STORAGE_RESERVE_ID_INFORMATION
+    {
+        STORAGE_RESERVE_ID StorageReserveId;
+    } FILE_STORAGE_RESERVE_ID_INFORMATION, *PFILE_STORAGE_RESERVE_ID_INFORMATION;
+
     typedef enum _FILE_INFORMATION_CLASS
     {
         FileDirectoryInformation = 1,

@@ -93,8 +93,10 @@ namespace sogen::py
         memory.write_memory(address, buffer.data(), buffer.size());
     }
 
-    nb::bytes serialize_state_bytes(const windows_emulator& emulator)
+    nb::bytes serialize_state_bytes(windows_emulator& emulator)
     {
+        emulator.prepare_serialization();
+
         utils::buffer_serializer serializer{};
         emulator.serialize(serializer);
 

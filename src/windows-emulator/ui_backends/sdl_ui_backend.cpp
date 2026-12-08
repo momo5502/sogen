@@ -9,6 +9,7 @@
 #include <SDL3/SDL_vulkan.h>
 
 #include <future>
+#include <utils/finally.hpp>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -683,6 +684,8 @@ namespace sogen
         class sdl_ui_backend final : public ui_backend
         {
           public:
+            using ui_backend::present_surface;
+
             struct window_state
             {
                 ui_window_desc desc{};
@@ -730,6 +733,7 @@ namespace sogen
             void reset() override
             {
                 ++this->cursor_generation_;
+                ++this->presentation_generation_;
                 this->clear_system_cursors();
                 for (auto& [guest, state] : this->windows_)
                 {
@@ -1613,12 +1617,12 @@ namespace sogen
                 });
             }
 
-            void present_surface(const hwnd window, const ui_surface_desc& surface) override
+            void present_surface(const hwnd window, const ui_present_request& request) override
             {
                 // The queued command runs on the pump thread after this call returns, by which point the
                 // guest's pixel buffer may be gone, so take a private copy of it now.
                 std::vector<uint8_t> pixels;
-                auto copy = surface;
+                const auto& surface = request.surface;
                 if (surface.pixels && surface.stride > 0 && surface.height > 0)
                 {
                     const auto size = static_cast<size_t>(surface.stride) * static_cast<size_t>(surface.height);
@@ -1626,8 +1630,21 @@ namespace sogen
                     std::memcpy(pixels.data(), surface.pixels, size);
                 }
 
-                this->queue_or_run([this, window, copy, pixels = std::move(pixels)]() mutable {
-                    copy.pixels = pixels.empty() ? nullptr : pixels.data();
+                const auto generation = this->presentation_generation_.load();
+                this->queue_or_run([this, window, generation, pixels = std::move(pixels), request = ui_present_request{request}]() mutable {
+                    const auto complete = utils::finally([&] {
+                        if (request.completion)
+                        {
+                            request.completion();
+                        }
+                    });
+
+                    if (generation != this->presentation_generation_.load())
+                    {
+                        return;
+                    }
+
+                    request.surface.pixels = pixels.empty() ? nullptr : pixels.data();
 
                     // The render target is frequently a child window (e.g. a D3D/Vulkan swap-chain child),
                     // which has no SDL window of its own. Composite its surface onto the top-level
@@ -1639,11 +1656,30 @@ namespace sogen
                     }
                     if (state && ensure_renderer(*state))
                     {
-                        update_surface_texture(*state, copy);
+                        int current_vsync{};
+                        bool restore_vsync = false;
+
+                        if (request.vsync && SDL_GetRenderVSync(state->renderer, &current_vsync) &&
+                            current_vsync != static_cast<int>(*request.vsync))
+                        {
+                            restore_vsync = SDL_SetRenderVSync(state->renderer, *request.vsync);
+                            if (!restore_vsync)
+                            {
+                                SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "Cannot set presentation vsync: %s", SDL_GetError());
+                            }
+                        }
+
+                        update_surface_texture(*state, request.surface);
                         render_window(*state);
+
+                        if (restore_vsync && !SDL_SetRenderVSync(state->renderer, current_vsync))
+                        {
+                            SDL_LogWarn(SDL_LOG_CATEGORY_RENDER, "Cannot restore renderer vsync: %s", SDL_GetError());
+                        }
+
                         if (state->popup)
                         {
-                            state->popup_surface = copy;
+                            state->popup_surface = request.surface;
                             state->popup_pixels = std::move(pixels);
                         }
                     }
@@ -2378,6 +2414,7 @@ namespace sogen
 
             std::map<SDL_SystemCursor, std::unique_ptr<SDL_Cursor, cursor_deleter>> system_cursors_{};
             std::atomic<uint64_t> cursor_generation_{};
+            std::atomic<uint64_t> presentation_generation_{};
             std::array<bool, SDL_SCANCODE_COUNT> key_down_{};
             std::array<std::chrono::steady_clock::time_point, SDL_SCANCODE_COUNT> key_down_since_{};
             std::vector<pending_key_release> pending_key_releases_{};

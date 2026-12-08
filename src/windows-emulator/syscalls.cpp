@@ -927,7 +927,8 @@ namespace sogen
         uint64_t handle_NtUserQueryInputContext(const syscall_context& c, uint64_t input_context, uint32_t query_type);
         BOOL handle_NtUserDisableThreadIme();
         BOOL handle_NtUserGetPointerDevices();
-        BOOL handle_NtUserHwndQueryRedirectionInfo();
+        BOOL handle_NtUserHwndQueryRedirectionInfo(const syscall_context& c, hwnd window, uint32_t flags, emulator_pointer info_pointer,
+                                                   emulator_pointer size_pointer);
         BOOL handle_NtUserEnableNonClientDpiScaling();
         BOOL handle_NtUserSetImeHotKey();
         int16_t handle_NtUserVkKeyScanEx();
@@ -947,7 +948,7 @@ namespace sogen
         BOOL handle_NtUserSetWindowContextHelpId(const syscall_context& c, hwnd window, DWORD context_help_id);
 
         // syscalls/gdi.cpp:
-        NTSTATUS handle_NtDxgkIsFeatureEnabled();
+        NTSTATUS handle_NtDxgkIsFeatureEnabled(const syscall_context& c, emulator_object<EMU_D3DKMT_ISFEATUREENABLED> query);
         NTSTATUS handle_NtGdiInit(const syscall_context& c);
         NTSTATUS handle_NtGdiInit2(const syscall_context& c);
         uint32_t handle_NtGdiGetDeviceCaps(const syscall_context& c, hdc dc, uint32_t index);
@@ -1085,13 +1086,33 @@ namespace sogen
         NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters);
         NTSTATUS handle_NtGdiDdDDIEnumAdapters2(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS2> enum_adapters);
         NTSTATUS handle_NtDxgkEnumAdapters3(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS3> enum_adapters);
+        NTSTATUS handle_NtGdiDdDDIQueryStatistics(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYSTATISTICS> query);
         NTSTATUS handle_NtDxgkGetProperties(const syscall_context& c, emulator_object<EMU_D3DKMT_GET_PROPERTIES> get_properties);
+        NTSTATUS handle_NtDxgkSetProperties(const syscall_context& c, emulator_object<EMU_D3DKMT_GET_PROPERTIES> set_properties);
         NTSTATUS handle_NtGdiDdDDICloseAdapter();
         NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query_adapter);
         NTSTATUS handle_NtGdiDdDDICreateDevice(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATEDEVICE> device_desc);
+        NTSTATUS handle_NtGdiDdDDISetQueuedLimit(const syscall_context& c, emulator_object<EMU_D3DKMT_SETQUEUEDLIMIT> request);
+        NTSTATUS handle_NtGdiDdDDISetContextInProcessSchedulingPriority(
+            const syscall_context& c, emulator_object<EMU_D3DKMT_SETCONTEXTINPROCESSSCHEDULINGPRIORITY> request);
+        NTSTATUS handle_NtGdiDdDDIMakeResident(const syscall_context& c, emulator_object<EMU_D3DDDI_MAKERESIDENT> request);
+        NTSTATUS handle_NtGdiDdDDIShareObjects(const syscall_context& c, uint32_t object_count, emulator_pointer object_handles,
+                                               emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                               ACCESS_MASK desired_access, emulator_object<handle> shared_handle);
+        NTSTATUS handle_NtGdiDdDDICreatePagingQueue(const syscall_context& c,
+                                                    emulator_object<EMU_D3DKMT_CREATEPAGINGQUEUE> paging_queue_desc);
+        NTSTATUS handle_NtGdiDdDDIDestroyPagingQueue(const syscall_context& c, emulator_object<UINT32> paging_queue_handle);
+        NTSTATUS handle_NtGdiDdDDICreateSynchronizationObject(const syscall_context& c,
+                                                              emulator_object<EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2> sync_object_desc);
+        NTSTATUS handle_NtGdiDdDDIDestroySynchronizationObject(const syscall_context& c,
+                                                               emulator_object<EMU_D3DKMT_DESTROYSYNCHRONIZATIONOBJECT> sync_object_desc);
         NTSTATUS handle_NtGdiDdDDIEscape(const syscall_context& c, emulator_object<EMU_D3DKMT_ESCAPE> escape_desc);
         NTSTATUS handle_NtGdiDdDDICreateContext(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATECONTEXT> context_desc);
+        NTSTATUS handle_NtGdiDdDDICreateContextVirtual(const syscall_context& c,
+                                                       emulator_object<EMU_D3DKMT_CREATECONTEXTVIRTUAL> context_desc);
         NTSTATUS handle_NtGdiDdDDIRender(const syscall_context& c, emulator_object<EMU_D3DKMT_RENDER> render_desc);
+        NTSTATUS handle_NtGdiDdDDISubmitCommand(const syscall_context& c, emulator_object<EMU_D3DKMT_SUBMITCOMMAND> submit_command_desc);
+        NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
         NTSTATUS handle_NtGdiDdDDICreateAllocation(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATEALLOCATION> allocation_desc);
         NTSTATUS handle_NtGdiDdDDIQueryResourceInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYRESOURCEINFO> resource_info);
         NTSTATUS handle_NtGdiDdDDIOpenResource(const syscall_context& c, emulator_object<EMU_D3DKMT_OPENRESOURCE> open_resource);
@@ -1101,6 +1122,8 @@ namespace sogen
                                                      emulator_object<EMU_D3DKMT_GETDISPLAYMODELIST> display_mode_list);
         NTSTATUS handle_NtGdiDdDDIGetSharedPrimaryHandle(const syscall_context& c,
                                                          emulator_object<EMU_D3DKMT_GETSHAREDPRIMARYHANDLE> shared_primary);
+        NTSTATUS handle_NtGdiDdDDIConfigureSharedResource(const syscall_context& c,
+                                                          emulator_object<EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE> request);
         NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state);
         NTSTATUS handle_NtGdiDdDDIMarkDeviceAsError(const syscall_context& c, emulator_object<EMU_D3DKMT_MARKDEVICEASERROR> mark_error);
         NTSTATUS handle_NtGdiDdDDIGetCachedHybridQueryValue(const syscall_context& c, emulator_object<uint32_t> value);
@@ -1111,8 +1134,8 @@ namespace sogen
                                                      emulator_object<EMU_D3DKMT_DESTROYALLOCATION2> destroy_allocation);
         NTSTATUS handle_NtGdiDdDDIDestroyAllocation(const syscall_context& c,
                                                     emulator_object<EMU_D3DKMT_DESTROYALLOCATION> destroy_allocation);
-        NTSTATUS handle_NtGdiDdDDIDestroyContext();
-        NTSTATUS handle_NtGdiDdDDIDestroyDevice();
+        NTSTATUS handle_NtGdiDdDDIDestroyContext(const syscall_context& c, emulator_object<uint32_t> context_desc);
+        NTSTATUS handle_NtGdiDdDDIDestroyDevice(const syscall_context& c, emulator_object<uint32_t> device_desc);
         NTSTATUS handle_NtGdiDdDDICreateDCFromMemory(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create_dc);
         NTSTATUS handle_NtGdiDdDDIDestroyDCFromMemory(const syscall_context& c, emulator_object<EMU_D3DKMT_DESTROYDCFROMMEMORY> destroy_dc);
         NTSTATUS handle_NtGdiDdDDIOpenAdapterFromLuid(const syscall_context& c,
@@ -1123,10 +1146,21 @@ namespace sogen
         NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(
             const syscall_context& c, emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU> wait_desc);
         NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromGpu();
-        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromCpu();
+        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromGpu2(
+            const syscall_context& c, emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2> signal_desc);
+        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromCpu(
+            const syscall_context& c, emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU> signal_desc);
 
         // syscalls/composition.cpp:
-        NTSTATUS handle_NtUnBindCompositionSurface();
+        NTSTATUS handle_NtCreateCompositionSurfaceHandle(const syscall_context& c,
+                                                         emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                                         ACCESS_MASK desired_access, emulator_object<handle> surface_handle);
+        NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
+                                                 uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
+        NTSTATUS handle_NtUnBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags);
+        NTSTATUS handle_NtNotifyPresentToCompositionSurface(const syscall_context& c, handle surface_handle,
+                                                            emulator_pointer present_history_token);
+        NTSTATUS handle_NtQueryCompositionSurfaceStatistics(const syscall_context& c, handle surface_handle, emulator_pointer statistics);
 
         // syscalls/trace.cpp:
         NTSTATUS handle_NtTraceControl(const syscall_context& c, ULONG function_code, uint64_t input_buffer, ULONG input_buffer_length,
@@ -2368,19 +2402,33 @@ namespace sogen
         add_handler(NtGdiDdDDIEnumAdapters);
         add_handler(NtGdiDdDDIEnumAdapters2);
         add_handler(NtDxgkEnumAdapters3);
+        add_handler(NtGdiDdDDIQueryStatistics);
         add_handler(NtDxgkGetProperties);
+        add_handler(NtDxgkSetProperties);
         add_handler(NtGdiDdDDICloseAdapter);
         add_handler(NtGdiDdDDIQueryAdapterInfo);
         add_handler(NtGdiDdDDICreateDevice);
+        add_handler(NtGdiDdDDISetQueuedLimit);
+        add_handler(NtGdiDdDDISetContextInProcessSchedulingPriority);
+        add_handler(NtGdiDdDDIMakeResident);
+        add_handler(NtGdiDdDDIShareObjects);
+        add_handler(NtGdiDdDDICreatePagingQueue);
+        add_handler(NtGdiDdDDIDestroyPagingQueue);
+        add_handler(NtGdiDdDDICreateContextVirtual);
+        add_handler(NtGdiDdDDICreateSynchronizationObject);
+        add_handler(NtGdiDdDDIDestroySynchronizationObject);
         add_handler(NtGdiDdDDIEscape);
         add_handler(NtGdiDdDDICreateContext);
         add_handler(NtGdiDdDDIRender);
+        add_handler(NtGdiDdDDISubmitCommand);
+        add_handler(NtGdiDdDDIPresent);
         add_handler(NtGdiDdDDICreateAllocation);
         add_handler(NtGdiDdDDIQueryResourceInfo);
         add_handler(NtGdiDdDDIOpenResource);
         add_handler(NtGdiDdDDILock);
         add_handler(NtGdiDdDDIGetDisplayModeList);
         add_handler(NtGdiDdDDIGetSharedPrimaryHandle);
+        add_handler(NtGdiDdDDIConfigureSharedResource);
         add_handler(NtGdiDdDDIGetDeviceState);
         add_handler(NtGdiDdDDIMarkDeviceAsError);
         add_handler(NtGdiDdDDIGetCachedHybridQueryValue);
@@ -2403,8 +2451,13 @@ namespace sogen
         add_handler(NtGdiDdDDIWaitForSynchronizationObjectFromGpu);
         add_handler(NtGdiDdDDIWaitForSynchronizationObjectFromCpu);
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromGpu);
+        add_handler(NtGdiDdDDISignalSynchronizationObjectFromGpu2);
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromCpu);
+        add_handler(NtCreateCompositionSurfaceHandle);
+        add_handler(NtBindCompositionSurface);
         add_handler(NtUnBindCompositionSurface);
+        add_handler(NtNotifyPresentToCompositionSurface);
+        add_handler(NtQueryCompositionSurfaceStatistics);
         add_handler(NtGdiSelectFont);
         add_handler(NtGdiFillRgn);
         add_handler(NtUserInitThreadCoreMessagingIocp2);

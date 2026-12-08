@@ -20,6 +20,7 @@
 #include "windows_objects.hpp"
 #include "emulator_thread.hpp"
 #include "port.hpp"
+#include "dxgk_state.hpp"
 #include "user_handle_table.hpp"
 #include "wnf_state.hpp"
 #include "clipboard.hpp"
@@ -288,175 +289,6 @@ namespace sogen
                 buffer.read(this->atom);
                 buffer.read(this->name);
                 buffer.read(this->synthesised);
-            }
-        };
-
-        struct dxgk_state
-        {
-            struct dxgk_allocation
-            {
-                uint32_t resource_handle{};
-                uint64_t backing_memory{};
-                uint64_t backing_size{};
-
-                void serialize(utils::buffer_serializer& buffer) const
-                {
-                    buffer.write(this->resource_handle);
-                    buffer.write(this->backing_memory);
-                    buffer.write(this->backing_size);
-                }
-
-                void deserialize(utils::buffer_deserializer& buffer)
-                {
-                    buffer.read(this->resource_handle);
-                    buffer.read(this->backing_memory);
-                    buffer.read(this->backing_size);
-                }
-            };
-
-            struct dxgk_buffer
-            {
-                uint64_t address{};
-                uint32_t size{};
-
-                void serialize(utils::buffer_serializer& buffer) const
-                {
-                    buffer.write(this->address);
-                    buffer.write(this->size);
-                }
-
-                void deserialize(utils::buffer_deserializer& buffer)
-                {
-                    buffer.read(this->address);
-                    buffer.read(this->size);
-                }
-            };
-
-            uint32_t next_resource_handle{0x8000};
-            uint32_t next_allocation_handle{0x9000};
-            std::map<uint32_t, dxgk_allocation> allocations{};
-
-            dxgk_buffer command_buffer{};
-            dxgk_buffer allocation_list{};
-            dxgk_buffer patch_location_list{};
-
-            static void reserve_buffer(memory_manager& memory, dxgk_buffer& buffer, const uint32_t size)
-            {
-                if (buffer.address != 0 && buffer.size >= size)
-                {
-                    return;
-                }
-
-                if (buffer.address != 0)
-                {
-                    memory.release_memory(buffer.address, 0);
-                }
-
-                const auto aligned_size = static_cast<uint32_t>(page_align_up(size));
-
-                buffer.address = memory.allocate_memory(aligned_size, memory_permission::read_write);
-                buffer.size = aligned_size;
-
-                const std::vector<uint8_t> zeros(aligned_size, 0);
-                memory.write_memory(buffer.address, zeros.data(), zeros.size());
-            }
-
-            uint32_t create_resource()
-            {
-                return ++this->next_resource_handle;
-            }
-
-            uint32_t create_allocation(memory_manager& memory, const uint32_t resource_handle, uint64_t backing_size)
-            {
-                if (backing_size == 0)
-                {
-                    backing_size = 0x1000; // fallback size
-                }
-
-                const auto aligned_size = static_cast<uint64_t>(page_align_up(backing_size));
-                const auto backing_memory = memory.allocate_memory(static_cast<size_t>(aligned_size), memory_permission::read_write);
-
-                const uint32_t handle = ++this->next_allocation_handle;
-
-                this->allocations[handle] = {
-                    .resource_handle = resource_handle,
-                    .backing_memory = backing_memory,
-                    .backing_size = aligned_size,
-                };
-
-                return handle;
-            }
-
-            const dxgk_allocation* get_allocation(const uint32_t handle) const
-            {
-                const auto it = this->allocations.find(handle);
-                if (it == this->allocations.end())
-                {
-                    return nullptr;
-                }
-
-                return &it->second;
-            }
-
-            bool destroy_allocation(memory_manager& memory, const uint32_t handle)
-            {
-                const auto it = this->allocations.find(handle);
-                if (it == this->allocations.end())
-                {
-                    return false;
-                }
-
-                if (it->second.backing_memory != 0)
-                {
-                    memory.release_memory(it->second.backing_memory, 0);
-                }
-
-                this->allocations.erase(it);
-                return true;
-            }
-
-            size_t destroy_resource_allocations(memory_manager& memory, const uint32_t resource_handle)
-            {
-                size_t destroy_count = 0;
-
-                for (auto it = this->allocations.begin(); it != this->allocations.end();)
-                {
-                    if (it->second.resource_handle != resource_handle)
-                    {
-                        ++it;
-                        continue;
-                    }
-
-                    if (it->second.backing_memory != 0)
-                    {
-                        memory.release_memory(it->second.backing_memory, 0);
-                    }
-
-                    it = this->allocations.erase(it);
-                    ++destroy_count;
-                }
-
-                return destroy_count;
-            }
-
-            void serialize(utils::buffer_serializer& buffer) const
-            {
-                buffer.write(this->next_resource_handle);
-                buffer.write(this->next_allocation_handle);
-                buffer.write_map(this->allocations);
-                buffer.write(this->command_buffer);
-                buffer.write(this->allocation_list);
-                buffer.write(this->patch_location_list);
-            }
-
-            void deserialize(utils::buffer_deserializer& buffer)
-            {
-                buffer.read(this->next_resource_handle);
-                buffer.read(this->next_allocation_handle);
-                buffer.read_map(this->allocations);
-                buffer.read(this->command_buffer);
-                buffer.read(this->allocation_list);
-                buffer.read(this->patch_location_list);
             }
         };
 
@@ -820,6 +652,9 @@ namespace sogen
         utils::insensitive_u16string_map<file_lock_ranges> file_locks{};
         handle_store<handle_types::section, section> sections{};
         handle_store<handle_types::device, io_device_container> devices{};
+
+        handle_store<handle_types::dxgk_shared_object, dxgk_shared_object> dxgk_shared_objects{};
+        handle_store<handle_types::composition_surface, composition_surface> composition_surfaces{};
 
         struct working_device
         {

@@ -331,6 +331,81 @@ namespace sogen
 
     static_assert(sizeof(EMU_D3DKMT_ENUMADAPTERS3) == 0x18);
 
+    struct EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION
+    {
+        UINT32 NbSegments;
+        UINT32 NodeCount;
+        UINT32 VidPnSourceCount;
+        UINT32 VSyncEnabled;
+        UINT32 TdrDetectedCount;
+        UINT32 Padding;
+        int64_t ZeroLengthDmaBuffers;
+        UINT64 RestartedPeriod;
+        UINT8 Counters[672];
+        UINT64 Flags;
+        UINT64 Reserved[7];
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION) == 0x308);
+    static_assert(offsetof(EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION, Flags) == 0x2C8);
+
+    struct EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION
+    {
+        UINT64 CommitLimit;
+        UINT64 BytesCommitted;
+        UINT64 BytesResident;
+        UINT64 TotalBytesEvicted;
+        UINT32 AllocsCommitted;
+        UINT32 AllocsResident;
+        UINT32 Aperture;
+        UINT32 Padding;
+        UINT64 TotalBytesEvictedByPriority[5];
+        UINT64 SystemMemoryEndAddress;
+        UINT64 PowerFlags;
+        UINT64 SegmentProperties;
+        UINT64 Reserved[5];
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION) == 0x98);
+
+    enum class EMU_D3DKMT_QUERYSTATISTICS_TYPE : UINT32
+    {
+        Adapter2 = 11,
+        Segment2 = 12,
+    };
+
+    struct EMU_D3DKMT_QUERYSTATISTICS
+    {
+        EMU_D3DKMT_QUERYSTATISTICS_TYPE Type;
+        LUID AdapterLuid;
+        UINT64 hProcess;
+
+        union
+        {
+            UINT8 QueryResult[0x308];
+            EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION AdapterInformation;
+            EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION SegmentInformation;
+        };
+
+        union
+        {
+            struct
+            {
+                UINT16 PhysicalAdapterIndex;
+            } QueryAdapter2;
+
+            struct
+            {
+                UINT16 PhysicalAdapterIndex;
+                UINT16 SegmentId;
+            } QuerySegment2;
+        };
+    };
+
+    static_assert(offsetof(EMU_D3DKMT_QUERYSTATISTICS, QueryResult) == 0x18);
+    static_assert(offsetof(EMU_D3DKMT_QUERYSTATISTICS, QueryAdapter2) == 0x320);
+    static_assert(sizeof(EMU_D3DKMT_QUERYSTATISTICS) == 0x328);
+
     struct EMU_D3DKMT_GET_PROPERTIES
     {
         UINT32 PropertyId;
@@ -339,6 +414,16 @@ namespace sogen
         UINT64 pBuffer;
         UINT64 Reserved2[2];
     };
+
+    struct EMU_DXGK_PREFERRED_ADAPTER_INFO
+    {
+        UINT32 LuidLow;
+        UINT32 LuidHigh;
+        UINT32 SourceId;
+        UINT32 Flags;
+    };
+
+    static_assert(sizeof(EMU_DXGK_PREFERRED_ADAPTER_INFO) == 0x10);
 
     enum class KMTQAITYPE : UINT32
     {
@@ -429,9 +514,29 @@ namespace sogen
         UINT32 PrivateDriverDataSize;
     };
 
+    struct EMU_DXGK_ISFEATUREENABLED_RESULT
+    {
+        UINT16 Version;
+        UINT16 Value;
+    };
+
+    struct EMU_D3DKMT_ISFEATUREENABLED
+    {
+        UINT32 hAdapter;
+        UINT32 FeatureId;
+        EMU_DXGK_ISFEATUREENABLED_RESULT Result;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_ISFEATUREENABLED) == 0xC);
+
     struct EMU_D3DKMT_CREATEDEVICE
     {
-        UINT64 hAdapter;
+        union
+        {
+            UINT32 hAdapter;
+            UINT64 pAdapter;
+        };
+
         UINT32 Flags;
         UINT32 hDevice;
         UINT64 pCommandBuffer;
@@ -441,6 +546,122 @@ namespace sogen
         UINT64 pPatchLocationList;
         UINT32 PatchLocationListSize;
     };
+
+    static_assert(sizeof(EMU_D3DKMT_CREATEDEVICE) == 0x40);
+    static_assert(offsetof(EMU_D3DKMT_CREATEDEVICE, Flags) == 0x8);
+    static_assert(offsetof(EMU_D3DKMT_CREATEDEVICE, hDevice) == 0xC);
+
+    struct EMU_D3DKMT_CREATEPAGINGQUEUE
+    {
+        UINT32 hDevice;
+        UINT32 Priority;
+        UINT32 hPagingQueue;
+        UINT32 hSyncObject;
+        UINT64 FenceValueCPUVirtualAddress;
+        UINT32 PhysicalAdapterIndex;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_CREATEPAGINGQUEUE) == 0x20);
+
+    struct EMU_D3DKMT_CREATECONTEXTVIRTUAL
+    {
+        UINT32 hDevice;
+        UINT32 NodeOrdinal;
+        UINT32 EngineAffinity;
+        UINT32 Flags;
+        UINT64 pPrivateDriverData;
+        UINT32 PrivateDriverDataSize;
+        UINT32 ClientHint;
+        UINT32 hContext;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_CREATECONTEXTVIRTUAL) == 0x28);
+
+    struct EMU_D3DKMT_SETCONTEXTINPROCESSSCHEDULINGPRIORITY
+    {
+        UINT32 hContext;
+        INT32 Priority;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_SETCONTEXTINPROCESSSCHEDULINGPRIORITY) == 0x8);
+
+    struct EMU_D3DKMT_SETQUEUEDLIMIT
+    {
+        UINT32 hDevice;
+        UINT32 Type;
+
+        union
+        {
+            UINT32 QueuedPresentLimit;
+
+            struct
+            {
+                UINT32 VidPnSourceId;
+                UINT32 QueuedPendingFlipLimit;
+            } PendingFlip;
+        };
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_SETQUEUEDLIMIT) == 0x10);
+
+    struct EMU_D3DDDI_MAKERESIDENT
+    {
+        UINT32 hPagingQueue;
+        UINT32 NumAllocations;
+        UINT64 AllocationList;
+        UINT64 PriorityList;
+        UINT32 Flags;
+        UINT64 PagingFenceValue;
+        UINT64 NumBytesToTrim;
+    };
+
+    static_assert(sizeof(EMU_D3DDDI_MAKERESIDENT) == 0x30);
+    static_assert(offsetof(EMU_D3DDDI_MAKERESIDENT, PagingFenceValue) == 0x20);
+
+    struct EMU_D3DDDI_SYNCHRONIZATIONOBJECTINFO2
+    {
+        UINT32 Type;
+        UINT32 Flags;
+
+        union
+        {
+            struct
+            {
+                UINT64 InitialFenceValue;
+                UINT64 FenceValueCPUVirtualAddress;
+                UINT64 FenceValueGPUVirtualAddress;
+                UINT32 EngineAffinity;
+                UINT32 Padding;
+            } MonitoredFence;
+
+            UINT64 Reserved[8];
+        } Value;
+
+        UINT32 SharedHandle;
+    };
+
+    static_assert(sizeof(EMU_D3DDDI_SYNCHRONIZATIONOBJECTINFO2) == 0x50);
+    static_assert(offsetof(EMU_D3DDDI_SYNCHRONIZATIONOBJECTINFO2, Value) == 0x8);
+    static_assert(offsetof(EMU_D3DDDI_SYNCHRONIZATIONOBJECTINFO2, SharedHandle) == 0x48);
+
+    struct EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2
+    {
+        UINT32 hDevice;
+        UINT32 padding;
+        EMU_D3DDDI_SYNCHRONIZATIONOBJECTINFO2 Info;
+        UINT32 hSyncObject;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2) == 0x60);
+    static_assert(offsetof(EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2, Info) == 0x8);
+    static_assert(offsetof(EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2, hSyncObject) == 0x58);
+
+    struct EMU_D3DKMT_DESTROYSYNCHRONIZATIONOBJECT
+    {
+        UINT32 hSyncObject;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_DESTROYSYNCHRONIZATIONOBJECT) == 0x4);
 
     struct EMU_D3DKMT_ESCAPE
     {
@@ -497,6 +718,69 @@ namespace sogen
 
     static_assert(sizeof(EMU_D3DKMT_RENDER) == 368);
 
+    struct EMU_D3DKMT_SUBMITCOMMAND
+    {
+        UINT64 Commands;
+        UINT32 CommandLength;
+        UINT32 Flags;
+        UINT64 PresentHistoryToken;
+        UINT32 BroadcastContextCount;
+        UINT32 BroadcastContext[64];
+        UINT64 pPrivateDriverData;
+        UINT32 PrivateDriverDataSize;
+        UINT32 NumPrimaries;
+        UINT32 WrittenPrimaries[16];
+        UINT32 NumHistoryBuffers;
+        UINT64 HistoryBufferArray;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_SUBMITCOMMAND) == 0x180);
+    static_assert(offsetof(EMU_D3DKMT_SUBMITCOMMAND, CommandLength) == 0x8);
+    static_assert(offsetof(EMU_D3DKMT_SUBMITCOMMAND, BroadcastContext) == 0x1C);
+    static_assert(offsetof(EMU_D3DKMT_SUBMITCOMMAND, pPrivateDriverData) == 0x120);
+    static_assert(offsetof(EMU_D3DKMT_SUBMITCOMMAND, HistoryBufferArray) == 0x178);
+
+    inline constexpr uint32_t d3dkmt_present_redirected_flip = 0x8000;
+
+    struct EMU_D3DKMT_PRESENT
+    {
+        UINT32 hContext;
+        UINT32 Padding0;
+        UINT64 hWindow;
+        UINT32 VidPnSourceId;
+        UINT32 hSource;
+        UINT32 hDestination;
+        UINT32 Color;
+        RECT DstRect;
+        RECT SrcRect;
+        UINT32 SubRectCnt;
+        UINT32 Padding1;
+        UINT64 pSrcSubRects;
+        UINT32 PresentCount;
+        UINT32 FlipInterval;
+        UINT32 Flags;
+        UINT32 BroadcastContextCount;
+    };
+
+    struct EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE
+    {
+        uint32_t device;
+        uint32_t resource;
+        BOOLEAN is_dwm;
+        uint64_t process;
+        BOOLEAN allow_access;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE) == 0x20);
+    static_assert(offsetof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE, process) == 0x10);
+    static_assert(offsetof(EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE, allow_access) == 0x18);
+
+    static_assert(sizeof(EMU_D3DKMT_PRESENT) == 0x60);
+    static_assert(offsetof(EMU_D3DKMT_PRESENT, hWindow) == 0x8);
+    static_assert(offsetof(EMU_D3DKMT_PRESENT, hSource) == 0x14);
+    static_assert(offsetof(EMU_D3DKMT_PRESENT, Flags) == 0x58);
+    static_assert(offsetof(EMU_D3DKMT_PRESENT, BroadcastContextCount) == 0x5C);
+
     struct EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU
     {
         UINT32 hDevice;
@@ -509,6 +793,41 @@ namespace sogen
     };
 
     static_assert(sizeof(EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU) == 40);
+
+    struct EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU
+    {
+        UINT32 hDevice;
+        UINT32 ObjectCount;
+        UINT64 ObjectHandleArray;
+        UINT64 FenceValueArray;
+        UINT32 Flags;
+        UINT32 Padding;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU) == 32);
+
+    struct EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2
+    {
+        UINT32 ObjectCount;
+        UINT32 Padding;
+        UINT64 ObjectHandleArray;
+        UINT32 Flags;
+        UINT32 BroadcastContextCount;
+        UINT64 BroadcastContextArray;
+
+        union
+        {
+            UINT64 FenceValue;
+            UINT64 CpuEventHandle;
+            UINT64 MonitoredFenceValueArray;
+            UINT64 Reserved[8];
+        } Value;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2) == 0x60);
+    static_assert(offsetof(EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2, ObjectHandleArray) == 0x8);
+    static_assert(offsetof(EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2, BroadcastContextArray) == 0x18);
+    static_assert(offsetof(EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2, Value) == 0x20);
 
     struct EMU_D3DDDI_ALLOCATIONINFO
     {
@@ -594,7 +913,7 @@ namespace sogen
         union
         {
             UINT32 State;
-            UINT32 DeviceExecutionState;
+            UINT32 ExecutionState;
             UINT32 PresentState;
             UINT32 ResetState;
         };

@@ -1070,17 +1070,10 @@ namespace sogen
         LUID adapterId;
         UINT32 sourceId;
 
-        uint8_t padding_0014[836 - 20];
-
-        UINT32 VendorID;
-        UINT32 DeviceID;
-        UINT32 SubSysID0;
-        UINT32 SubSysID1;
-        UINT32 RevisionID;
-        UINT32 WddmVersion;
-        char16_t AdapterDesc[128];
-
-        uint8_t padding_045C[1644 - 1116];
+        EMU_DISPLAY_INFO_DEVICE_BLOCK DisplayAdapter;
+        uint8_t padding_0338[0x340 - 0x338];
+        EMU_DISPLAY_INFO_DEVICE_BLOCK RenderAdapter;
+        uint8_t padding_0664[1644 - 0x664];
 
         INT32 DisplayLeft;
         INT32 DisplayTop;
@@ -1103,8 +1096,8 @@ namespace sogen
     static_assert(sizeof(EMU_GET_DISPLAY_INFO_EX) == 2056);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, adapterId) == 8);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, sourceId) == 16);
-    static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, VendorID) == 836);
-    static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, AdapterDesc) == 860);
+    static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, DisplayAdapter) == 20);
+    static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, RenderAdapter) == 832);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, DisplayLeft) == 1644);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, DeviceName) == 1660);
     static_assert(offsetof(EMU_GET_DISPLAY_INFO_EX, FailurePoint) == 2024);

@@ -80,6 +80,16 @@ namespace sogen
                 return STATUS_HANDLE_NOT_CLOSABLE;
             }
 
+            if (value.type == handle_types::composition_surface)
+            {
+                auto* surface = c.proc.composition_surfaces.get(h);
+                if (surface && surface->ref_count == 1)
+                {
+                    c.proc.release_object(surface->binding.present_limit_semaphore);
+                    surface->binding = {};
+                }
+            }
+
             if (value.type == handle_types::thread_state_change)
             {
                 const auto* state = c.proc.thread_state_changes.get(h);

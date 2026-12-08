@@ -9,8 +9,11 @@
 
 #include <array>
 #include <bit>
+#include <cstddef>
+#include <cstring>
 #include <limits>
 #include <utils/buffer_accessor.hpp>
+#include <utils/finally.hpp>
 
 // #define ENABLE_DXGK_LOGGING
 
@@ -19,6 +22,9 @@ namespace sogen
 
     namespace syscalls
     {
+
+        NTSTATUS handle_NtWaitForSingleObject(const syscall_context& c, handle h, BOOLEAN alertable,
+                                              emulator_object<LARGE_INTEGER> timeout);
         uint32_t handle_NtGdiDeleteObjectApp(const syscall_context& c, uint32_t handle_value);
 
         namespace
@@ -371,35 +377,6 @@ namespace sogen
             };
 
             static_assert(sizeof(gdi_batch_delete_object) == 0x10);
-
-            constexpr uint32_t k_dxgk_adapter_count = 1;
-            constexpr uint32_t k_dxgk_adapter_handle = 0x4000;
-            constexpr uint32_t k_dxgk_device_handle = 0x5000;
-            constexpr uint32_t k_dxgk_context_handle = 0x6000;
-            constexpr uint32_t k_dxgk_shared_primary_handle = 0x7000;
-            constexpr LUID k_dxgk_adapter_luid = {.LowPart = 0x1000, .HighPart = 0};
-            // Stable emulator-only unique adapter id. Sequential, not a host device.
-            constexpr GUID k_dxgk_adapter_unique_id = {
-                .Data1 = 0x00000001, .Data2 = 0x0002, .Data3 = 0x0003, .Data4 = {0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
-            constexpr uint32_t k_dxgk_adapter_source_count = 1;
-            constexpr uint32_t k_dxgk_command_buffer_size = 0x1000;
-            constexpr uint32_t k_dxgk_allocation_list_entry_size = 8;
-            constexpr uint32_t k_dxgk_patch_location_list_entry_size = 24;
-            constexpr uint32_t k_dxgk_allocation_list_count = 512;
-            constexpr uint32_t k_dxgk_patch_location_list_count = 512;
-            // Upper bounds on the guest-requested submission-buffer sizes. The guest is untrusted, so cap the
-            // NewCommandBufferSize / New*ListSize fields before they size a host allocation -- otherwise a
-            // crafted D3DKMT_RENDER can force a multi-gigabyte host allocation, and count * entry_size can
-            // overflow uint32. With these caps the byte sizes stay well under 4 GiB.
-            constexpr uint32_t k_dxgk_max_command_buffer_size = 0x4000000; // 64 MiB
-            constexpr uint32_t k_dxgk_max_list_count = 0x10000;            // 64k entries (<= 1.5 MiB of list bytes)
-            constexpr uint64_t k_dxgk_dedicated_video_memory_size = 4ull * 1024 * 1024 * 1024;
-            constexpr uint64_t k_dxgk_shared_system_memory_size = 8ull * 1024 * 1024 * 1024;
-            constexpr uint32_t k_dxgk_open_resource_resource_private_size = 0x18;
-            constexpr uint32_t k_dxgk_open_resource_allocation_private_size = 0x18;
-            constexpr uint32_t k_dxgk_open_resource_descriptor_size = 0x80;
-            constexpr uint32_t k_dxgk_open_resource_total_private_size =
-                k_dxgk_open_resource_allocation_private_size + k_dxgk_open_resource_descriptor_size;
 
             uint64_t ensure_gdi_shared_table(const syscall_context& c)
             {
@@ -2906,18 +2883,8 @@ namespace sogen
 #endif
             }
 
-            EMU_D3DKMT_ADAPTERINFO make_default_dxgk_adapter_info()
-            {
-                EMU_D3DKMT_ADAPTERINFO adapter_info{};
-                adapter_info.hAdapter = k_dxgk_adapter_handle;
-                adapter_info.AdapterLuid = k_dxgk_adapter_luid;
-                adapter_info.NumOfSources = k_dxgk_adapter_source_count;
-                adapter_info.bPrecisePresentRegionsPreferred = FALSE;
-                return adapter_info;
-            }
-
             uint64_t infer_warp_allocation_size_from_private_data(const syscall_context& c, const uint64_t private_data,
-                                                                  const uint32_t private_data_size)
+                                                                  const uint32_t private_data_size, dxgk_state::surface_layout& surface)
             {
                 if (private_data == 0 || private_data_size < 0x1C)
                 {
@@ -2937,7 +2904,7 @@ namespace sogen
 
                 if (kind == 1)
                 {
-                    return width_or_size != 0 && pitch == byte_size ? byte_size : 0;
+                    return width_or_size != 0 && pitch >= width_or_size && byte_size >= pitch ? byte_size : 0;
                 }
 
                 if (kind == 3)
@@ -2948,6 +2915,10 @@ namespace sogen
                     }
 
                     const uint64_t minimum_size = static_cast<uint64_t>(pitch) * height;
+                    if (byte_size >= minimum_size && pitch >= uint64_t{width_or_size} * sizeof(uint32_t))
+                    {
+                        surface = {.width = width_or_size, .height = height, .pitch = pitch};
+                    }
                     return byte_size >= minimum_size ? byte_size : 0;
                 }
 
@@ -2966,6 +2937,133 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            NTSTATUS write_default_dxgk_adapter_array(const syscall_context& c, const UINT32 adapter_capacity,
+                                                      const emulator_pointer adapters)
+            {
+                if (adapters == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                if (adapter_capacity < dxgk_state::adapters.size())
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                c.emu.write_memory(adapters, dxgk_state::adapters.data(), sizeof(dxgk_state::adapters));
+                return STATUS_SUCCESS;
+            }
+
+            NTSTATUS write_node_metadata(const syscall_context& c, const EMU_D3DKMT_QUERYADAPTERINFO& query)
+            {
+                constexpr size_t node_metadata_size = 78;
+                if (query.PrivateDriverDataSize < node_metadata_size)
+                {
+                    return STATUS_BUFFER_TOO_SMALL;
+                }
+
+                uint32_t node_ordinal_and_adapter_index = 0;
+                c.emu.read_memory(query.pPrivateDriverData, &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
+
+                const uint32_t node_ordinal = node_ordinal_and_adapter_index & 0xFFFF;
+                constexpr uint32_t node_count = 7;
+                if (node_ordinal >= node_count || (node_ordinal_and_adapter_index >> 16) != 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                std::array<uint8_t, node_metadata_size> node_metadata{};
+                std::array<char16_t, 32> friendly_name{};
+
+                uint32_t engine_type = 1;
+                constexpr uint8_t gpu_mmu_supported = 0;
+                constexpr uint8_t io_mmu_supported = 1;
+                constexpr std::u16string_view name = u"3DNode"sv;
+
+                std::memcpy(friendly_name.data(), name.data(), name.size() * sizeof(char16_t));
+                friendly_name[6] = static_cast<char16_t>(u'0' + (node_ordinal / 10));
+                friendly_name[7] = static_cast<char16_t>(u'0' + (node_ordinal % 10));
+
+                std::memcpy(node_metadata.data(), &node_ordinal_and_adapter_index, sizeof(node_ordinal_and_adapter_index));
+                std::memcpy(node_metadata.data() + sizeof(node_ordinal_and_adapter_index), &engine_type, sizeof(engine_type));
+                std::memcpy(node_metadata.data() + 2 * sizeof(uint32_t), friendly_name.data(), sizeof(friendly_name));
+                node_metadata[node_metadata_size - 2] = gpu_mmu_supported;
+                node_metadata[node_metadata_size - 1] = io_mmu_supported;
+
+                c.emu.write_memory(query.pPrivateDriverData, node_metadata.data(), node_metadata.size());
+                return STATUS_SUCCESS;
+            }
+
+            EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION make_dxgk_adapter_statistics(const bool is_discrete_adapter)
+            {
+                EMU_D3DKMT_QUERYSTATISTICS_ADAPTER_INFORMATION info{};
+                info.NbSegments = is_discrete_adapter ? 3 : 2;
+                info.NodeCount = 7;
+                info.VidPnSourceCount = is_discrete_adapter ? 4 : 1;
+                info.VSyncEnabled = is_discrete_adapter ? 1 : 0;
+                info.Flags = is_discrete_adapter ? 6 : 1;
+                return info;
+            }
+
+            EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION make_dxgk_segment_statistics(const bool is_discrete_adapter,
+                                                                                        const uint32_t segment_id)
+            {
+                EMU_D3DKMT_QUERYSTATISTICS_SEGMENT_INFORMATION info{};
+                info.Aperture = 1;
+
+                if (is_discrete_adapter)
+                {
+                    switch (segment_id)
+                    {
+                    case 0:
+                        info.CommitLimit = 68630487040ull;
+                        info.PowerFlags = 1;
+                        info.SegmentProperties = 0x141;
+                        break;
+                    case 1:
+                        info.CommitLimit = 12698255360ull;
+                        info.BytesCommitted = 857128960ull;
+                        info.BytesResident = 1842241536ull;
+                        info.TotalBytesEvicted = 1195408609280ull;
+                        info.AllocsCommitted = 4924;
+                        info.AllocsResident = 6232;
+                        info.Aperture = 0;
+                        info.SegmentProperties = 0x4;
+                        break;
+                    case 2:
+                        info.CommitLimit = std::numeric_limits<UINT64>::max();
+                        info.BytesCommitted = 108326912ull;
+                        info.BytesResident = 118906880ull;
+                        info.TotalBytesEvicted = 151725592576ull;
+                        info.AllocsCommitted = 729;
+                        info.AllocsResident = 849;
+                        info.PowerFlags = 0x3;
+                        info.SegmentProperties = 0x149;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+                else if (segment_id == 0)
+                {
+                    info.CommitLimit = 68630491136ull;
+                    info.BytesCommitted = 8192;
+                    info.BytesResident = 8192;
+                    info.AllocsCommitted = 2;
+                    info.AllocsResident = 2;
+                    info.SegmentProperties = 0x101;
+                }
+                else
+                {
+                    info.CommitLimit = std::numeric_limits<UINT64>::max();
+                    info.TotalBytesEvicted = 11984896;
+                    info.PowerFlags = 0x3;
+                    info.SegmentProperties = 0x109;
+                }
+
+                return info;
+            }
+
             template <typename TDestroyAllocation>
             NTSTATUS destroy_dxgk_allocations(const syscall_context& c, const emulator_object<TDestroyAllocation> destroy_allocation)
             {
@@ -2977,7 +3075,7 @@ namespace sogen
                 NTSTATUS status = STATUS_SUCCESS;
 
                 destroy_allocation.access([&](const TDestroyAllocation& params) {
-                    if (params.hDevice != 0 && params.hDevice != k_dxgk_device_handle)
+                    if (params.hDevice != 0 && !c.proc.dxgk.has_device(params.hDevice))
                     {
                         dxgk_warn(c, "DestroyAllocation: Unexpected device 0x%X", params.hDevice);
                     }
@@ -3022,6 +3120,80 @@ namespace sogen
                 });
 
                 return status;
+            }
+
+            using dxgk_fence_point = dxgk_state::fence_point;
+
+            std::optional<std::vector<dxgk_fence_point>> read_dxgk_fence_points(const syscall_context& c, const uint32_t count,
+                                                                                const uint64_t handles_address,
+                                                                                const uint64_t values_address)
+            {
+                constexpr auto max_address = std::numeric_limits<uint64_t>::max();
+                if (count == 0 || handles_address == 0 || values_address == 0 ||
+                    handles_address > max_address - uint64_t{count} * sizeof(uint32_t) ||
+                    values_address > max_address - uint64_t{count} * sizeof(uint64_t))
+                {
+                    return std::nullopt;
+                }
+
+                const emulator_object<uint32_t> handles{c.emu, handles_address};
+                const emulator_object<uint64_t> values{c.emu, values_address};
+                std::vector<dxgk_fence_point> points;
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const auto handle = handles.try_read(i);
+                    const auto value = values.try_read(i);
+                    if (!handle || !value)
+                    {
+                        return std::nullopt;
+                    }
+                    points.push_back({.handle = *handle, .value = *value});
+                }
+                return points;
+            }
+
+            struct warp_sync_packet
+            {
+                uint32_t magic;
+                uint32_t size;
+                handle start_event;
+                handle completion_event;
+            };
+
+            static_assert(sizeof(warp_sync_packet) == 24);
+
+            constexpr uint32_t warp_sync_magic = 0x434E5953;
+
+            NTSTATUS read_legacy_warp_sync(const syscall_context& c, const uint64_t address, const uint32_t length,
+                                           std::optional<dxgk_state::submission_events>& events)
+            {
+                uint32_t magic{};
+                if (address == 0 || length < sizeof(magic) || !c.emu.try_read_memory(address, &magic, sizeof(magic)) ||
+                    magic != warp_sync_magic)
+                {
+                    return STATUS_SUCCESS;
+                }
+
+                warp_sync_packet sync{};
+                if (length < sizeof(sync) || !c.emu.try_read_memory(address, &sync, sizeof(sync)) || sync.size != sizeof(sync))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const dxgk_state::submission_events decoded{.start = sync.start_event, .completion = sync.completion_event};
+                if (!dxgk_state::valid_submission_events(c.proc, decoded))
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                constexpr std::array<uint32_t, 2> ack{0x4B415953, 8};
+                if (!c.emu.try_write_memory(address, ack.data(), sizeof(ack)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                events = decoded;
+                return STATUS_SUCCESS;
             }
 
             bool rop3_uses_pattern(const uint8_t rop3)
@@ -3177,10 +3349,23 @@ namespace sogen
             return resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
         }
 
-        NTSTATUS handle_NtDxgkIsFeatureEnabled()
+        NTSTATUS handle_NtDxgkIsFeatureEnabled(const syscall_context&, const emulator_object<EMU_D3DKMT_ISFEATUREENABLED> query)
         {
-            // puts("NtDxgkIsFeatureEnabled not supported");
-            return STATUS_NOT_SUPPORTED;
+            if (!query)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            query.access([](EMU_D3DKMT_ISFEATUREENABLED& params) {
+                params.Result = {};
+                if (params.hAdapter == 0 && params.FeatureId == 0x10000000)
+                {
+                    params.Result.Version = 1;
+                    params.Result.Value = 0x13;
+                }
+            });
+
+            return STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtGdiInit(const syscall_context& c)
@@ -6422,24 +6607,6 @@ namespace sogen
             return read_gdi_entry_for_handle(c, static_cast<uint32_t>(h.bits), entry, entry_addr) ? TRUE : FALSE;
         }
 
-        NTSTATUS write_default_dxgk_adapter_array(const syscall_context& c, const UINT32 num_adapters, const UINT64 adapters_ptr)
-        {
-            if (adapters_ptr == 0)
-            {
-                return STATUS_INVALID_PARAMETER;
-            }
-
-            if (num_adapters < k_dxgk_adapter_count)
-            {
-                return STATUS_BUFFER_TOO_SMALL;
-            }
-
-            const auto adapter_info = make_default_dxgk_adapter_info();
-            c.emu.write_memory(adapters_ptr, &adapter_info, sizeof(adapter_info));
-
-            return STATUS_SUCCESS;
-        }
-
         NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, const emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters)
         {
             if (!enum_adapters)
@@ -6447,6 +6614,7 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
+            static_assert(dxgk_state::adapters.size() <= D3DKMT_MAX_ENUM_ADAPTERS);
             const auto status = write_default_dxgk_adapter_array(c, D3DKMT_MAX_ENUM_ADAPTERS,
                                                                  enum_adapters.value() + offsetof(EMU_D3DKMT_ENUMADAPTERS, Adapters));
             if (status != STATUS_SUCCESS)
@@ -6454,7 +6622,8 @@ namespace sogen
                 return status;
             }
 
-            c.emu.write_memory<UINT32>(enum_adapters.value() + offsetof(EMU_D3DKMT_ENUMADAPTERS, NumAdapters), k_dxgk_adapter_count);
+            c.emu.write_memory<UINT32>(enum_adapters.value() + offsetof(EMU_D3DKMT_ENUMADAPTERS, NumAdapters),
+                                       static_cast<UINT32>(dxgk_state::adapters.size()));
             return STATUS_SUCCESS;
         }
 
@@ -6469,17 +6638,15 @@ namespace sogen
             enum_adapters.access([&](EMU_D3DKMT_ENUMADAPTERS2& desc) {
                 if (desc.pAdapters == 0)
                 {
-                    desc.NumAdapters = k_dxgk_adapter_count;
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
                     return;
                 }
 
                 status = write_default_dxgk_adapter_array(c, desc.NumAdapters, desc.pAdapters);
-                if (status != STATUS_SUCCESS)
+                if (status == STATUS_SUCCESS)
                 {
-                    return;
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
                 }
-
-                desc.NumAdapters = k_dxgk_adapter_count;
             });
 
             return status;
@@ -6496,17 +6663,64 @@ namespace sogen
             enum_adapters.access([&](EMU_D3DKMT_ENUMADAPTERS3& desc) {
                 if (desc.pAdapters == 0)
                 {
-                    desc.NumAdapters = k_dxgk_adapter_count;
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
                     return;
                 }
 
                 status = write_default_dxgk_adapter_array(c, desc.NumAdapters, desc.pAdapters);
-                if (status != STATUS_SUCCESS)
+                if (status == STATUS_SUCCESS)
                 {
+                    desc.NumAdapters = static_cast<UINT32>(dxgk_state::adapters.size());
+                }
+            });
+
+            return status;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIQueryStatistics(const syscall_context&, const emulator_object<EMU_D3DKMT_QUERYSTATISTICS> query)
+        {
+            if (!query)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            NTSTATUS status = STATUS_SUCCESS;
+            query.access([&](EMU_D3DKMT_QUERYSTATISTICS& params) {
+                switch (params.Type)
+                {
+                case EMU_D3DKMT_QUERYSTATISTICS_TYPE::Adapter2: {
+                    if (params.QueryAdapter2.PhysicalAdapterIndex != 0)
+                    {
+                        status = STATUS_INVALID_PARAMETER;
+                        return;
+                    }
+
+                    const bool discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
+                    std::memset(params.QueryResult, 0, sizeof(params.QueryResult));
+                    const auto info = make_dxgk_adapter_statistics(discrete_adapter);
+                    std::memcpy(params.QueryResult, &info, sizeof(info));
                     return;
                 }
 
-                desc.NumAdapters = k_dxgk_adapter_count;
+                case EMU_D3DKMT_QUERYSTATISTICS_TYPE::Segment2: {
+                    const auto query_segment = params.QuerySegment2;
+                    const bool discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
+                    if (query_segment.PhysicalAdapterIndex != 0 || query_segment.SegmentId > (discrete_adapter ? 2 : 1))
+                    {
+                        status = STATUS_INVALID_PARAMETER;
+                        return;
+                    }
+
+                    std::memset(params.QueryResult, 0, sizeof(params.QueryResult));
+                    const auto info = make_dxgk_segment_statistics(discrete_adapter, query_segment.SegmentId);
+                    std::memcpy(params.QueryResult, &info, sizeof(info));
+                    return;
+                }
+
+                default:
+                    status = STATUS_NOT_SUPPORTED;
+                    return;
+                }
             });
 
             return status;
@@ -6519,27 +6733,21 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            auto props = get_properties.read();
+            const auto props = get_properties.read();
 
             if (props.PropertyId == 1 || props.PropertyId == 2)
             {
-                struct EMU_PREFERRED_ADAPTER_INFO
-                {
-                    UINT32 LuidLow;
-                    UINT32 LuidHigh;
-                    UINT32 SourceId;
-                    UINT32 Flags;
-                } info{};
+                EMU_DXGK_PREFERRED_ADAPTER_INFO info{};
 
                 if (props.Size < sizeof(info) || !props.pBuffer)
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
 
-                info.LuidLow = k_dxgk_adapter_luid.LowPart;
-                info.LuidHigh = k_dxgk_adapter_luid.HighPart;
+                info.LuidLow = 0;
+                info.LuidHigh = 0;
                 info.SourceId = 0;
-                info.Flags = 1;
+                info.Flags = c.proc.dxgk.properties_set ? 1 : 0;
 
                 c.emu.write_memory(props.pBuffer, &info, sizeof(info));
                 return STATUS_SUCCESS;
@@ -6547,6 +6755,29 @@ namespace sogen
 
             dxgk_error(c, "NtDxgkGetProperties: Unknown PropertyId %d", props.PropertyId);
             return STATUS_NOT_SUPPORTED;
+        }
+
+        NTSTATUS handle_NtDxgkSetProperties(const syscall_context& c, const emulator_object<EMU_D3DKMT_GET_PROPERTIES> set_properties)
+        {
+            if (!set_properties)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto props = set_properties.read();
+            if ((props.PropertyId == 1 || props.PropertyId == 2) && props.Size >= sizeof(EMU_DXGK_PREFERRED_ADAPTER_INFO) && props.pBuffer)
+            {
+                c.proc.dxgk.properties_set = true;
+                return STATUS_SUCCESS;
+            }
+
+            if (props.PropertyId != 1 && props.PropertyId != 2)
+            {
+                dxgk_error(c, "NtDxgkSetProperties: Unknown PropertyId %d", props.PropertyId);
+                return STATUS_NOT_SUPPORTED;
+            }
+
+            return STATUS_INVALID_PARAMETER;
         }
 
         NTSTATUS handle_NtGdiDdDDICloseAdapter()
@@ -6569,44 +6800,54 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            if (query.hAdapter != k_dxgk_adapter_handle)
+            if (!dxgk_state::has_adapter(query.hAdapter))
             {
                 dxgk_warn(c, "NtGdiDdDDIQueryAdapterInfo: Querying unknown adapter handle 0x%X", query.hAdapter);
             }
 
+            const bool is_discrete_adapter = query.hAdapter == dxgk_state::discrete_adapter_handle;
+
             switch (query.Type)
             {
+            case KMTQAITYPE::KMTQAITYPE_UMDRIVERPRIVATE: {
+                constexpr std::array<uint32_t, 3> driver_private_data{2, 0x3200, 1};
+                return write_query_adapter_info(c, query, driver_private_data);
+            }
+
             case KMTQAITYPE::KMTQAITYPE_UMDRIVERNAME: {
-                if (query.PrivateDriverDataSize < 520) // MAX_PATH * 2
+                struct D3DKMT_UMDFILENAMEINFO
+                {
+                    UINT32 Version;
+                    std::array<char16_t, 260> UmdFileName;
+                };
+
+                static_assert(sizeof(D3DKMT_UMDFILENAMEINFO) == 524);
+
+                if (query.PrivateDriverDataSize < sizeof(D3DKMT_UMDFILENAMEINFO))
                 {
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
-                struct EMU_D3DKMT_UMDRIVERNAME
-                {
-                    uint32_t Version;
-                    char16_t UhDriverName[260]; // NOLINT
-                } driver_name{};
-
-                utils::string::copy(driver_name.UhDriverName, u"d3d10warp.dll");
-
-                c.emu.write_memory(query.pPrivateDriverData, &driver_name, sizeof(driver_name));
+                D3DKMT_UMDFILENAMEINFO driver_name{};
+                std::ranges::copy(u"d3d10warp.dll", driver_name.UmdFileName.begin());
+                c.emu.write_memory(query.pPrivateDriverData + offsetof(D3DKMT_UMDFILENAMEINFO, UmdFileName), driver_name.UmdFileName.data(),
+                                   sizeof(driver_name.UmdFileName));
                 return STATUS_SUCCESS;
             }
 
             case KMTQAITYPE::KMTQAITYPE_GETSEGMENTSIZE: {
                 if (query.PrivateDriverDataSize == 24)
                 {
-                    struct EMU_D3DKMT_SEGMENTSIZEINFO_ONLY
+                    struct EMU_D3DKMT_SEGMENTSIZEINFO
                     {
                         UINT64 DedicatedVideoMemorySize;
                         UINT64 DedicatedSystemMemorySize;
                         UINT64 SharedSystemMemorySize;
                     } segment_info{};
 
-                    segment_info.DedicatedVideoMemorySize = k_dxgk_dedicated_video_memory_size;
+                    segment_info.DedicatedVideoMemorySize = dxgk_state::dedicated_video_memory_size;
                     segment_info.DedicatedSystemMemorySize = 0;
-                    segment_info.SharedSystemMemorySize = k_dxgk_shared_system_memory_size;
+                    segment_info.SharedSystemMemorySize = dxgk_state::shared_system_memory_size;
 
                     c.emu.write_memory(query.pPrivateDriverData, &segment_info, sizeof(segment_info));
                     return STATUS_SUCCESS;
@@ -6623,9 +6864,9 @@ namespace sogen
                         UINT64 SharedSystemMemorySize;
                     } segment_data{};
 
-                    segment_data.DedicatedVideoMemorySize = k_dxgk_dedicated_video_memory_size;
+                    segment_data.DedicatedVideoMemorySize = dxgk_state::dedicated_video_memory_size;
                     segment_data.DedicatedSystemMemorySize = 0;
-                    segment_data.SharedSystemMemorySize = k_dxgk_shared_system_memory_size;
+                    segment_data.SharedSystemMemorySize = dxgk_state::shared_system_memory_size;
 
                     c.emu.write_memory(query.pPrivateDriverData, &segment_data, sizeof(segment_data));
                     return STATUS_SUCCESS;
@@ -6635,7 +6876,8 @@ namespace sogen
             }
 
             case KMTQAITYPE::KMTQAITYPE_ADAPTERGUID: {
-                GUID adapter_guid = k_dxgk_adapter_unique_id;
+                constexpr GUID adapter_guid = {
+                    .Data1 = 0x00000001, .Data2 = 0x0002, .Data3 = 0x0003, .Data4 = {0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01}};
                 return write_query_adapter_info(c, query, adapter_guid);
             }
 
@@ -6663,6 +6905,16 @@ namespace sogen
                 return write_query_adapter_info(c, query, 3200);
             }
 
+            case KMTQAITYPE::KMTQAITYPE_DRIVERVERSION_RENDER: {
+                return write_query_adapter_info(c, query, 3200);
+            }
+
+            case KMTQAITYPE::KMTQAITYPE_DRIVER_DESCRIPTION_RENDER: {
+                std::array<char16_t, 4096> description{};
+                std::ranges::copy(emulated_display::description, description.begin());
+                return write_query_adapter_info(c, query, description);
+            }
+
             case KMTQAITYPE::KMTQAITYPE_WDDM_1_2_CAPS: {
                 struct EMU_D3DKMT_WDDM_1_2_CAPS
                 {
@@ -6671,60 +6923,101 @@ namespace sogen
                     UINT32 Value2;
                 } caps{};
 
-                if (query.PrivateDriverDataSize < sizeof(caps))
+                if (is_discrete_adapter)
                 {
-                    return STATUS_BUFFER_TOO_SMALL;
+                    caps.Value0 = 0x190;
+                    caps.Value1 = 0xC8;
+                    caps.Value2 = 0x1DF;
                 }
-
-                caps.Value0 = 0x190;
-                caps.Value1 = 0x0C8;
-                caps.Value2 = 0x1DF;
+                else
+                {
+                    caps.Value0 = 0x1F4;
+                    caps.Value1 = 0x1F4;
+                    caps.Value2 = 0x34;
+                }
 
                 return write_query_adapter_info(c, query, caps);
             }
 
             case KMTQAITYPE::KMTQAITYPE_WDDM_1_3_CAPS: {
-                return write_query_adapter_info(c, query, 0x34u);
+                return write_query_adapter_info(c, query, is_discrete_adapter ? 0x34u : 0x20u);
+            }
+
+            case KMTQAITYPE::KMTQAITYPE_UMD_DRIVER_VERSION: {
+                return write_query_adapter_info(c, query, is_discrete_adapter ? 0x0020000000100440ull : 0x000A000065F4265Aull);
             }
 
             case KMTQAITYPE::KMTQAITYPE_ADAPTERTYPE: {
-                return write_query_adapter_info(c, query, 3);
+                return write_query_adapter_info(c, query, is_discrete_adapter ? 0x31Bu : 0x105u);
             }
 
             case KMTQAITYPE::KMTQAITYPE_PHYSICALADAPTERCOUNT: {
                 return write_query_adapter_info(c, query, 1);
             }
 
+            case KMTQAITYPE::KMTQAITYPE_NODEMETADATA: {
+                return write_node_metadata(c, query);
+            }
+
             case KMTQAITYPE::KMTQAITYPE_PHYSICALADAPTERDEVICEIDS: {
                 struct EMU_D3DKMT_PHYSICAL_ADAPTER_DEVICE_IDS
                 {
+                    UINT32 PhysicalAdapterIndex;
                     UINT32 VendorID;
                     UINT32 DeviceID;
+                    UINT32 SubVendorID;
                     UINT32 SubSystemID;
                     UINT32 RevisionID;
-                    UINT32 BusNumber;
-                    UINT32 DeviceNumber;
-                    UINT32 FunctionNumber;
+                    UINT32 BusType;
                 } ids{};
 
+                static_assert(sizeof(ids) == 28);
+                ids.PhysicalAdapterIndex = 0;
                 ids.VendorID = emulated_display::vendor_id;
                 ids.DeviceID = emulated_display::device_id;
+                ids.SubVendorID = 0;
                 ids.SubSystemID = 0;
                 ids.RevisionID = emulated_display::revision_id;
-                ids.BusNumber = 0;
-                ids.DeviceNumber = 0;
-                ids.FunctionNumber = 0;
+                ids.BusType = 3;
 
                 return write_query_adapter_info(c, query, ids);
             }
 
             case KMTQAITYPE::KMTQAITYPE_ADAPTERTYPE_RENDER: {
-                return write_query_adapter_info(c, query, 1);
+                const uint32_t adapter_type = query.hAdapter == dxgk_state::warp_adapter_handle ? 0x105u : 1u;
+                return write_query_adapter_info(c, query, adapter_type);
+            }
+
+            case KMTQAITYPE::KMTQAITYPE_CROSSADAPTERRESOURCE_SUPPORT: {
+                return write_query_adapter_info(c, query, is_discrete_adapter ? 1u : 2u);
             }
 
             case KMTQAITYPE::KMTQAITYPE_QUERY_ADAPTER_UNIQUE_GUID: {
-                GUID unique_guid = k_dxgk_adapter_unique_id;
+                std::array<char16_t, 40> unique_guid{};
+
+                static_assert(sizeof(unique_guid) == 80);
+                const std::u16string_view guid =
+                    is_discrete_adapter ? u"{00000002-0002-0003-0004-000000000002}" : u"{00000001-0002-0003-0004-000000000001}";
+                std::ranges::copy(guid, unique_guid.begin());
                 return write_query_adapter_info(c, query, unique_guid);
+            }
+
+            case KMTQAITYPE::KMTQAITYPE_NODEPERFDATA:
+            case KMTQAITYPE::KMTQAITYPE_ADAPTERPERFDATA: {
+                if (is_discrete_adapter)
+                {
+                    const uint32_t data_size = query.Type == KMTQAITYPE::KMTQAITYPE_NODEPERFDATA ? 56 : 64;
+                    if (query.PrivateDriverDataSize < data_size)
+                    {
+                        return STATUS_BUFFER_TOO_SMALL;
+                    }
+
+                    std::array<uint8_t, 64> data{};
+                    c.emu.write_memory(query.pPrivateDriverData, data.data(), data_size);
+                    return STATUS_SUCCESS;
+                }
+
+                return STATUS_INVALID_PARAMETER;
             }
 
             default: {
@@ -6749,20 +7042,159 @@ namespace sogen
             }
 
             device_desc.access([&](EMU_D3DKMT_CREATEDEVICE& create_device) {
-                if (create_device.hAdapter != k_dxgk_adapter_handle)
+                if (!dxgk_state::has_adapter(create_device.hAdapter))
                 {
                     dxgk_warn(c, "NtGdiDdDDICreateDevice: Invalid Adapter Handle 0x%X", create_device.hAdapter);
                 }
 
-                create_device.hDevice = k_dxgk_device_handle;
+                create_device.hDevice = c.proc.dxgk.create_device();
                 create_device.pCommandBuffer = 0;
                 create_device.CommandBufferSize = 0;
+                create_device.pAllocationList = 0;
+                create_device.AllocationListSize = 0;
+                create_device.pPatchLocationList = 0;
+                create_device.PatchLocationListSize = 0;
 
                 dxgk_info(c, "NtGdiDdDDICreateDevice: Created Device Handle 0x%X on Adapter 0x%X", create_device.hDevice,
                           create_device.hAdapter);
             });
 
             return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDISetQueuedLimit(const syscall_context& c, const emulator_object<EMU_D3DKMT_SETQUEUEDLIMIT> request)
+        {
+            constexpr UINT32 set_queued_present_limit = 1;
+            constexpr UINT32 set_queued_pending_flip_limit = 2;
+
+            const auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (!c.proc.dxgk.has_device(params->hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            if (params->Type != set_queued_present_limit && params->Type != set_queued_pending_flip_limit)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDISetContextInProcessSchedulingPriority(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_SETCONTEXTINPROCESSSCHEDULINGPRIORITY> request)
+        {
+            const auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            return c.proc.dxgk.has_context(params->hContext) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIMakeResident(const syscall_context& c, const emulator_object<EMU_D3DDDI_MAKERESIDENT> request)
+        {
+            auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (params->NumAllocations > 0x10000)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            std::vector<uint32_t> allocations(params->NumAllocations);
+            if (!allocations.empty() &&
+                !c.emu.try_read_memory(params->AllocationList, allocations.data(), allocations.size() * sizeof(uint32_t)))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto status = c.proc.dxgk.can_make_resident(params->hPagingQueue, allocations);
+            if (status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            params->PagingFenceValue = 0;
+            params->NumBytesToTrim = 0;
+            return request.try_write(*params) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIShareObjects(const syscall_context& c, const uint32_t object_count, const emulator_pointer object_handles,
+                                               const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
+                                               const ACCESS_MASK /*desired_access*/, const emulator_object<handle> shared_handle)
+        {
+            constexpr uint32_t d3dkmt_max_objects_per_handle = 3;
+            std::array<uint32_t, d3dkmt_max_objects_per_handle> handles{};
+            if (object_count == 0 || object_count > handles.size())
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if ((object_attributes && !object_attributes.try_read()) ||
+                !c.emu.try_read_memory(object_handles, handles.data(), object_count * sizeof(handles[0])))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto objects = std::span(handles).first(object_count);
+            if (!std::ranges::all_of(objects, [&](const uint32_t object) {
+                    return c.proc.dxgk.can_share(object) || object == dxgk_state::shared_primary_handle;
+                }))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            const auto shared = c.proc.dxgk_shared_objects.store(dxgk_shared_object{});
+            if (!shared_handle.try_write(shared))
+            {
+                c.proc.dxgk_shared_objects.erase(shared);
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDICreatePagingQueue(const syscall_context& c,
+                                                    const emulator_object<EMU_D3DKMT_CREATEPAGINGQUEUE> paging_queue_desc)
+        {
+            if (!paging_queue_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto request = paging_queue_desc.read();
+            if (!c.proc.dxgk.has_device(request.hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            const auto queue = c.proc.dxgk.create_paging_queue(c.win_emu.memory, request.hDevice);
+            if (queue.handle == 0)
+            {
+                return STATUS_NO_MEMORY;
+            }
+
+            request.hPagingQueue = queue.handle;
+            request.hSyncObject = queue.fence;
+            request.FenceValueCPUVirtualAddress = queue.fence_address;
+            paging_queue_desc.write(request);
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIDestroyPagingQueue(const syscall_context& c, const emulator_object<UINT32> paging_queue_handle)
+        {
+            if (!paging_queue_handle)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            return c.proc.dxgk.destroy_paging_queue(c.win_emu, paging_queue_handle.read()) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
         }
 
         NTSTATUS handle_NtGdiDdDDIEscape(const syscall_context& c, const emulator_object<EMU_D3DKMT_ESCAPE> escape_desc)
@@ -6774,7 +7206,7 @@ namespace sogen
 
             auto escape = escape_desc.read();
 
-            if (escape.hAdapter != k_dxgk_adapter_handle)
+            if (escape.hAdapter != dxgk_state::warp_adapter_handle)
             {
                 dxgk_warn(c, "NtGdiDdDDIEscape: Unknown Adapter 0x%X", escape.hAdapter);
             }
@@ -6827,6 +7259,30 @@ namespace sogen
                     return STATUS_SUCCESS;
                 }
 
+                case 7: {
+                    struct WARP_CMD_GET_COMMAND_BUFFER_SIZE
+                    {
+                        UINT32 Command;
+                        UINT32 Reserved;
+                        uint64_t Context;
+                        uint64_t CommandBuffer;
+                        UINT32 CommandBufferSize;
+                        UINT32 Reserved2;
+                        uint64_t Reserved3;
+                        UINT32 CommandLength;
+                        UINT32 Reserved4;
+                    };
+
+                    if (escape.PrivateDriverDataSize >= sizeof(WARP_CMD_GET_COMMAND_BUFFER_SIZE))
+                    {
+                        const auto request = c.emu.read_memory<WARP_CMD_GET_COMMAND_BUFFER_SIZE>(escape.pPrivateDriverData);
+                        c.emu.write_memory(escape.pPrivateDriverData + offsetof(WARP_CMD_GET_COMMAND_BUFFER_SIZE, CommandLength),
+                                           request.CommandBufferSize);
+                        return STATUS_SUCCESS;
+                    }
+                    break;
+                }
+
                 case 0:
                     if (escape.PrivateDriverDataSize >= 56)
                     {
@@ -6854,57 +7310,58 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        void complete_warp_sync_command(const syscall_context& c, const uint64_t command_ptr, const UINT32 command_length)
+        NTSTATUS handle_NtGdiDdDDICreateSynchronizationObject(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2> sync_object_desc)
         {
-            constexpr uint32_t k_sync_magic = 0x434E5953;
-            constexpr uint32_t k_ack_magic = 0x4B415953;
-            constexpr uint32_t k_ack_length = 8;
-            if (command_ptr == 0 || command_length < 24)
+            if (!sync_object_desc)
             {
-                return;
+                return STATUS_INVALID_PARAMETER;
             }
 
-            uint32_t magic{};
-            if (!c.emu.try_read_memory(command_ptr, &magic, sizeof(magic)) || magic != k_sync_magic)
+            auto request = sync_object_desc.read();
+            if (!c.proc.dxgk.has_device(request.hDevice))
             {
-                return;
+                return STATUS_INVALID_HANDLE;
             }
 
-            // SYNC carries a UM completion event at +8 and an error event at +16. After the KM
-            // consumes the DMA buffer it overwrites the header with a sync-ack (magic + length 8).
-            // Leaving SYNC in place is treated as E_OUTOFMEMORY and the D3D11 device is removed.
-            // Signal only the completion event; the error event is DXGI_ERROR_DEVICE_REMOVED.
-            uint64_t completion{};
-            if (!c.emu.try_read_memory(command_ptr + 8, &completion, sizeof(completion)))
+            constexpr UINT32 monitored_fence_type = 5;
+            if (request.Info.Type == monitored_fence_type)
             {
-                return;
+                auto& fence = request.Info.Value.MonitoredFence;
+                request.hSyncObject =
+                    c.proc.dxgk.create_monitored_fence(c.win_emu.memory, request.hDevice, fence.InitialFenceValue,
+                                                       fence.FenceValueCPUVirtualAddress, fence.FenceValueGPUVirtualAddress);
+                if (request.hSyncObject == 0)
+                {
+                    return STATUS_NO_MEMORY;
+                }
+            }
+            else
+            {
+                request.hSyncObject = dxgk_state::legacy_sync_object_handle;
             }
 
-            uint32_t ack_magic = k_ack_magic;
-            uint32_t ack_length = k_ack_length;
-            if (!c.emu.try_write_memory(command_ptr, &ack_magic, sizeof(ack_magic)))
-            {
-                return;
-            }
+            request.Info.SharedHandle = 0;
+            sync_object_desc.write(request);
 
-            c.emu.try_write_memory(command_ptr + 4, &ack_length, sizeof(ack_length));
-            if (auto* entry = c.proc.events.get(completion))
-            {
-                c.win_emu.signal_event(*entry);
-            }
+            dxgk_info(c, "NtGdiDdDDICreateSynchronizationObject: Created synchronization object 0x%X on device 0x%X type %u",
+                      request.hSyncObject, request.hDevice, static_cast<UINT32>(request.Info.Type));
+
+            return STATUS_SUCCESS;
         }
 
-        void reserve_dxgk_submission_buffers(const syscall_context& c, const uint32_t command_buffer_size,
-                                             const uint32_t allocation_list_count, const uint32_t patch_location_list_count)
+        NTSTATUS handle_NtGdiDdDDIDestroySynchronizationObject(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_DESTROYSYNCHRONIZATIONOBJECT> sync_object_desc)
         {
-            auto& dxgk = c.proc.dxgk;
-            auto& memory = c.win_emu.memory;
+            if (!sync_object_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
 
-            using dxgk_state = process_context::dxgk_state;
-
-            dxgk_state::reserve_buffer(memory, dxgk.command_buffer, command_buffer_size);
-            dxgk_state::reserve_buffer(memory, dxgk.allocation_list, allocation_list_count * k_dxgk_allocation_list_entry_size);
-            dxgk_state::reserve_buffer(memory, dxgk.patch_location_list, patch_location_list_count * k_dxgk_patch_location_list_entry_size);
+            const auto h_sync_object = sync_object_desc.read().hSyncObject;
+            return h_sync_object == dxgk_state::legacy_sync_object_handle || c.proc.dxgk.destroy_monitored_fence(c.win_emu, h_sync_object)
+                       ? STATUS_SUCCESS
+                       : STATUS_INVALID_HANDLE;
         }
 
         NTSTATUS handle_NtGdiDdDDICreateContext(const syscall_context& c, const emulator_object<EMU_D3DKMT_CREATECONTEXT> context_desc)
@@ -6914,32 +7371,70 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
+            NTSTATUS status = STATUS_SUCCESS;
             context_desc.access([&](EMU_D3DKMT_CREATECONTEXT& create_context) {
-                if (create_context.hDevice != k_dxgk_device_handle)
+                if (!c.proc.dxgk.has_device(create_context.hDevice))
                 {
                     dxgk_warn(c, "NtGdiDdDDICreateContext: Invalid Device Handle 0x%X", create_context.hDevice);
+                    status = STATUS_INVALID_HANDLE;
+                    return;
                 }
 
-                create_context.hContext = k_dxgk_context_handle;
+                create_context.hContext = c.proc.dxgk.create_context(c.win_emu.memory, create_context.hDevice, true);
+                if (create_context.hContext == 0)
+                {
+                    status = STATUS_NO_MEMORY;
+                    return;
+                }
 
-                reserve_dxgk_submission_buffers(c, k_dxgk_command_buffer_size, k_dxgk_allocation_list_count,
-                                                k_dxgk_patch_location_list_count);
+                const auto* buffers = c.proc.dxgk.get_submission_buffers(create_context.hContext);
+                if (!buffers)
+                {
+                    handle completion{};
+                    c.proc.dxgk.destroy_context(c.win_emu, create_context.hContext, completion);
+                    status = STATUS_NO_MEMORY;
+                    return;
+                }
 
-                const auto& dxgk = c.proc.dxgk;
-
-                create_context.pCommandBuffer = dxgk.command_buffer.address;
-                create_context.CommandBuffer = dxgk.command_buffer.address;
-                create_context.CommandBufferSize = dxgk.command_buffer.size;
-                create_context.pAllocationList = dxgk.allocation_list.address;
-                create_context.AllocationListSize = dxgk.allocation_list.size / k_dxgk_allocation_list_entry_size;
-                create_context.pPatchLocationList = dxgk.patch_location_list.address;
-                create_context.PatchLocationListSize = dxgk.patch_location_list.size / k_dxgk_patch_location_list_entry_size;
+                create_context.pCommandBuffer = buffers->command_buffer.address;
+                create_context.CommandBuffer = buffers->command_buffer.address;
+                create_context.CommandBufferSize = buffers->command_buffer.size;
+                create_context.pAllocationList = buffers->allocation_list.address;
+                create_context.AllocationListSize = buffers->allocation_list.size / dxgk_state::allocation_list_entry_size;
+                create_context.pPatchLocationList = buffers->patch_location_list.address;
+                create_context.PatchLocationListSize = buffers->patch_location_list.size / dxgk_state::patch_location_list_entry_size;
 
                 dxgk_info(c, "NtGdiDdDDICreateContext: Created Context 0x%X on Device 0x%X (CmdBuf: 0x%llX)", create_context.hContext,
-                          create_context.hDevice, dxgk.command_buffer.address);
+                          create_context.hDevice, buffers->command_buffer.address);
             });
 
-            return STATUS_SUCCESS;
+            return status;
+        }
+
+        NTSTATUS handle_NtGdiDdDDICreateContextVirtual(const syscall_context& c,
+                                                       const emulator_object<EMU_D3DKMT_CREATECONTEXTVIRTUAL> context_desc)
+        {
+            if (!context_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            NTSTATUS status = STATUS_SUCCESS;
+            context_desc.access([&](EMU_D3DKMT_CREATECONTEXTVIRTUAL& create_context) {
+                if (!c.proc.dxgk.has_device(create_context.hDevice))
+                {
+                    dxgk_warn(c, "NtGdiDdDDICreateContextVirtual: Invalid Device Handle 0x%X", create_context.hDevice);
+                    status = STATUS_INVALID_HANDLE;
+                    return;
+                }
+
+                create_context.hContext = c.proc.dxgk.create_context(c.win_emu.memory, create_context.hDevice, false);
+
+                dxgk_info(c, "NtGdiDdDDICreateContextVirtual: Created Context 0x%X on Device 0x%X", create_context.hContext,
+                          create_context.hDevice);
+            });
+
+            return status;
         }
 
         NTSTATUS handle_NtGdiDdDDIRender(const syscall_context& c, const emulator_object<EMU_D3DKMT_RENDER> render_desc)
@@ -6949,41 +7444,176 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
+            NTSTATUS status = STATUS_SUCCESS;
             render_desc.access([&](EMU_D3DKMT_RENDER& render) {
-                if (render.hContext != k_dxgk_context_handle && render.hContext != k_dxgk_device_handle)
+                auto& dxgk = c.proc.dxgk;
+                const auto* current_buffers = dxgk.get_submission_buffers(render.hContext);
+                if (!current_buffers)
                 {
                     dxgk_warn(c, "NtGdiDdDDIRender: Unknown context 0x%X", render.hContext);
+                    status = STATUS_INVALID_HANDLE;
+                    return;
                 }
 
-                const auto& command_buffer = c.proc.dxgk.command_buffer;
+                const auto& command_buffer = current_buffers->command_buffer;
                 const auto command_offset = static_cast<uint64_t>(render.CommandOffset);
                 const auto command_length = static_cast<uint64_t>(render.CommandLength);
+
                 if (command_buffer.address != 0 && command_offset <= command_buffer.size &&
                     command_length <= static_cast<uint64_t>(command_buffer.size) - command_offset)
                 {
-                    complete_warp_sync_command(c, command_buffer.address + command_offset, render.CommandLength);
+                    std::optional<dxgk_state::submission_events> events;
+                    status = read_legacy_warp_sync(c, command_buffer.address + command_offset, render.CommandLength, events);
+                    if (status != STATUS_SUCCESS)
+                    {
+                        return;
+                    }
+
+                    if (events)
+                    {
+                        status = dxgk.submit(c.proc, std::span{&render.hContext, 1}, events);
+                        if (status != STATUS_SUCCESS)
+                        {
+                            return;
+                        }
+                    }
                 }
 
-                // Clamp the guest-controlled sizes: at least the defaults, but never above the caps above.
-                reserve_dxgk_submission_buffers(
-                    c, std::clamp(render.NewCommandBufferSize, k_dxgk_command_buffer_size, k_dxgk_max_command_buffer_size),
-                    std::clamp(render.NewAllocationListSize, k_dxgk_allocation_list_count, k_dxgk_max_list_count),
-                    std::clamp(render.NewPatchLocationListSize, k_dxgk_patch_location_list_count, k_dxgk_max_list_count));
-
-                const auto& dxgk = c.proc.dxgk;
-
-                render.pNewCommandBuffer = dxgk.command_buffer.address;
-                render.NewCommandBuffer = dxgk.command_buffer.address;
-                render.NewCommandBufferSize = dxgk.command_buffer.size;
-                render.pNewAllocationList = dxgk.allocation_list.address;
-                render.NewAllocationListSize = dxgk.allocation_list.size / k_dxgk_allocation_list_entry_size;
-                render.pNewPatchLocationList = dxgk.patch_location_list.address;
-                render.NewPatchLocationListSize = dxgk.patch_location_list.size / k_dxgk_patch_location_list_entry_size;
-                render.QueuedBufferCount = 0;
+                const auto& buffers = dxgk.reserve_submission_buffers(c.win_emu.memory, render.hContext, render.NewCommandBufferSize,
+                                                                      render.NewAllocationListSize, render.NewPatchLocationListSize);
+                render.pNewCommandBuffer = buffers.command_buffer.address;
+                render.NewCommandBuffer = buffers.command_buffer.address;
+                render.NewCommandBufferSize = buffers.command_buffer.size;
+                render.pNewAllocationList = buffers.allocation_list.address;
+                render.NewAllocationListSize = buffers.allocation_list.size / dxgk_state::allocation_list_entry_size;
+                render.pNewPatchLocationList = buffers.patch_location_list.address;
+                render.NewPatchLocationListSize = buffers.patch_location_list.size / dxgk_state::patch_location_list_entry_size;
+                render.QueuedBufferCount = dxgk.queued_submission_count(render.hContext);
 
                 dxgk_info(c, "NtGdiDdDDIRender: Context 0x%X CommandOffset=0x%X CommandLength=0x%X Allocations=%u Patches=%u",
                           render.hContext, render.CommandOffset, render.CommandLength, render.AllocationCount, render.PatchLocationCount);
             });
+
+            return status;
+        }
+
+        NTSTATUS handle_NtGdiDdDDISubmitCommand(const syscall_context& c,
+                                                const emulator_object<EMU_D3DKMT_SUBMITCOMMAND> submit_command_desc)
+        {
+            if (!submit_command_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto submit_command = submit_command_desc.read();
+            if (submit_command.BroadcastContextCount > 64 || submit_command.NumPrimaries > 16)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto contexts = std::span(submit_command.BroadcastContext, submit_command.BroadcastContextCount);
+
+            constexpr uint64_t private_sync_offset = 0x118;
+            constexpr auto private_sync_size = private_sync_offset + sizeof(warp_sync_packet);
+            const auto private_data = submit_command.pPrivateDriverData;
+
+            std::optional<dxgk_state::submission_events> events;
+            if (submit_command.PrivateDriverDataSize == private_sync_size && private_data != 0 &&
+                private_data <= std::numeric_limits<uint64_t>::max() - private_sync_size)
+            {
+                const auto packet = emulator_object<warp_sync_packet>{c.emu, private_data + private_sync_offset}.try_read();
+                if (packet && packet->magic == warp_sync_magic && packet->size == sizeof(warp_sync_packet))
+                {
+                    events = dxgk_state::submission_events{.start = packet->start_event, .completion = packet->completion_event};
+                }
+            }
+
+            return c.proc.dxgk.submit(c.proc, contexts, events);
+        }
+
+        NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, const emulator_object<EMU_D3DKMT_PRESENT> present_desc)
+        {
+            if (!present_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto present = present_desc.try_read();
+            if (!present)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto read_flip_present_info = [&](const emulator_object<EMU_D3DKMT_PRESENT> desc, const uint32_t flags) {
+                struct flip_token_prefix
+                {
+                    uint32_t model;
+                    uint32_t token_size;
+                    uint64_t binding_id;
+                    uint64_t fence_value;
+                    uint64_t logical_surface;
+                    std::array<std::byte, 0x10> context;
+                    uint64_t present_limit_semaphore_id;
+                    uint32_t flip_interval;
+                };
+
+                struct present_with_flip_token
+                {
+                    EMU_D3DKMT_PRESENT prefix;
+                    std::array<uint32_t, 64> broadcast_contexts;
+                    uint64_t present_limit_semaphore;
+                    flip_token_prefix token;
+                };
+
+                static_assert(offsetof(flip_token_prefix, present_limit_semaphore_id) == 0x30);
+                static_assert(offsetof(present_with_flip_token, token) == 0x168);
+
+                struct flip_present_info
+                {
+                    handle composition_surface{};
+                    std::optional<bool> vsync{};
+                };
+
+                if ((flags & d3dkmt_present_redirected_flip) == 0)
+                {
+                    return flip_present_info{};
+                }
+
+                constexpr uint32_t flip_model = 2;
+                constexpr size_t token_offset = offsetof(present_with_flip_token, token);
+                const auto token = desc.field<flip_token_prefix>(token_offset).try_read();
+                if (!token || token->model != flip_model)
+                {
+                    return flip_present_info{};
+                }
+
+                return flip_present_info{
+                    .composition_surface =
+                        token->binding_id == dxgk_state::composition_surface_binding_id && token->present_limit_semaphore_id != 0
+                            ? make_handle(token->logical_surface)
+                            : handle{},
+                    .vsync = token->flip_interval != 0,
+                };
+            };
+
+            const auto flip = read_flip_present_info(present_desc, present->Flags);
+
+            const dxgk_state::present_request request{.window_handle = present->hWindow,
+                                                      .source_handle = present->hSource,
+                                                      .destination_handle = present->hDestination,
+                                                      .vsync = flip.vsync,
+                                                      .flags = present->Flags,
+                                                      .source_left = present->SrcRect.left,
+                                                      .source_top = present->SrcRect.top,
+                                                      .source_right = present->SrcRect.right,
+                                                      .source_bottom = present->SrcRect.bottom};
+            const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request, flip.composition_surface);
+            if (status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            dxgk_info(c, "NtGdiDdDDIPresent: Window=0x%llX Source=0x%X Flags=0x%08X", present->hWindow, present->hSource, present->Flags);
 
             return STATUS_SUCCESS;
         }
@@ -6996,55 +7626,75 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            allocation_desc.access([&](EMU_D3DKMT_CREATEALLOCATION& create_alloc) {
-                if (create_alloc.hDevice != k_dxgk_device_handle)
-                {
-                    dxgk_warn(c, "NtGdiDdDDICreateAllocation: Unexpected Device Handle 0x%X", create_alloc.hDevice);
-                }
+            auto request = allocation_desc.read();
+            auto& dxgk = c.proc.dxgk;
+            auto& memory = c.win_emu.memory;
 
-                if (create_alloc.hResource == 0)
-                {
-                    create_alloc.hResource = c.proc.dxgk.create_resource();
-                }
+            if (!dxgk.has_device(request.hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
 
-                if (create_alloc.NumAllocations > 0 && create_alloc.pAllocationInfo != 0)
+            constexpr uint32_t create_resource_flag = 0x1;
+            if (request.hResource == 0 && (request.Flags & create_resource_flag) != 0)
+            {
+                request.hResource = dxgk.create_resource();
+            }
+
+            if (request.NumAllocations > 0 && request.pAllocationInfo != 0)
+            {
+                std::vector<uint32_t> allocations;
+
+                const emulator_object<EMU_D3DDDI_ALLOCATIONINFO> infos{c.emu, request.pAllocationInfo};
+                for (uint32_t index = 0; index < request.NumAllocations; ++index)
                 {
-                    for (UINT32 allocation_index = 0; allocation_index < create_alloc.NumAllocations; ++allocation_index)
+                    dxgk_state::surface_layout surface{};
+
+                    const auto info = infos.read(index);
+                    const auto size =
+                        infer_warp_allocation_size_from_private_data(c, info.pPrivateDriverData, info.PrivateDriverDataSize, surface);
+
+                    auto& handle = allocations.emplace_back();
+                    handle = dxgk.create_allocation(memory, request.hDevice, request.hResource, size, surface);
+
+                    if (handle == 0)
                     {
-                        constexpr size_t info_size = sizeof(EMU_D3DDDI_ALLOCATIONINFO);
-                        const emulator_pointer current_info_ptr = create_alloc.pAllocationInfo + (allocation_index * info_size);
-                        const emulator_object<EMU_D3DDDI_ALLOCATIONINFO> allocation_info{c.emu, current_info_ptr};
-
-                        allocation_info.access([&](EMU_D3DDDI_ALLOCATIONINFO& alloc_info) {
-                            const uint64_t backing_size = infer_warp_allocation_size_from_private_data(c, alloc_info.pPrivateDriverData,
-                                                                                                       alloc_info.PrivateDriverDataSize);
-
-                            alloc_info.hAllocation = c.proc.dxgk.create_allocation(c.win_emu.memory, create_alloc.hResource, backing_size);
-
-                            const auto* allocation = c.proc.dxgk.get_allocation(alloc_info.hAllocation);
-                            const auto actual_size = allocation ? allocation->backing_size : 0ull;
-                            const auto backing_memory = allocation ? allocation->backing_memory : 0ull;
-
-                            dxgk_info(c, "NtGdiDdDDICreateAllocation: Alloc %u/%u -> Handle 0x%X Size=0x%llX Address=0x%llX",
-                                      allocation_index + 1, create_alloc.NumAllocations, alloc_info.hAllocation, actual_size,
-                                      backing_memory);
-                        });
+                        for (const auto alloc_handle : allocations)
+                        {
+                            dxgk.destroy_allocation(memory, alloc_handle);
+                        }
+                        return STATUS_NO_MEMORY;
                     }
                 }
-            });
 
+                for (size_t index = 0; index < allocations.size(); ++index)
+                {
+                    c.emu.write_memory(request.pAllocationInfo + index * sizeof(EMU_D3DDDI_ALLOCATIONINFO) +
+                                           offsetof(EMU_D3DDDI_ALLOCATIONINFO, hAllocation),
+                                       allocations[index]);
+                }
+
+                constexpr uint32_t zeroed_flag = 0x4000;
+                request.Flags |= zeroed_flag;
+
+                allocation_desc.write(request);
+
+                return STATUS_SUCCESS;
+            }
+
+            allocation_desc.write(request);
             return STATUS_SUCCESS;
         }
 
         bool write_warp_open_resource_resource_private_data(const syscall_context& c, const uint64_t buffer, const uint32_t buffer_size,
                                                             const uint64_t allocation_private)
         {
-            if (buffer == 0 || buffer_size < k_dxgk_open_resource_resource_private_size)
+            if (buffer == 0 || buffer_size < dxgk_state::open_resource_resource_private_size)
             {
                 return false;
             }
 
-            std::vector<uint8_t> resource_private_data(k_dxgk_open_resource_resource_private_size, 0);
+            std::vector<uint8_t> resource_private_data(dxgk_state::open_resource_resource_private_size, 0);
             std::memcpy(resource_private_data.data() + 0x08, &allocation_private, sizeof(allocation_private));
 
             c.emu.write_memory(buffer, resource_private_data.data(), resource_private_data.size());
@@ -7056,15 +7706,15 @@ namespace sogen
 
         bool write_warp_open_resource_allocation_private_data(const syscall_context& c, const uint64_t buffer, const uint32_t buffer_size)
         {
-            if (buffer == 0 || buffer_size < k_dxgk_open_resource_total_private_size)
+            if (buffer == 0 || buffer_size < dxgk_state::open_resource_total_private_size)
             {
                 return false;
             }
 
-            std::vector<uint8_t> private_data(k_dxgk_open_resource_total_private_size, 0);
+            std::vector<uint8_t> private_data(dxgk_state::open_resource_total_private_size, 0);
 
             const uint64_t allocation_private = buffer;
-            const uint64_t descriptor = buffer + k_dxgk_open_resource_allocation_private_size;
+            const uint64_t descriptor = buffer + dxgk_state::open_resource_allocation_private_size;
 
             const auto write_private = [&](const size_t offset, const auto value) {
                 std::memcpy(private_data.data() + offset, &value, sizeof(value));
@@ -7072,7 +7722,7 @@ namespace sogen
 
             write_private(0x08, descriptor);
 
-            const size_t descriptor_offset = k_dxgk_open_resource_allocation_private_size;
+            const size_t descriptor_offset = dxgk_state::open_resource_allocation_private_size;
             write_private(descriptor_offset + 0x00, 2u);
             write_private(descriptor_offset + 0x04, c.proc.display_width);
             write_private(descriptor_offset + 0x08, c.proc.display_height);
@@ -7097,12 +7747,12 @@ namespace sogen
             }
 
             resource_info.access([&](EMU_D3DKMT_QUERYRESOURCEINFO& params) {
-                if (params.hDevice != 0 && params.hDevice != k_dxgk_device_handle)
+                if (params.hDevice != 0 && !c.proc.dxgk.has_device(params.hDevice))
                 {
                     dxgk_warn(c, "NtGdiDdDDIQueryResourceInfo: Unexpected device 0x%X", params.hDevice);
                 }
 
-                if (params.hGlobalShare != k_dxgk_shared_primary_handle && params.hGlobalShare <= 0x8000)
+                if (params.hGlobalShare != dxgk_state::shared_primary_handle && params.hGlobalShare <= 0x8000)
                 {
                     dxgk_warn(c, "NtGdiDdDDIQueryResourceInfo: Unexpected global share 0x%X", params.hGlobalShare);
                 }
@@ -7114,8 +7764,8 @@ namespace sogen
                 }
 
                 params.PrivateRuntimeDataSize = 0;
-                params.TotalPrivateDriverDataSize = k_dxgk_open_resource_total_private_size;
-                params.ResourcePrivateDriverDataSize = k_dxgk_open_resource_resource_private_size;
+                params.TotalPrivateDriverDataSize = dxgk_state::open_resource_total_private_size;
+                params.ResourcePrivateDriverDataSize = dxgk_state::open_resource_resource_private_size;
                 params.NumAllocations = 1;
             });
 
@@ -7129,42 +7779,61 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            NTSTATUS status = STATUS_SUCCESS;
+            auto& dxgk = c.proc.dxgk;
+            auto& memory = c.win_emu.memory;
 
+            std::vector<uint32_t> allocations;
+
+            NTSTATUS status = STATUS_SUCCESS;
             open_resource.access([&](EMU_D3DKMT_OPENRESOURCE& params) {
-                if (params.hDevice != 0 && params.hDevice != k_dxgk_device_handle)
+                if (!c.proc.dxgk.has_device(params.hDevice))
                 {
-                    dxgk_warn(c, "NtGdiDdDDIOpenResource: Unexpected device 0x%X", params.hDevice);
+                    status = STATUS_INVALID_HANDLE;
+                    return;
                 }
 
-                if (params.hGlobalShare != k_dxgk_shared_primary_handle && params.hGlobalShare <= 0x8000)
+                if (params.hGlobalShare != dxgk_state::shared_primary_handle && params.hGlobalShare <= 0x8000)
                 {
                     dxgk_warn(c, "NtGdiDdDDIOpenResource: Unexpected global share 0x%X", params.hGlobalShare);
                 }
 
                 if (params.pTotalPrivateDriverDataBuffer == 0 ||
-                    params.TotalPrivateDriverDataBufferSize < k_dxgk_open_resource_total_private_size)
+                    params.TotalPrivateDriverDataBufferSize < dxgk_state::open_resource_total_private_size)
                 {
                     status = STATUS_BUFFER_TOO_SMALL;
                     return;
                 }
 
                 if (params.pResourcePrivateDriverData == 0 ||
-                    params.ResourcePrivateDriverDataSize < k_dxgk_open_resource_resource_private_size)
+                    params.ResourcePrivateDriverDataSize < dxgk_state::open_resource_resource_private_size)
                 {
                     status = STATUS_BUFFER_TOO_SMALL;
                     return;
                 }
 
-                params.hResource = c.proc.dxgk.create_resource();
-
+                const auto resource = dxgk.create_resource();
                 const auto backing_size = static_cast<uint64_t>(c.proc.display_width) * static_cast<uint64_t>(c.proc.display_height) * 4ull;
+                if (params.pOpenAllocationInfo != 0)
+                {
+                    for (uint32_t index = 0; index < params.NumAllocations; ++index)
+                    {
+                        auto& handle = allocations.emplace_back();
+                        handle = dxgk.create_allocation(memory, params.hDevice, resource, backing_size, {});
+                        if (handle == 0)
+                        {
+                            status = STATUS_NO_MEMORY;
+                            return;
+                        }
+                    }
+                }
+
+                params.hResource = resource;
                 const auto allocation_private_data = params.pTotalPrivateDriverDataBuffer;
 
                 if (allocation_private_data != 0 &&
                     write_warp_open_resource_allocation_private_data(c, allocation_private_data, params.TotalPrivateDriverDataBufferSize))
                 {
-                    params.TotalPrivateDriverDataBufferSize = k_dxgk_open_resource_total_private_size;
+                    params.TotalPrivateDriverDataBufferSize = dxgk_state::open_resource_total_private_size;
                 }
 
                 if (params.pResourcePrivateDriverData != 0)
@@ -7183,14 +7852,14 @@ namespace sogen
                         const emulator_object<EMU_D3DDDI_OPENALLOCATIONINFO2> allocation_info{c.emu, info_ptr};
 
                         allocation_info.access([&](EMU_D3DDDI_OPENALLOCATIONINFO2& alloc_info) {
-                            alloc_info.hAllocation = c.proc.dxgk.create_allocation(c.win_emu.memory, params.hResource, backing_size);
+                            alloc_info.hAllocation = allocations[allocation_index];
                             alloc_info.pPrivateDriverData = allocation_private_data;
                             alloc_info.PrivateDriverDataSize =
-                                allocation_private_data != 0 ? k_dxgk_open_resource_allocation_private_size : 0;
+                                allocation_private_data != 0 ? dxgk_state::open_resource_allocation_private_size : 0;
 
-                            const auto* allocation = c.proc.dxgk.get_allocation(alloc_info.hAllocation);
-                            const auto actual_size = allocation ? allocation->backing_size : 0ull;
-                            const auto backing_memory = allocation ? allocation->backing_memory : 0ull;
+                            const auto& allocation = *dxgk.get_allocation(alloc_info.hAllocation);
+                            const auto actual_size = allocation.backing_size;
+                            const auto backing_memory = allocation.backing_memory;
 
                             alloc_info.GpuVirtualAddress = backing_memory;
                             std::ranges::fill(alloc_info.Reserved, 0ull);
@@ -7205,6 +7874,14 @@ namespace sogen
                           params.NumAllocations);
             });
 
+            if (status != STATUS_SUCCESS)
+            {
+                for (const auto handle : allocations)
+                {
+                    dxgk.destroy_allocation(memory, handle);
+                }
+            }
+
             return status;
         }
 
@@ -7218,7 +7895,7 @@ namespace sogen
             NTSTATUS status = STATUS_SUCCESS;
 
             lock_desc.access([&](EMU_D3DKMT_LOCK& lock_params) {
-                if (lock_params.hDevice != k_dxgk_device_handle && lock_params.hDevice != 0)
+                if (!c.proc.dxgk.has_device(lock_params.hDevice) && lock_params.hDevice != 0)
                 {
                     dxgk_warn(c, "NtGdiDdDDILock: Locking on unknown device 0x%X", lock_params.hDevice);
                 }
@@ -7252,7 +7929,7 @@ namespace sogen
             NTSTATUS status = STATUS_SUCCESS;
 
             display_mode_list.access([&](EMU_D3DKMT_GETDISPLAYMODELIST& params) {
-                if (params.hAdapter != k_dxgk_adapter_handle)
+                if (!dxgk_state::has_adapter(params.hAdapter))
                 {
                     dxgk_warn(c, "NtGdiDdDDIGetDisplayModeList: Unknown adapter 0x%X", params.hAdapter);
                 }
@@ -7297,34 +7974,66 @@ namespace sogen
             }
 
             shared_primary.access([&](EMU_D3DKMT_GETSHAREDPRIMARYHANDLE& params) {
-                if (params.hAdapter != k_dxgk_adapter_handle)
+                if (!dxgk_state::has_adapter(params.hAdapter))
                 {
                     dxgk_warn(c, "NtGdiDdDDIGetSharedPrimaryHandle: Unknown adapter 0x%X", params.hAdapter);
                 }
 
-                params.hSharedPrimary = k_dxgk_shared_primary_handle;
+                params.hSharedPrimary = dxgk_state::shared_primary_handle;
             });
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIConfigureSharedResource(const syscall_context& c,
+                                                          const emulator_object<EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE> request)
+        {
+            const auto params = request.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            if (!c.proc.dxgk.has_device(params->device) || !c.proc.dxgk.has_resource(params->resource, params->device))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            dxgk_info(c, "NtGdiDdDDIConfigureSharedResource: Device=0x%X Resource=0x%X IsDwm=%u Process=0x%llX AllowAccess=%u",
+                      params->device, params->resource, params->is_dwm, params->process, params->allow_access);
 
             return STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, const emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state)
         {
+            constexpr UINT32 execution_state_type = 1;
+            constexpr UINT32 active_execution_state = 1;
+
             if (!device_state)
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
-            device_state.access([&](EMU_D3DKMT_GETDEVICESTATE& state) {
-                if (state.hDevice != k_dxgk_device_handle)
+            NTSTATUS status = STATUS_SUCCESS;
+            device_state.access([&](EMU_D3DKMT_GETDEVICESTATE& params) {
+                if (!c.proc.dxgk.has_device(params.hDevice))
                 {
-                    dxgk_warn(c, "NtGdiDdDDIGetDeviceState: Unknown device 0x%X", state.hDevice);
+                    status = STATUS_INVALID_PARAMETER;
+                    return;
                 }
 
-                state.State = 0;
+                if (params.StateType == execution_state_type)
+                {
+                    params.ExecutionState = active_execution_state;
+                }
+                else
+                {
+                    params.State = 0;
+                }
             });
 
-            return STATUS_SUCCESS;
+            return status;
         }
 
         NTSTATUS handle_NtGdiDdDDIMarkDeviceAsError(const syscall_context& c,
@@ -7336,7 +8045,7 @@ namespace sogen
             }
 
             mark_error.access([&](const EMU_D3DKMT_MARKDEVICEASERROR& params) {
-                if (params.hDevice != 0 && params.hDevice != k_dxgk_device_handle)
+                if (params.hDevice != 0 && !c.proc.dxgk.has_device(params.hDevice))
                 {
                     dxgk_warn(c, "NtGdiDdDDIMarkDeviceAsError: Unexpected device 0x%X", params.hDevice);
                 }
@@ -7351,7 +8060,7 @@ namespace sogen
         {
             if (value)
             {
-                value.write(3);
+                value.write(0);
             }
             return STATUS_SUCCESS;
         }
@@ -7390,14 +8099,34 @@ namespace sogen
             return destroy_dxgk_allocations(c, destroy_allocation);
         }
 
-        NTSTATUS handle_NtGdiDdDDIDestroyContext()
+        NTSTATUS handle_NtGdiDdDDIDestroyContext(const syscall_context& c, const emulator_object<uint32_t> context_desc)
         {
-            return STATUS_SUCCESS;
+            const auto context = context_desc ? context_desc.try_read() : std::nullopt;
+            if (!context)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            handle internal_event{};
+            if (!c.proc.dxgk.destroy_context(c.win_emu, *context, internal_event))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            if (!internal_event.bits)
+            {
+                return STATUS_SUCCESS;
+            }
+
+            const auto status = handle_NtWaitForSingleObject(c, internal_event, FALSE, {c.emu.memory()});
+            c.proc.events.erase(internal_event);
+            return status;
         }
 
-        NTSTATUS handle_NtGdiDdDDIDestroyDevice()
+        NTSTATUS handle_NtGdiDdDDIDestroyDevice(const syscall_context& c, const emulator_object<uint32_t> device_desc)
         {
-            return STATUS_SUCCESS;
+            const auto device = device_desc ? device_desc.try_read() : std::nullopt;
+            return device && c.proc.dxgk.destroy_device(c.win_emu, *device) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
         }
 
         NTSTATUS handle_NtGdiDdDDICreateDCFromMemory(const syscall_context& c,
@@ -7560,8 +8289,9 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
 
-            open_adapter.access([](EMU_D3DKMT_OPENADAPTERFROMLUID& params) { //
-                params.hAdapter = k_dxgk_adapter_handle;
+            open_adapter.access([](EMU_D3DKMT_OPENADAPTERFROMLUID& params) {
+                const bool is_discrete_adapter = dxgk_state::is_discrete_adapter_luid(params.AdapterLuid);
+                params.hAdapter = is_discrete_adapter ? dxgk_state::discrete_adapter_handle : dxgk_state::warp_adapter_handle;
             });
 
             return STATUS_SUCCESS;
@@ -7576,8 +8306,8 @@ namespace sogen
             }
 
             open_adapter.access([](EMU_D3DKMT_OPENADAPTERFROMHDC& open_params) {
-                open_params.hAdapter = k_dxgk_adapter_handle;
-                open_params.AdapterLuid = k_dxgk_adapter_luid;
+                open_params.hAdapter = dxgk_state::warp_adapter_handle;
+                open_params.AdapterLuid = dxgk_state::warp_adapter_luid;
                 open_params.VidPnSourceId = 0;
             });
 
@@ -7597,25 +8327,36 @@ namespace sogen
         NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(
             const syscall_context& c, const emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU> wait_desc)
         {
+            constexpr uint32_t dxgk_wait_any = 1 << 0;
+
             if (!wait_desc)
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
-            const auto wait = wait_desc.read();
-            if (wait.hAsyncEvent == 0)
+            const auto wait = wait_desc.try_read();
+            if (!wait || !c.proc.dxgk.has_device(wait->hDevice) || (wait->Flags & ~dxgk_wait_any) != 0)
             {
-                return STATUS_SUCCESS;
+                return STATUS_INVALID_PARAMETER;
             }
 
-            auto* entry = c.proc.events.get(wait.hAsyncEvent);
-            if (!entry)
+            auto points = read_dxgk_fence_points(c, wait->ObjectCount, wait->ObjectHandleArray, wait->FenceValueArray);
+            if (!points)
             {
-                return STATUS_INVALID_HANDLE;
+                return STATUS_INVALID_PARAMETER;
             }
 
-            c.win_emu.signal_event(*entry);
-            return STATUS_SUCCESS;
+            handle internal_event{};
+            const auto status = c.proc.dxgk.wait_from_cpu(c.win_emu, wait->hDevice, std::move(*points), (wait->Flags & dxgk_wait_any) != 0,
+                                                          handle{.bits = wait->hAsyncEvent}, internal_event);
+            if (status != STATUS_SUCCESS || !internal_event.bits)
+            {
+                return status;
+            }
+
+            const auto wait_status = handle_NtWaitForSingleObject(c, internal_event, FALSE, {c.emu.memory()});
+            c.proc.events.erase(internal_event);
+            return wait_status;
         }
 
         NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromGpu()
@@ -7623,9 +8364,84 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromCpu()
+        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromGpu2(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMGPU2> signal_desc)
         {
-            return STATUS_SUCCESS;
+            constexpr uint32_t dxgk_signal_at_submission = 1 << 0;
+            constexpr uint32_t dxgk_enqueue_cpu_event = 1 << 1;
+            constexpr uint32_t dxgk_allow_fence_rewind = 1 << 2;
+            constexpr uint32_t dxgk_max_signal_objects = 32;
+            constexpr uint32_t dxgk_max_broadcast_contexts = 64;
+
+            if (!signal_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            constexpr auto supported_flags = dxgk_signal_at_submission | dxgk_enqueue_cpu_event | dxgk_allow_fence_rewind;
+            const auto signal = signal_desc.try_read();
+            if (!signal || (signal->Flags & ~supported_flags) != 0 || signal->BroadcastContextCount > dxgk_max_broadcast_contexts ||
+                (signal->BroadcastContextCount != 0 && signal->BroadcastContextArray == 0))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            std::array<uint32_t, dxgk_max_broadcast_contexts> contexts{};
+            const auto broadcast = std::span(contexts).first(signal->BroadcastContextCount);
+            if (!broadcast.empty() && !c.emu.try_read_memory(signal->BroadcastContextArray, broadcast.data(), broadcast.size_bytes()))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const bool at_submission = (signal->Flags & dxgk_signal_at_submission) != 0;
+            const bool allow_rewind = (signal->Flags & dxgk_allow_fence_rewind) != 0;
+            if ((signal->Flags & dxgk_enqueue_cpu_event) != 0)
+            {
+                if (signal->ObjectCount != 0 || signal->Value.CpuEventHandle == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                return c.proc.dxgk.signal_from_gpu(c.win_emu, broadcast, {}, handle{.bits = signal->Value.CpuEventHandle}, at_submission,
+                                                   allow_rewind);
+            }
+
+            if (signal->ObjectCount > dxgk_max_signal_objects)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto points = read_dxgk_fence_points(c, signal->ObjectCount, signal->ObjectHandleArray, signal->Value.MonitoredFenceValueArray);
+            if (!points)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            return c.proc.dxgk.signal_from_gpu(c.win_emu, broadcast, std::move(*points), {}, at_submission, allow_rewind);
+        }
+
+        NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromCpu(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU> signal_desc)
+        {
+            if (!signal_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto signal = signal_desc.try_read();
+            if (!signal || !c.proc.dxgk.has_device(signal->hDevice))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto points = read_dxgk_fence_points(c, signal->ObjectCount, signal->ObjectHandleArray, signal->FenceValueArray);
+            if (!points)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            constexpr uint32_t dxgk_allow_fence_rewind = 1 << 2;
+            return c.proc.dxgk.signal_from_cpu(c.win_emu, *points, (signal->Flags & dxgk_allow_fence_rewind) != 0);
         }
 
         COLORREF handle_NtGdiSetPixel(const syscall_context& c, const hdc dc, const int x, const int y, const COLORREF color)
