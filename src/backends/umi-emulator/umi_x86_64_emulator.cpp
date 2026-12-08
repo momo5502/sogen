@@ -1338,6 +1338,14 @@ namespace sogen::umi
 
         ~umi_machine() override
         {
+            // Hook callbacks may own scoped hooks that remove themselves on destruction: they find an empty table.
+            std::shared_ptr<const hook_table> hooks = std::make_shared<hook_table>();
+            {
+                const std::scoped_lock lock(this->hooks_mutex_);
+                std::swap(hooks, this->hooks_);
+            }
+            hooks.reset();
+
             this->cpus_.clear();
             umi_engine_destroy(this->engine_);
         }

@@ -1,5 +1,6 @@
 #include <backend_selection.hpp>
 #include <memory_manager.hpp>
+#include <scoped_hook.hpp>
 
 #include <gtest/gtest.h>
 
@@ -230,6 +231,18 @@ namespace sogen::test
         second.start();
 
         EXPECT_EQ(pair->read_memory<uint64_t>(data + second_save_area + fxsave_fip_offset), code);
+    }
+
+    TEST(X8664BackendLifetimeTest, HookCallbacksCanOwnScopedHooksOfTheEmulatorBeingDestroyed)
+    {
+        auto machine = create_x86_64_emulator_from_environment();
+        const memory_access_hook_callback ignore = [](cpu_interface&, uint64_t, const void*, size_t) {};
+
+        auto owned = std::make_shared<scoped_hook>(*machine, machine->hook_memory_read(0x1000, 8, ignore));
+        machine->hook_memory_write(0x1000, 8, [owned](cpu_interface&, uint64_t, const void*, size_t) {});
+        owned.reset();
+
+        machine.reset();
     }
 
     TEST_F(X8664BackendTest, XsaveAndXrstorRestoreSseRegisters)
