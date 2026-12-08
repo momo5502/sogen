@@ -1443,6 +1443,11 @@ namespace sogen
                     throw std::runtime_error("GDB debugging requires --vcpus 1");
                 }
 
+                if (options.tenet_trace && options.vcpu_count > 1)
+                {
+                    throw std::runtime_error("--tenet-trace requires --vcpus 1");
+                }
+
                 options.network = network::parse_network_mode(network_name);
                 if (options.steam_app_tickets && options.network != network::network_mode::live)
                 {
