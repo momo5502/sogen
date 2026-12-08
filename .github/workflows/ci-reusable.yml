@@ -1639,7 +1639,7 @@ jobs:
           path: app/build/app/outputs/bundle/release/app-release.aab
 
   build-python-wheel:
-    name: Build Python Wheel (${{ matrix.display }})
+    name: Build Python Stable ABI Wheel (${{ matrix.display }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -1658,7 +1658,7 @@ jobs:
           - runner: macos-15-intel
             display: macOS x86_64
             artifact: macos-x86_64
-            macos-deployment-target: "10.13"
+            macos-deployment-target: "10.14"
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
@@ -1744,7 +1744,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.14"
         env:
           PIP_NO_CACHE_DIR: 1
 
@@ -1756,7 +1756,7 @@ jobs:
 
       - name: Install wheel
         shell: bash
-        run: python -m pip install --upgrade pip && python -m pip install --force-reinstall --no-deps dist/*.whl
+        run: python -m pip install --upgrade pip && python -m pip install --force-reinstall dist/*.whl
 
       - name: Download Release Artifacts
         uses: pyTooling/download-artifact@v8
@@ -1859,14 +1859,24 @@ jobs:
           retention-days: 1
 
   test-python-sdist:
-    name: Test Python Sdist
-    runs-on: ubuntu-24.04
+    name: Test Python Sdist (${{ matrix.display }})
+    runs-on: ${{ matrix.runner }}
     needs: [build-python-sdist]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            display: Linux
+            python-version: "3.10"
+          - runner: windows-latest
+            display: Windows
+            python-version: "3.14"
     steps:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.python-version }}
         env:
           PIP_NO_CACHE_DIR: 1
 
@@ -1880,9 +1890,11 @@ jobs:
       # proves that a source install builds headless. pyproject.toml sets
       # SDL_UNIX_CONSOLE_BUILD=ON so the bundled SDL3 builds without X11/Wayland.
       - name: Install sdist
+        shell: bash
         run: python -m pip install --upgrade pip && python -m pip install --force-reinstall dist/*.tar.gz
 
       - name: Verify import
+        shell: bash
         run: |
           python - <<'PY'
           import sogen

@@ -126,8 +126,11 @@ if(LINUX OR APPLE)
       -Wl,--no-undefined
       -Wl,-z,now
       -Wl,-z,noexecstack
-      -static-libstdc++
     )
+
+    if(NOT SKBUILD)
+      add_link_options(-static-libstdc++)
+    endif()
 
     sogen_add_release_link_options(
       -Wl,--gc-sections

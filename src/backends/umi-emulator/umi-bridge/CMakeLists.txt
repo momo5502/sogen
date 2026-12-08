@@ -1,7 +1,8 @@
 include(ExternalProject)
 
-set(UMI_BUILD_DIR ${CMAKE_CURRENT_BINARY_DIR}/cargo-build)
-set(UMI_ARTIFACT_DIR ${UMI_BUILD_DIR}/$<IF:$<CONFIG:Debug>,debug,release>)
+set(UMI_EXTERNAL_PROJECT_DIR "${CMAKE_BINARY_DIR}/external/umi")
+set(UMI_BUILD_DIR "${CMAKE_BINARY_DIR}/cargo/umi")
+set(UMI_ARTIFACT_DIR "${UMI_BUILD_DIR}/$<IF:$<CONFIG:Debug>,debug,release>")
 if(MSVC)
   set(UMI_RUST_LIB ${UMI_ARTIFACT_DIR}/umi_bridge.lib)
 else()
@@ -10,7 +11,7 @@ endif()
 
 ExternalProject_Add(
     umi-rust-project
-    PREFIX ${CMAKE_CURRENT_BINARY_DIR}
+    PREFIX ${UMI_EXTERNAL_PROJECT_DIR}
     SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}
     BINARY_DIR ${CMAKE_CURRENT_LIST_DIR}
     CONFIGURE_COMMAND ""
