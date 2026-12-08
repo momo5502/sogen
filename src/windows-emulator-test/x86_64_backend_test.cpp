@@ -1,8 +1,10 @@
 #include <backend_selection.hpp>
 #include <memory_manager.hpp>
+#include <scoped_hook.hpp>
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -119,6 +121,14 @@ namespace sogen::test
                 return this->syscall_reached;
             }
         };
+
+        // A hook whose callback owns a scoped hook of the same emulator, as the analyzer's are.
+        emulator_hook* add_hook_owning_a_scoped_hook(x86_64_emulator& machine)
+        {
+            auto owned = std::make_shared<scoped_hook>(
+                machine, machine.hook_memory_read(0x1000, 8, [](cpu_interface&, uint64_t, const void*, size_t) {}));
+            return machine.hook_memory_write(0x1000, 8, [owned](cpu_interface&, uint64_t, const void*, size_t) {});
+        }
     }
 
     TEST_F(X8664BackendTest, SyscallHookResultsAreVisibleAndExecutionContinuesAfterTheInstruction)
@@ -229,6 +239,24 @@ namespace sogen::test
         second.start();
 
         EXPECT_EQ(pair->read_memory<uint64_t>(data + second_save_area + fxsave_fip_offset), code);
+    }
+
+    TEST(X8664BackendLifetimeTest, HookCallbacksCanOwnScopedHooksOfTheEmulatorBeingDestroyed)
+    {
+        auto machine = create_x86_64_emulator_from_environment();
+        add_hook_owning_a_scoped_hook(*machine);
+        machine.reset();
+    }
+
+    TEST(X8664BackendLifetimeTest, DeletingAHookWhoseCallbackOwnsAScopedHookRemovesBoth)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)
+        {
+            GTEST_SKIP() << "Hooks deleted from a deleted hook's callback are umi's (EMULATOR_UMI=1)";
+        }
+
+        const auto machine = create_x86_64_emulator_from_environment();
+        machine->delete_hook(add_hook_owning_a_scoped_hook(*machine));
     }
 
     TEST_F(X8664BackendTest, XsaveAndXrstorRestoreSseRegisters)
@@ -594,6 +622,146 @@ namespace sogen::test
         ASSERT_TRUE(run_to_syscall());
         EXPECT_EQ(reported, (std::vector<uint64_t>{code_address}));
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 2u);
+    }
+
+    TEST_F(X8664BackendTest, MemoryHooksReportWatchedAccessesAfterTheInstruction)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)
+        {
+            GTEST_SKIP() << "Memory hooks that run after the instruction, with rip at it, are umi's (EMULATOR_UMI=1)";
+        }
+
+        // mov rax, [rdx]; mov [rdx+8], rax; add qword [rdx+0x100], 1; mov ecx, 2; rep stosb; syscall
+        load_code(std::array<uint8_t, 25>{0x48, 0x8B, 0x02, 0x48, 0x89, 0x42, 0x08, 0x48, 0x83, 0x82, 0x00, 0x01, 0x00,
+                                          0x00, 0x01, 0xB9, 0x02, 0x00, 0x00, 0x00, 0xF3, 0xAA, 0x0F, 0x05, 0x90});
+        constexpr uint64_t value = 0x1122334455667788;
+        machine->write_memory(data_address, &value, sizeof(value));
+
+        struct reported_access
+        {
+            bool write;
+            uint64_t address;
+            uint64_t value;
+            uint64_t rip;
+            uint64_t rax;
+            bool operator==(const reported_access&) const = default;
+        };
+
+        std::vector<reported_access> accesses{};
+        const auto record = [&](const bool write) {
+            return [&, write](cpu_interface&, const uint64_t address, const void* data, const size_t size) {
+                uint64_t bytes{};
+                memcpy(&bytes, data, std::min(size, sizeof(bytes)));
+                accesses.push_back({write, address, bytes, machine->read_instruction_pointer(), machine->reg<uint64_t>(x86_register::rax)});
+            };
+        };
+
+        machine->hook_memory_read(data_address, 0x10, record(false));
+        machine->hook_memory_write(data_address + 8, 0x10, record(true));
+        stop_on_syscall();
+        machine->reg(x86_register::rdx, data_address);
+        machine->reg(x86_register::rdi, data_address + 0x10);
+
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(accesses, (std::vector<reported_access>{
+                                {false, data_address, value, code_address, value},
+                                {true, data_address + 8, value, code_address + 3, value},
+                                {true, data_address + 0x10, 0x88, code_address + 20, value},
+                                {true, data_address + 0x11, 0x88, code_address + 20, value},
+                            }));
+    }
+
+    TEST_F(X8664BackendTest, MemoryHooksSeeOverlappingAccessesInOrderAndCanChangeHooksAndRedirect)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)
+        {
+            GTEST_SKIP() << "Memory hooks that run after the instruction, with rip at it, are umi's (EMULATOR_UMI=1)";
+        }
+
+        // mov rax, [rdx+6]; mov esi, 1; syscall; alternative: mov rbx, [rdx+8]; mov esi, 2; syscall
+        load_code(std::array<uint8_t, 22>{0x48, 0x8B, 0x42, 0x06, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05,
+                                          0x48, 0x8B, 0x5A, 0x08, 0xBE, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05});
+        const auto alternative = code_address + 11;
+        std::array<uint8_t, 16> bytes{};
+        for (size_t i = 0; i < bytes.size(); ++i)
+        {
+            bytes[i] = static_cast<uint8_t>(i);
+        }
+        machine->write_memory(data_address, bytes.data(), bytes.size());
+        constexpr uint64_t first_value = 0x0D0C0B0A09080706;
+        constexpr uint64_t second_value = 0x0F0E0D0C0B0A0908;
+
+        struct reported_read
+        {
+            char hook;
+            uint64_t address;
+            size_t size;
+            uint64_t value;
+            bool operator==(const reported_read&) const = default;
+        };
+
+        std::vector<reported_read> reads{};
+        const auto record = [&](const char hook, cpu_interface&, const uint64_t address, const void* data, const size_t size) {
+            uint64_t value{};
+            memcpy(&value, data, std::min(size, sizeof(value)));
+            reads.push_back({hook, address, size, value});
+        };
+
+        // A size-0 hook watches its one byte; the 8-byte read starting two bytes before it overlaps it.
+        emulator_hook* first{};
+        first = machine->hook_memory_read(
+            data_address + 8, 0, [&](cpu_interface& cpu, const uint64_t address, const void* data, const size_t size) {
+                record('a', cpu, address, data, size);
+                machine->delete_hook(first);
+                machine->hook_memory_read(data_address + 8, 1, [&](cpu_interface& c, const uint64_t a, const void* d, const size_t s) {
+                    record('c', c, a, d, s);
+                });
+            });
+
+        bool redirected{};
+        machine->hook_memory_read(data_address + 8, 1,
+                                  [&](cpu_interface& cpu, const uint64_t address, const void* data, const size_t size) {
+                                      record('b', cpu, address, data, size);
+                                      if (!redirected)
+                                      {
+                                          redirected = true;
+                                          machine->reg(x86_register::rip, alternative);
+                                      }
+                                  });
+
+        stop_on_syscall();
+        machine->reg(x86_register::rdx, data_address);
+
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(reads, (std::vector<reported_read>{
+                             {'a', data_address + 6, 8, first_value},
+                             {'b', data_address + 6, 8, first_value},
+                             {'b', data_address + 8, 8, second_value},
+                             {'c', data_address + 8, 8, second_value},
+                         }));
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::esi), 2u);
+        EXPECT_EQ(machine->reg<uint64_t>(x86_register::rax), first_value);
+        EXPECT_EQ(machine->reg<uint64_t>(x86_register::rbx), second_value);
+    }
+
+    TEST_F(X8664BackendTest, MemoryHooksLeaveOutTheHostsSharedData)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::umi || !machine->guest_sees_host_shared_data())
+        {
+            GTEST_SKIP() << "Only where the guest's KUSER_SHARED_DATA is the host's page (umi on Windows)";
+        }
+
+        // mov rax, [0x7FFE0014]; mov rbx, [rdx]; syscall
+        load_code(std::array<uint8_t, 15>{0x48, 0xA1, 0x14, 0x00, 0xFE, 0x7F, 0x00, 0x00, 0x00, 0x00, 0x48, 0x8B, 0x1A, 0x0F, 0x05});
+        std::vector<uint64_t> reads{};
+        const auto record = [&](cpu_interface&, const uint64_t address, const void*, size_t) { reads.push_back(address); };
+        machine->hook_memory_read(0x7FFD0000, 0x28000, record);
+        machine->hook_memory_read(data_address, 8, record);
+        stop_on_syscall();
+        machine->reg(x86_register::rdx, data_address);
+
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(reads, (std::vector<uint64_t>{data_address}));
     }
 
     TEST_F(X8664BackendTest, ExecutionHooksPreserveFlagsBetweenInstructions)

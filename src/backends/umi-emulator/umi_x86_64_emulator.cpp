@@ -1,6 +1,8 @@
 #define UMI_EMULATOR_IMPL
 #include "umi_x86_64_emulator.hpp"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
@@ -11,6 +13,7 @@
 #include <mutex>
 #include <optional>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -81,6 +84,8 @@ extern "C"
     void umi_vcpu_remove_exec_hook(umi_vcpu*, uint64_t id);
     void umi_vcpu_set_global_exec_hook(umi_vcpu*, bool on);
     void umi_vcpu_set_block_hook(umi_vcpu*, bool on);
+    void umi_vcpu_set_memory_watch(umi_vcpu*, uint32_t kind, const std::array<uint64_t, 2>* ranges, size_t count);
+    void umi_vcpu_memory_events(umi_vcpu*, void (*f)(void*, uint32_t kind, uint64_t address, const uint8_t* data, size_t size), void* user);
     void umi_vcpu_set_trap(umi_vcpu*, uint32_t instruction, bool on);
     void umi_vcpu_flush(umi_vcpu*);
     void umi_vcpu_run(umi_vcpu*, umi_exit*);
@@ -103,6 +108,19 @@ namespace sogen::umi
             segment_load = 8,
             single_step = 9,
             block = 10,
+            memory = 11,
+        };
+
+        enum class unsupported_kind : uint32_t
+        {
+            instruction = 0,
+            memory_watch = 1,
+        };
+
+        enum class memory_access_kind : uint32_t
+        {
+            read = 0,
+            write = 1,
         };
 
         enum class fault_kind : uint32_t
@@ -244,6 +262,8 @@ namespace sogen::umi
                 violation,
                 execution,
                 basic_block,
+                memory_read,
+                memory_write,
                 ignored,
             };
 
@@ -256,7 +276,51 @@ namespace sogen::umi
             memory_violation_hook_callback violation{};
             memory_execution_hook_callback execution{};
             basic_block_hook_callback basic_block{};
+            memory_access_hook_callback memory_access{};
         };
+
+        struct memory_event
+        {
+            memory_access_kind kind{};
+            uint64_t address{};
+            size_t offset{};
+            size_t size{};
+        };
+
+        struct memory_events
+        {
+            std::vector<memory_event> events{};
+            std::vector<uint8_t> data{};
+        };
+
+        using watch_ranges = std::vector<std::array<uint64_t, 2>>;
+
+        // On a Windows host the guest's KUSER_SHARED_DATA is the host's own page, which umi cannot report accesses to: it is
+        // left out of the watched ranges.
+        void add_watch_range(watch_ranges& ranges, const uint64_t start, const uint64_t end)
+        {
+            if (!host_owns_shared_data || end <= host_shared_start || start >= host_shared_end)
+            {
+                ranges.push_back({start, end});
+                return;
+            }
+
+            if (start < host_shared_start)
+            {
+                ranges.push_back({start, host_shared_start});
+            }
+
+            if (end > host_shared_end)
+            {
+                ranges.push_back({host_shared_end, end});
+            }
+        }
+
+        uint64_t end_of_range(const uint64_t address, const uint64_t size)
+        {
+            const auto length = std::max<uint64_t>(size, 1);
+            return address > std::numeric_limits<uint64_t>::max() - length ? std::numeric_limits<uint64_t>::max() : address + length;
+        }
 
         bool is_global_execution_hook(const hook_record& record)
         {
@@ -507,6 +571,7 @@ namespace sogen::umi
 
         std::shared_ptr<const hook_table> hooks_{};
         std::map<const hook_record*, uint64_t> applied_execution_hooks_{};
+        memory_events memory_events_{};
 
         struct finally_reset
         {
@@ -606,6 +671,56 @@ namespace sogen::umi
             }
         }
 
+        void take_memory_events(memory_events& out) const
+        {
+            out.events.clear();
+            out.data.clear();
+            umi_vcpu_memory_events(
+                this->vcpu_,
+                [](void* user, const uint32_t kind, const uint64_t address, const uint8_t* data, const size_t size) {
+                    auto& events = *static_cast<memory_events*>(user);
+                    events.events.push_back({
+                        .kind = static_cast<memory_access_kind>(kind),
+                        .address = address,
+                        .offset = events.data.size(),
+                        .size = size,
+                    });
+                    events.data.insert(events.data.end(), data, data + size);
+                },
+                &out);
+        }
+
+        // umi reports an instruction's watched accesses once it completed, with `rip` still at it: a hook that moves `rip`
+        // redirects execution.
+        void run_memory_hooks()
+        {
+            auto events = std::move(this->memory_events_);
+            this->take_memory_events(events);
+
+            for (const auto& event : events.events)
+            {
+                const auto type = event.kind == memory_access_kind::read ? hook_record::kind::memory_read : hook_record::kind::memory_write;
+                const auto* data = events.data.data() + event.offset;
+                const auto end = end_of_range(event.address, event.size);
+                for (const auto& record : this->hooks_of(type))
+                {
+                    if (!record->deleted && event.address < record->end && record->start < end)
+                    {
+                        record->memory_access(*this, event.address, data, event.size);
+                    }
+                }
+            }
+
+            this->memory_events_ = std::move(events);
+        }
+
+        [[noreturn]] static void throw_unwatchable(const umi_exit& exit)
+        {
+            const std::string_view reason{reinterpret_cast<const char*>(exit.address), static_cast<size_t>(exit.detail)};
+            throw std::runtime_error("umi cannot report the memory accesses of the instruction at 0x" + to_hex(exit.pc) + ": " +
+                                     std::string(reason));
+        }
+
         void run_execution_hooks(const uint64_t address)
         {
             for (const auto& record : this->hooks_of(hook_record::kind::execution))
@@ -651,6 +766,10 @@ namespace sogen::umi
             case exit_kind::fault:
                 return this->handle_fault(exit);
             case exit_kind::unsupported:
+                if (static_cast<unsupported_kind>(exit.code) == unsupported_kind::memory_watch)
+                {
+                    throw_unwatchable(exit);
+                }
                 this->run_interrupt_hooks(6);
                 return true;
             case exit_kind::hook:
@@ -671,6 +790,9 @@ namespace sogen::umi
                 return true;
             case exit_kind::block:
                 this->run_basic_block_hooks(exit);
+                return true;
+            case exit_kind::memory:
+                this->run_memory_hooks();
                 return true;
             }
 
@@ -1216,6 +1338,14 @@ namespace sogen::umi
 
         ~umi_machine() override
         {
+            // Hook callbacks may own scoped hooks that remove themselves on destruction: they find an empty table.
+            std::shared_ptr<const hook_table> hooks = std::make_shared<hook_table>();
+            {
+                const std::scoped_lock lock(this->hooks_mutex_);
+                std::swap(hooks, this->hooks_);
+            }
+            hooks.reset();
+
             this->cpus_.clear();
             umi_engine_destroy(this->engine_);
         }
@@ -1584,14 +1714,14 @@ namespace sogen::umi
             return this->add_execution_hook(address, range_end(address, size), std::move(callback));
         }
 
-        emulator_hook* hook_memory_read(uint64_t, uint64_t, memory_access_hook_callback) override
+        emulator_hook* hook_memory_read(const uint64_t address, const uint64_t size, memory_access_hook_callback callback) override
         {
-            return this->add_ignored_hook();
+            return this->add_memory_access_hook(hook_record::kind::memory_read, address, size, std::move(callback));
         }
 
-        emulator_hook* hook_memory_write(uint64_t, uint64_t, memory_access_hook_callback) override
+        emulator_hook* hook_memory_write(const uint64_t address, const uint64_t size, memory_access_hook_callback callback) override
         {
-            return this->add_ignored_hook();
+            return this->add_memory_access_hook(hook_record::kind::memory_write, address, size, std::move(callback));
         }
 
         emulator_hook* hook_basic_block(basic_block_hook_callback callback) override
@@ -1604,6 +1734,8 @@ namespace sogen::umi
 
         void delete_hook(emulator_hook* hook) override
         {
+            // Released once the lock is: its callback may own scoped hooks that delete theirs.
+            std::shared_ptr<hook_record> removed{};
             bool affects_policy{};
             {
                 const std::scoped_lock lock(this->hooks_mutex_);
@@ -1613,7 +1745,8 @@ namespace sogen::umi
                     return;
                 }
 
-                entry->second->deleted = true;
+                removed = entry->second;
+                removed->deleted = true;
                 affects_policy = entry->second->type != hook_record::kind::ignored;
                 auto table = std::make_shared<hook_table>(*this->hooks_);
                 table->hooks.erase(table->hooks.find(entry->first));
@@ -1678,6 +1811,17 @@ namespace sogen::umi
             }
 
             return reinterpret_cast<emulator_hook*>(id);
+        }
+
+        emulator_hook* add_memory_access_hook(const hook_record::kind type, const uint64_t address, const uint64_t size,
+                                              memory_access_hook_callback callback)
+        {
+            auto record = std::make_shared<hook_record>();
+            record->type = type;
+            record->start = address;
+            record->end = end_of_range(address, size);
+            record->memory_access = std::move(callback);
+            return this->add_hook(std::move(record));
         }
 
         emulator_hook* add_ignored_hook()
@@ -1845,6 +1989,7 @@ namespace sogen::umi
         bool global{};
         bool block{};
         bool traps[3]{};
+        std::array<watch_ranges, 2> watched{};
         std::map<const hook_record*, uint64_t> execution{};
         for (const auto& [id, record] : table->hooks)
         {
@@ -1869,6 +2014,12 @@ namespace sogen::umi
             case hook_record::kind::basic_block:
                 block = true;
                 break;
+            case hook_record::kind::memory_read:
+            case hook_record::kind::memory_write: {
+                const auto kind = record->type == hook_record::kind::memory_read ? memory_access_kind::read : memory_access_kind::write;
+                add_watch_range(watched[static_cast<size_t>(kind)], record->start, record->end);
+                break;
+            }
             case hook_record::kind::cpuid:
                 traps[static_cast<int>(trap_kind::cpuid)] = true;
                 break;
@@ -1891,6 +2042,10 @@ namespace sogen::umi
         this->applied_execution_hooks_ = std::move(execution);
         umi_vcpu_set_global_exec_hook(this->vcpu_, global);
         umi_vcpu_set_block_hook(this->vcpu_, block);
+        for (size_t kind = 0; kind < watched.size(); ++kind)
+        {
+            umi_vcpu_set_memory_watch(this->vcpu_, static_cast<uint32_t>(kind), watched[kind].data(), watched[kind].size());
+        }
         for (uint32_t trap = 0; trap < 3; ++trap)
         {
             umi_vcpu_set_trap(this->vcpu_, trap, traps[trap]);

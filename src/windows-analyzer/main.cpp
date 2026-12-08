@@ -392,16 +392,17 @@ namespace sogen
             auto& win_emu = state->win_emu_;
             return state->win_emu_.emu().hook_memory_write(
                 process_params.value() + offsetof(RTL_USER_PROCESS_PARAMETERS64, Environment), 0x8,
-                [&win_emu, install = std::move(install_env_access_hook)](cpu_interface&, const uint64_t address, const void*, size_t) {
-                    const auto new_process_params = get_process_params(win_emu);
+                win_emu.dispatch_memory_access(
+                    [&win_emu, install = std::move(install_env_access_hook)](cpu_interface&, const uint64_t address, const void*, size_t) {
+                        const auto new_process_params = get_process_params(win_emu);
 
-                    const auto target_address = new_process_params.value() + offsetof(RTL_USER_PROCESS_PARAMETERS64, Environment);
+                        const auto target_address = new_process_params.value() + offsetof(RTL_USER_PROCESS_PARAMETERS64, Environment);
 
-                    if (address == target_address)
-                    {
-                        install();
-                    }
-                });
+                        if (address == target_address)
+                        {
+                            install();
+                        }
+                    }));
         }
 
         void watch_system_objects(analysis_context& c, const std::set<std::string, std::less<>>& modules, const bool verbose,
@@ -439,20 +440,21 @@ namespace sogen
 
             win_emu.emu().hook_memory_write(
                 win_emu.process.peb64.value() + offsetof(PEB64, ProcessParameters), 0x8,
-                [state, emit_object_access, update_env = std::move(update_env_hook)](cpu_interface&, const uint64_t, const void*, size_t) {
+                win_emu.dispatch_memory_access([state, emit_object_access, update_env = std::move(update_env_hook)](
+                                                   cpu_interface&, const uint64_t, const void*, size_t) {
                     const auto new_ptr = state->win_emu_.process.peb64.read().ProcessParameters;
                     state->params_hook_ = watch_object<RTL_USER_PROCESS_PARAMETERS64>(
                         state->win_emu_, state->modules_, new_ptr, state->verbose_, emit_object_access, state->params_state_);
                     update_env();
-                });
+                }));
 
-            win_emu.emu().hook_memory_write(win_emu.process.peb64.value() + offsetof(PEB64, Ldr), 0x8,
-                                            [state, emit_object_access](cpu_interface&, const uint64_t, const void*, size_t) {
-                                                const auto new_ptr = state->win_emu_.process.peb64.read().Ldr;
-                                                state->ldr_hook_ =
-                                                    watch_object<PEB_LDR_DATA64>(state->win_emu_, state->modules_, new_ptr, state->verbose_,
-                                                                                 emit_object_access, state->ldr_state_);
-                                            });
+            win_emu.emu().hook_memory_write(
+                win_emu.process.peb64.value() + offsetof(PEB64, Ldr), 0x8,
+                win_emu.dispatch_memory_access([state, emit_object_access](cpu_interface&, const uint64_t, const void*, size_t) {
+                    const auto new_ptr = state->win_emu_.process.peb64.read().Ldr;
+                    state->ldr_hook_ = watch_object<PEB_LDR_DATA64>(state->win_emu_, state->modules_, new_ptr, state->verbose_,
+                                                                    emit_object_access, state->ldr_state_);
+                }));
         }
 
         bool read_yes_no_answer()
@@ -1235,8 +1237,10 @@ namespace sogen
                         });
                     };
 
-                    win_emu->emu().hook_memory_read(section.region.start, section.region.length, std::move(read_handler));
-                    win_emu->emu().hook_memory_write(section.region.start, section.region.length, std::move(write_handler));
+                    win_emu->emu().hook_memory_read(section.region.start, section.region.length,
+                                                    win_emu->dispatch_memory_access(std::move(read_handler)));
+                    win_emu->emu().hook_memory_write(section.region.start, section.region.length,
+                                                     win_emu->dispatch_memory_access(std::move(write_handler)));
                 }
             }
 
@@ -1437,6 +1441,11 @@ namespace sogen
                 if (options.use_gdb && options.vcpu_count > 1)
                 {
                     throw std::runtime_error("GDB debugging requires --vcpus 1");
+                }
+
+                if (options.tenet_trace && options.vcpu_count > 1)
+                {
+                    throw std::runtime_error("--tenet-trace requires --vcpus 1");
                 }
 
                 options.network = network::parse_network_mode(network_name);

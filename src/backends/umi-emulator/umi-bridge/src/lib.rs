@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use umi::{Access, CpuState, Engine, Error, Exit, Fault, HookId, Mode, Prot, Seg, StopHandle, TrapInsn, Vcpu};
+use umi::{Access, CpuState, Engine, Error, Exit, Fault, HookId, MemAccess, Mode, Prot, Seg, StopHandle, TrapInsn, Vcpu};
 
 pub struct UmiEngine(Arc<Engine>);
 
@@ -25,6 +25,10 @@ const EXIT_STOPPED: u32 = 7;
 const EXIT_SEGMENT_LOAD: u32 = 8;
 const EXIT_SINGLE_STEP: u32 = 9;
 const EXIT_BLOCK: u32 = 10;
+const EXIT_MEMORY: u32 = 11;
+
+const UNSUPPORTED_INSTRUCTION: u32 = 0;
+const UNSUPPORTED_MEMORY_WATCH: u32 = 1;
 
 const FAULT_ACCESS: u32 = 0;
 const FAULT_DIVIDE: u32 = 1;
@@ -269,6 +273,31 @@ pub unsafe extern "C" fn umi_vcpu_set_block_hook(v: *mut Vcpu, on: bool) {
     unsafe { vcpu(v) }.set_block_hook(on);
 }
 
+/// `kind`: 0 read, 1 write. `ranges`: `count` pairs of `[start, end)`, replacing that kind's.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_vcpu_set_memory_watch(v: *mut Vcpu, kind: u32, ranges: *const [u64; 2], count: usize) {
+    let kind = if kind == 0 { MemAccess::Read } else { MemAccess::Write };
+    let ranges: Vec<(u64, u64)> =
+        if count == 0 { Vec::new() } else { unsafe { std::slice::from_raw_parts(ranges, count) }.iter().map(|&[s, e]| (s, e)).collect() };
+    unsafe { vcpu(v) }.set_memory_watch(kind, &ranges);
+}
+
+/// Calls `f` with each watched access of the instruction the last memory exit reported, in order.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_vcpu_memory_events(
+    v: *mut Vcpu,
+    f: unsafe extern "C" fn(*mut std::ffi::c_void, u32, u64, *const u8, usize),
+    user: *mut std::ffi::c_void,
+) {
+    for e in unsafe { vcpu(v) }.memory_events() {
+        let kind = match e.kind {
+            MemAccess::Read => 0,
+            MemAccess::Write => 1,
+        };
+        unsafe { f(user, kind, e.addr, e.data.as_ptr(), e.size) };
+    }
+}
+
 /// `instruction`: 0 cpuid, 1 rdtsc, 2 rdtscp.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umi_vcpu_set_trap(v: *mut Vcpu, instruction: u32, on: bool) {
@@ -337,7 +366,11 @@ pub unsafe extern "C" fn umi_vcpu_run(v: *mut Vcpu, out: *mut UmiExit) {
                 }
             };
         }
-        Exit::Unsupported { pc, .. } => (x.kind, x.pc) = (EXIT_UNSUPPORTED, pc),
+        // `code`: whether a memory watch refused the instruction; `address`/`detail`: the reason (static UTF-8).
+        Exit::Unsupported { pc, reason } => {
+            let code = if reason.starts_with("memory watch") { UNSUPPORTED_MEMORY_WATCH } else { UNSUPPORTED_INSTRUCTION };
+            (x.kind, x.code, x.pc, x.address, x.detail) = (EXIT_UNSUPPORTED, code, pc, reason.as_ptr() as u64, reason.len() as u64)
+        }
         Exit::Hook { pc } => (x.kind, x.pc) = (EXIT_HOOK, pc),
         Exit::Trap { insn, pc, next } => (x.kind, x.code, x.pc, x.next) = (EXIT_TRAP, trap_code(insn), pc, next),
         Exit::BudgetExhausted => x.kind = EXIT_BUDGET,
@@ -348,6 +381,7 @@ pub unsafe extern "C" fn umi_vcpu_run(v: *mut Vcpu, out: *mut UmiExit) {
         Exit::SingleStep { pc, next } => (x.kind, x.pc, x.next) = (EXIT_SINGLE_STEP, pc, next),
         // `code`: the block's instruction count, `detail`: its size in bytes.
         Exit::Block { pc, size, insns } => (x.kind, x.code, x.pc, x.detail) = (EXIT_BLOCK, insns, pc, size.into()),
+        Exit::Memory { pc, next } => (x.kind, x.pc, x.next) = (EXIT_MEMORY, pc, next),
     }
     unsafe { *out = x };
 }

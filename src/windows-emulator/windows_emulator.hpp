@@ -577,6 +577,14 @@ namespace sogen
             return std::forward<Function>(fn)();
         }
 
+        // A memory access hook callback that runs as dispatch_on_cpu runs fn.
+        memory_access_hook_callback dispatch_memory_access(memory_access_hook_callback callback)
+        {
+            return [this, callback = std::move(callback)](cpu_interface& cpu, const uint64_t address, const void* data, const size_t size) {
+                this->dispatch_on_cpu(cpu, [&] { callback(cpu, address, data, size); });
+            };
+        }
+
         template <typename Function>
         auto synchronize(Function&& fn)
         {
