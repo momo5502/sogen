@@ -24,6 +24,7 @@ const EXIT_BUDGET: u32 = 6;
 const EXIT_STOPPED: u32 = 7;
 const EXIT_SEGMENT_LOAD: u32 = 8;
 const EXIT_SINGLE_STEP: u32 = 9;
+const EXIT_BLOCK: u32 = 10;
 
 const FAULT_ACCESS: u32 = 0;
 const FAULT_DIVIDE: u32 = 1;
@@ -263,6 +264,11 @@ pub unsafe extern "C" fn umi_vcpu_set_global_exec_hook(v: *mut Vcpu, on: bool) {
     unsafe { vcpu(v) }.set_global_exec_hook(on);
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn umi_vcpu_set_block_hook(v: *mut Vcpu, on: bool) {
+    unsafe { vcpu(v) }.set_block_hook(on);
+}
+
 /// `instruction`: 0 cpuid, 1 rdtsc, 2 rdtscp.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn umi_vcpu_set_trap(v: *mut Vcpu, instruction: u32, on: bool) {
@@ -340,6 +346,8 @@ pub unsafe extern "C" fn umi_vcpu_run(v: *mut Vcpu, out: *mut UmiExit) {
             (x.kind, x.code, x.pc, x.next, x.detail) = (EXIT_SEGMENT_LOAD, seg_code(seg), pc, next, selector.into())
         }
         Exit::SingleStep { pc, next } => (x.kind, x.pc, x.next) = (EXIT_SINGLE_STEP, pc, next),
+        // `code`: the block's instruction count, `detail`: its size in bytes.
+        Exit::Block { pc, size, insns } => (x.kind, x.code, x.pc, x.detail) = (EXIT_BLOCK, insns, pc, size.into()),
     }
     unsafe { *out = x };
 }

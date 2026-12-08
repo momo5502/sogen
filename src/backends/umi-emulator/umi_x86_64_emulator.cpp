@@ -80,6 +80,7 @@ extern "C"
     uint64_t umi_vcpu_add_exec_hook(umi_vcpu*, uint64_t start, uint64_t end);
     void umi_vcpu_remove_exec_hook(umi_vcpu*, uint64_t id);
     void umi_vcpu_set_global_exec_hook(umi_vcpu*, bool on);
+    void umi_vcpu_set_block_hook(umi_vcpu*, bool on);
     void umi_vcpu_set_trap(umi_vcpu*, uint32_t instruction, bool on);
     void umi_vcpu_flush(umi_vcpu*);
     void umi_vcpu_run(umi_vcpu*, umi_exit*);
@@ -101,6 +102,7 @@ namespace sogen::umi
             stopped = 7,
             segment_load = 8,
             single_step = 9,
+            block = 10,
         };
 
         enum class fault_kind : uint32_t
@@ -241,6 +243,7 @@ namespace sogen::umi
                 interrupt,
                 violation,
                 execution,
+                basic_block,
                 ignored,
             };
 
@@ -252,6 +255,7 @@ namespace sogen::umi
             interrupt_hook_callback interrupt{};
             memory_violation_hook_callback violation{};
             memory_execution_hook_callback execution{};
+            basic_block_hook_callback basic_block{};
         };
 
         bool is_global_execution_hook(const hook_record& record)
@@ -584,6 +588,24 @@ namespace sogen::umi
             }
         }
 
+        // umi reports the block before it runs, with `rip` at its start: a hook that moves `rip` redirects execution.
+        void run_basic_block_hooks(const umi_exit& exit)
+        {
+            const basic_block block{
+                .address = exit.pc,
+                .instruction_count = exit.code,
+                .size = static_cast<size_t>(exit.detail),
+            };
+
+            for (const auto& record : this->hooks_of(hook_record::kind::basic_block))
+            {
+                if (!record->deleted)
+                {
+                    record->basic_block(*this, block);
+                }
+            }
+        }
+
         void run_execution_hooks(const uint64_t address)
         {
             for (const auto& record : this->hooks_of(hook_record::kind::execution))
@@ -646,6 +668,9 @@ namespace sogen::umi
             case exit_kind::single_step:
                 this->debug_registers_[6] |= dr6_single_step;
                 this->run_interrupt_hooks(1);
+                return true;
+            case exit_kind::block:
+                this->run_basic_block_hooks(exit);
                 return true;
             }
 
@@ -1569,9 +1594,12 @@ namespace sogen::umi
             return this->add_ignored_hook();
         }
 
-        emulator_hook* hook_basic_block(basic_block_hook_callback) override
+        emulator_hook* hook_basic_block(basic_block_hook_callback callback) override
         {
-            return this->add_ignored_hook();
+            auto record = std::make_shared<hook_record>();
+            record->type = hook_record::kind::basic_block;
+            record->basic_block = std::move(callback);
+            return this->add_hook(std::move(record));
         }
 
         void delete_hook(emulator_hook* hook) override
@@ -1815,6 +1843,7 @@ namespace sogen::umi
         auto table = this->machine_.hooks();
 
         bool global{};
+        bool block{};
         bool traps[3]{};
         std::map<const hook_record*, uint64_t> execution{};
         for (const auto& [id, record] : table->hooks)
@@ -1837,6 +1866,9 @@ namespace sogen::umi
                     execution.emplace(record.get(), umi_vcpu_add_exec_hook(this->vcpu_, record->start, record->end));
                 }
                 break;
+            case hook_record::kind::basic_block:
+                block = true;
+                break;
             case hook_record::kind::cpuid:
                 traps[static_cast<int>(trap_kind::cpuid)] = true;
                 break;
@@ -1858,6 +1890,7 @@ namespace sogen::umi
 
         this->applied_execution_hooks_ = std::move(execution);
         umi_vcpu_set_global_exec_hook(this->vcpu_, global);
+        umi_vcpu_set_block_hook(this->vcpu_, block);
         for (uint32_t trap = 0; trap < 3; ++trap)
         {
             umi_vcpu_set_trap(this->vcpu_, trap, traps[trap]);
