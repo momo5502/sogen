@@ -1734,6 +1734,8 @@ namespace sogen::umi
 
         void delete_hook(emulator_hook* hook) override
         {
+            // Released once the lock is: its callback may own scoped hooks that delete theirs.
+            std::shared_ptr<hook_record> removed{};
             bool affects_policy{};
             {
                 const std::scoped_lock lock(this->hooks_mutex_);
@@ -1743,7 +1745,8 @@ namespace sogen::umi
                     return;
                 }
 
-                entry->second->deleted = true;
+                removed = entry->second;
+                removed->deleted = true;
                 affects_policy = entry->second->type != hook_record::kind::ignored;
                 auto table = std::make_shared<hook_table>(*this->hooks_);
                 table->hooks.erase(table->hooks.find(entry->first));

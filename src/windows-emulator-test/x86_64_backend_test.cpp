@@ -121,6 +121,14 @@ namespace sogen::test
                 return this->syscall_reached;
             }
         };
+
+        // A hook whose callback owns a scoped hook of the same emulator, as the analyzer's are.
+        emulator_hook* add_hook_owning_a_scoped_hook(x86_64_emulator& machine)
+        {
+            auto owned = std::make_shared<scoped_hook>(
+                machine, machine.hook_memory_read(0x1000, 8, [](cpu_interface&, uint64_t, const void*, size_t) {}));
+            return machine.hook_memory_write(0x1000, 8, [owned](cpu_interface&, uint64_t, const void*, size_t) {});
+        }
     }
 
     TEST_F(X8664BackendTest, SyscallHookResultsAreVisibleAndExecutionContinuesAfterTheInstruction)
@@ -236,13 +244,19 @@ namespace sogen::test
     TEST(X8664BackendLifetimeTest, HookCallbacksCanOwnScopedHooksOfTheEmulatorBeingDestroyed)
     {
         auto machine = create_x86_64_emulator_from_environment();
-        const memory_access_hook_callback ignore = [](cpu_interface&, uint64_t, const void*, size_t) {};
-
-        auto owned = std::make_shared<scoped_hook>(*machine, machine->hook_memory_read(0x1000, 8, ignore));
-        machine->hook_memory_write(0x1000, 8, [owned](cpu_interface&, uint64_t, const void*, size_t) {});
-        owned.reset();
-
+        add_hook_owning_a_scoped_hook(*machine);
         machine.reset();
+    }
+
+    TEST(X8664BackendLifetimeTest, DeletingAHookWhoseCallbackOwnsAScopedHookRemovesBoth)
+    {
+        if (get_x86_64_emulator_backend_from_environment() != backend_type::umi)
+        {
+            GTEST_SKIP() << "Hooks deleted from a deleted hook's callback are umi's (EMULATOR_UMI=1)";
+        }
+
+        const auto machine = create_x86_64_emulator_from_environment();
+        machine->delete_hook(add_hook_owning_a_scoped_hook(*machine));
     }
 
     TEST_F(X8664BackendTest, XsaveAndXrstorRestoreSseRegisters)
