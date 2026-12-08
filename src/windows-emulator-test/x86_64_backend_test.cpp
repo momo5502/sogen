@@ -651,9 +651,9 @@ namespace sogen::test
             GTEST_SKIP() << "Memory hooks that run after the instruction, with rip at it, are umi's (EMULATOR_UMI=1)";
         }
 
-        // mov rax, [rdx+6]; mov ecx, 1; syscall; alternative: mov rbx, [rdx+8]; mov ecx, 2; syscall
-        load_code(std::array<uint8_t, 22>{0x48, 0x8B, 0x42, 0x06, 0xB9, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05,
-                                          0x48, 0x8B, 0x5A, 0x08, 0xB9, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05});
+        // mov rax, [rdx+6]; mov esi, 1; syscall; alternative: mov rbx, [rdx+8]; mov esi, 2; syscall
+        load_code(std::array<uint8_t, 22>{0x48, 0x8B, 0x42, 0x06, 0xBE, 0x01, 0x00, 0x00, 0x00, 0x0F, 0x05,
+                                          0x48, 0x8B, 0x5A, 0x08, 0xBE, 0x02, 0x00, 0x00, 0x00, 0x0F, 0x05});
         const auto alternative = code_address + 11;
         std::array<uint8_t, 16> bytes{};
         for (size_t i = 0; i < bytes.size(); ++i)
@@ -712,7 +712,7 @@ namespace sogen::test
                              {'b', data_address + 8, 8, second_value},
                              {'c', data_address + 8, 8, second_value},
                          }));
-        EXPECT_EQ(machine->reg<uint32_t>(x86_register::ecx), 2u);
+        EXPECT_EQ(machine->reg<uint32_t>(x86_register::esi), 2u);
         EXPECT_EQ(machine->reg<uint64_t>(x86_register::rax), first_value);
         EXPECT_EQ(machine->reg<uint64_t>(x86_register::rbx), second_value);
     }
