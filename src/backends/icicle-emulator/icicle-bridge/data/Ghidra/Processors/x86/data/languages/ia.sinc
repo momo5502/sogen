@@ -3368,15 +3368,21 @@ define pcodeop swap_bytes;
 :PAUSE          is vexMode=0 & opsize=0 & $(PRE_F3) & byte=0x90     {  }
 :PAUSE          is vexMode=0 & opsize=1 & $(PRE_F3) & byte=0x90     {  }
 
-# The destination of POP r/m is computed with the already incremented stack pointer (Intel SDM, POP), so the operand is
-# built after the increment.
-:POP rm16        is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=0 & byte=0x8f; rm16 & reg_opcode=0 ... { local tmp:$(SIZE) = segment(SS,SP); local value:2 = *:2 tmp; SP = SP+2; build rm16; rm16 = value; }
-:POP rm16        is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=0 & byte=0x8f; rm16 & reg_opcode=0 ... { local value:2 = *:2 $(STACKPTR); ESP = ESP + 2; build rm16; rm16 = value; }
-:POP rm32        is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=1 & byte=0x8f; rm32 & reg_opcode=0 ... { local tmp:$(SIZE) = segment(SS,SP); local value:4 = *:4 tmp; SP = SP+4; build rm32; rm32 = value; }
-:POP rm32        is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=1 & byte=0x8f; rm32 & reg_opcode=0 ... { local value:4 = *:4 $(STACKPTR); ESP = ESP + 4; build rm32; rm32 = value; }
+# POP r/m computes a memory destination with the already incremented stack pointer (Intel SDM, POP), but a store that
+# faults must leave the stack pointer unchanged, so it only moves once the store is done. Same form as open_sleigh.
+:POP Rmr16           is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=0 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr16 { pop22(Rmr16); }
+:POP "word ptr" Mem  is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=0 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local src:$(SIZE) = segment(SS,SP); local value:2 = *:2 src; local old_sp:2 = SP; SP = old_sp + 2; build Mem; local dst:$(SIZE) = Mem; SP = old_sp; *:2 dst = value; SP = old_sp + 2; }
+:POP Rmr16           is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=0 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr16 { pop42(Rmr16); }
+:POP "word ptr" Mem  is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=0 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local value:2 = *:2 $(STACKPTR); local old_esp:4 = ESP; ESP = old_esp + 2; build Mem; local dst:$(SIZE) = Mem; ESP = old_esp; *:2 dst = value; ESP = old_esp + 2; }
+:POP Rmr32           is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=1 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr32 { pop24(Rmr32); }
+:POP "dword ptr" Mem is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=1 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local src:$(SIZE) = segment(SS,SP); local value:4 = *:4 src; local old_sp:2 = SP; SP = old_sp + 4; build Mem; local dst:$(SIZE) = Mem; SP = old_sp; *:4 dst = value; SP = old_sp + 4; }
+:POP Rmr32           is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=1 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr32 { pop44(Rmr32); }
+:POP "dword ptr" Mem is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=1 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local value:4 = *:4 $(STACKPTR); local old_esp:4 = ESP; ESP = old_esp + 4; build Mem; local dst:$(SIZE) = Mem; ESP = old_esp; *:4 dst = value; ESP = old_esp + 4; }
 @ifdef IA64
-:POP rm16        is $(LONGMODE_ON) & vexMode=0 & opsize=0 & byte=0x8f; rm16 & reg_opcode=0 ... { local value:2 = *:2 $(STACKPTR); RSP = RSP + 2; build rm16; rm16 = value; }
-:POP rm64        is $(LONGMODE_ON) & vexMode=0 &            byte=0x8f; rm64 & reg_opcode=0 ... { local value:8 = *:8 $(STACKPTR); RSP = RSP + 8; build rm64; rm64 = value; }
+:POP Rmr16           is $(LONGMODE_ON) & vexMode=0 & opsize=0 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr16 { pop82(Rmr16); }
+:POP "word ptr" Mem  is $(LONGMODE_ON) & vexMode=0 & opsize=0 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local value:2 = *:2 $(STACKPTR); local old_rsp:8 = RSP; RSP = old_rsp + 2; build Mem; local dst:$(SIZE) = Mem; RSP = old_rsp; *:2 dst = value; RSP = old_rsp + 2; }
+:POP Rmr64           is $(LONGMODE_ON) & vexMode=0 &            byte=0x8f; mod=3 & reg_opcode=0 & Rmr64 { pop88(Rmr64); }
+:POP "qword ptr" Mem is $(LONGMODE_ON) & vexMode=0 &            byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local value:8 = *:8 $(STACKPTR); local old_rsp:8 = RSP; RSP = old_rsp + 8; build Mem; local dst:$(SIZE) = Mem; RSP = old_rsp; *:8 dst = value; RSP = old_rsp + 8; }
 @endif
 
 :POP Rmr16      is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=0 & row=5 & page=1 & Rmr16       { pop22(Rmr16); }
