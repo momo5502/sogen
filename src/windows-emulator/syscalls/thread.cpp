@@ -790,6 +790,26 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            if (info_class == ThreadSuspendCount)
+            {
+                if (thread_information_length >= sizeof(ULONG) && thread_information % sizeof(ULONG) != 0)
+                {
+                    return STATUS_DATATYPE_MISALIGNMENT;
+                }
+
+                if (thread_information_length != sizeof(ULONG))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                const emulator_object<ULONG> info{c.emu, thread_information};
+                if (!info.try_write(thread->suspended) || (return_length && !return_length.try_write(sizeof(ULONG))))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                return STATUS_SUCCESS;
+            }
+
             if (info_class == ThreadIoPriority)
             {
                 if (return_length)
