@@ -35,72 +35,73 @@ namespace sogen
 
         return emu.emu().hook_memory_read(
             object.value(), static_cast<size_t>(object.size()),
-            [i = std::move(info), object, &emu, verbose, modules, state = std::move(shared_state),
-             on_access = std::forward<Callback>(on_access)](cpu_interface&, const uint64_t address, const void*, const size_t size) {
-                const auto rip = emu.active_cpu().read_instruction_pointer();
-                const auto* mod = emu.mod_manager.find_by_address(rip);
-                const auto is_main_access = !mod || (mod == emu.mod_manager.executable || modules.contains(mod->name));
+            emu.dispatch_memory_access(
+                [i = std::move(info), object, &emu, verbose, modules, state = std::move(shared_state),
+                 on_access = std::forward<Callback>(on_access)](cpu_interface&, const uint64_t address, const void*, const size_t size) {
+                    const auto rip = emu.active_cpu().read_instruction_pointer();
+                    const auto* mod = emu.mod_manager.find_by_address(rip);
+                    const auto is_main_access = !mod || (mod == emu.mod_manager.executable || modules.contains(mod->name));
 
-                if (!verbose && !is_main_access)
-                {
-                    return;
-                }
-
-                if (!verbose)
-                {
-                    bool is_new = false;
-                    for (size_t j = 0; j < size; ++j)
-                    {
-                        is_new |= state->logged_addresses.insert(address + j).second;
-                    }
-
-                    if (!is_new)
+                    if (!verbose && !is_main_access)
                     {
                         return;
                     }
-                }
 
-                const auto start_offset = address - object.value();
-                const auto end_offset = start_offset + size;
-                const auto mod_name = mod ? mod->name : "<N/A>"s;
-                const auto& type_name = i.get_type_name();
-
-                for (auto offset = start_offset; offset < end_offset;)
-                {
-                    const auto member_info = i.get_member_info(static_cast<size_t>(offset));
-                    if (!member_info.has_value())
+                    if (!verbose)
                     {
+                        bool is_new = false;
+                        for (size_t j = 0; j < size; ++j)
+                        {
+                            is_new |= state->logged_addresses.insert(address + j).second;
+                        }
+
+                        if (!is_new)
+                        {
+                            return;
+                        }
+                    }
+
+                    const auto start_offset = address - object.value();
+                    const auto end_offset = start_offset + size;
+                    const auto mod_name = mod ? mod->name : "<N/A>"s;
+                    const auto& type_name = i.get_type_name();
+
+                    for (auto offset = start_offset; offset < end_offset;)
+                    {
+                        const auto member_info = i.get_member_info(static_cast<size_t>(offset));
+                        if (!member_info.has_value())
+                        {
+                            const auto remaining_size = end_offset - offset;
+                            on_access(object_access_info{
+                                .main_access = is_main_access,
+                                .type_name = type_name,
+                                .offset = offset,
+                                .size = remaining_size,
+                                .member_name = std::nullopt,
+                                .rip = rip,
+                                .module_name = mod_name,
+                            });
+                            break;
+                        }
+
                         const auto remaining_size = end_offset - offset;
+                        const auto member_end = member_info->offset + member_info->size;
+                        const auto member_access_size = member_end - offset;
+                        const auto access_size = std::min(remaining_size, member_access_size);
+
                         on_access(object_access_info{
                             .main_access = is_main_access,
                             .type_name = type_name,
                             .offset = offset,
-                            .size = remaining_size,
-                            .member_name = std::nullopt,
+                            .size = access_size,
+                            .member_name = member_info->get_diff_name(static_cast<size_t>(offset)),
                             .rip = rip,
                             .module_name = mod_name,
                         });
-                        break;
+
+                        offset = member_end;
                     }
-
-                    const auto remaining_size = end_offset - offset;
-                    const auto member_end = member_info->offset + member_info->size;
-                    const auto member_access_size = member_end - offset;
-                    const auto access_size = std::min(remaining_size, member_access_size);
-
-                    on_access(object_access_info{
-                        .main_access = is_main_access,
-                        .type_name = type_name,
-                        .offset = offset,
-                        .size = access_size,
-                        .member_name = member_info->get_diff_name(static_cast<size_t>(offset)),
-                        .rip = rip,
-                        .module_name = mod_name,
-                    });
-
-                    offset = member_end;
-                }
-            });
+                }));
     }
 
     template <typename T, typename Callback>
