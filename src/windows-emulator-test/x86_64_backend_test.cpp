@@ -946,6 +946,54 @@ namespace sogen::test
         EXPECT_EQ(machine->reg(x86_register::rax) & interrupt_enable, interrupt_enable);
     }
 
+    TEST_F(X8664BackendTest, PopToAStackRelativeDestinationUsesTheIncrementedStackPointer)
+    {
+        // push 0x11; push 0x22; push 0x33; pop qword ptr [rsp+8]; syscall
+        load_code(std::array<uint8_t, 13>{0x6A, 0x11, 0x6A, 0x22, 0x6A, 0x33, 0x8F, 0x44, 0x24, 0x08, 0x0F, 0x05, 0x90});
+        stop_on_syscall();
+        const auto initial_rsp = machine->reg(x86_register::rsp);
+
+        machine->start();
+        EXPECT_EQ(machine->reg(x86_register::rsp), initial_rsp - 16);
+        EXPECT_EQ(machine->read_memory<uint64_t>(initial_rsp - 8), 0x33u);
+        EXPECT_EQ(machine->read_memory<uint64_t>(initial_rsp - 16), 0x22u);
+    }
+
+    TEST_F(X8664BackendTest, PopToAFaultingDestinationLeavesTheStackPointerUnchanged)
+    {
+        ASSERT_TRUE(memory.allocate_memory(read_only_address, 0x1000, memory_permission::read));
+        // push 0x11; pop qword ptr [rdx]; syscall
+        load_code(std::array<uint8_t, 6>{0x6A, 0x11, 0x8F, 0x02, 0x0F, 0x05});
+        machine->reg(x86_register::rdx, read_only_address);
+        const auto pushed_rsp = machine->reg(x86_register::rsp) - 8;
+
+        std::vector<uint64_t> fault_rsps{};
+        machine->hook_memory_violation([&](cpu_interface& raw, uint64_t, size_t, const memory_operation operation, memory_violation_type) {
+            auto& cpu = dynamic_cast<x86_64_cpu&>(raw);
+            EXPECT_EQ(operation, memory_operation::write);
+            fault_rsps.push_back(cpu.reg(x86_register::rsp));
+            cpu.reg(x86_register::rip, cpu.read_instruction_pointer() + 2);
+            return memory_violation_continuation::resume;
+        });
+        stop_on_syscall();
+
+        ASSERT_TRUE(run_to_syscall());
+        EXPECT_EQ(fault_rsps, std::vector<uint64_t>{pushed_rsp});
+        EXPECT_EQ(machine->reg(x86_register::rsp), pushed_rsp);
+    }
+
+    TEST_F(X8664BackendTest, PopIntoTheStackPointerTakesThePoppedValue)
+    {
+        // push rcx; pop rsp (8F /0 with a register operand); syscall
+        load_code(std::array<uint8_t, 5>{0x51, 0x8F, 0xC4, 0x0F, 0x05});
+        const auto popped = stack_address + 0x100;
+        machine->reg(x86_register::rcx, popped);
+        stop_on_syscall();
+
+        machine->start();
+        EXPECT_EQ(machine->reg(x86_register::rsp), popped);
+    }
+
     TEST_F(X8664BackendTest, SingleStepExecutesOneInstruction)
     {
         // mov eax, 1; add eax, 1; syscall
