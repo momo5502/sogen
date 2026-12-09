@@ -711,9 +711,10 @@ namespace sogen
                                                                     : get_x86_64_emulator_backend_from_environment();
         }
 
-        // Under a hypervisor, precision turns every guest instruction into a VM exit, and under umi into an exit from the
-        // translated code, so it has to be asked for there.
-        // Reproducible runs keep it: their clock advances with the executed instruction count. Without --backend the
+        // Under HVF, precision turns every guest instruction into a VM exit, so it defaults off there. Umi also
+        // leaves translated code before every instruction, but the analyzer keeps precision for instruction-level
+        // callbacks. Multi-vCPU runs default it off because precision requires one vCPU. Reproducible runs keep it on
+        // every backend because their clock advances with the executed instruction count. Without --backend the
         // backend comes from the environment, and which environment answers depends on the guest machine, so a run
         // whose machine is not known yet keeps precision.
         bool uses_instruction_precision(const analysis_options& options, const std::optional<PEMachineType> machine)
@@ -728,9 +729,14 @@ namespace sogen
                 return true;
             }
 
+            if (options.vcpu_count > 1)
+            {
+                return false;
+            }
+
             const auto backend = options.backend ? *options.backend : backend_from_environment_for(*machine);
 
-            return backend != backend_type::hvf && backend != backend_type::umi;
+            return backend != backend_type::hvf;
         }
 
 #ifdef __APPLE__
@@ -749,12 +755,25 @@ namespace sogen
             {
                 backend = backend_from_environment_for(*machine);
             }
+            const auto precision = uses_instruction_precision(options, machine);
+            // Umi precision uses native timing: its Windows KUSD is the host's page, and on Linux trapping the page
+            // would require unsupported MMIO.
+            const auto native_umi_precision = precision && backend == backend_type::umi;
+            // Elsewhere the emulator keeps the page plain where its interrupt thread can keep the time current.
+            std::optional<bool> kusd_interception{};
+            if (native_umi_precision)
+            {
+                kusd_interception = false;
+            }
+            else if (kusd_needs_intercept || backend == backend_type::seccomp)
+            {
+                kusd_interception = true;
+            }
             return {
                 .use_relative_time = options.reproducible,
-                .use_instruction_precision = uses_instruction_precision(options, machine),
+                .use_instruction_precision = precision,
                 .intercept_rdtsc = (options.native_timing || backend == backend_type::umi) ? std::optional{false} : std::nullopt,
-                // Elsewhere the emulator keeps the page plain where its interrupt thread can keep the time current.
-                .intercept_kusd = (kusd_needs_intercept || backend == backend_type::seccomp) ? std::optional{true} : std::nullopt,
+                .intercept_kusd = kusd_interception,
                 .keep_guest_time_across_snapshots = options.keep_guest_time,
                 .emulation_root = options.emulation_root,
                 .registry_directory = options.registry_path,
@@ -1332,7 +1351,8 @@ namespace sogen
                          "Let the process start child processes; without it creating one fails with STATUS_CHILD_PROCESS_BLOCKED, as "
                          "under Windows' child process policy");
             app.add_flag("--inst-precision,!--no-inst-precision", options.instruction_precision,
-                         "Enable or disable per-instruction precision (default: on, off on HVF unless --reproducible)");
+                         "Enable or disable per-instruction precision (default: on, off on HVF or with multiple vCPUs unless "
+                         "--reproducible)");
             app.add_flag("--call-count", options.prepend_call_count, "Prefix function and syscall lines with a traced-call count");
 #ifndef OS_EMSCRIPTEN
             app.add_flag("--trace-children", options.trace_children, "Run managed child processes in the analyzer with tracing enabled");

@@ -155,6 +155,27 @@ namespace sogen::test
         EXPECT_EQ(interrupt_time(emu), start + 10'000);
     }
 
+    TEST(KusdRefreshTest, HostSharedKusdAllowsInstructionPrecisionOnlyWithNativeTiming)
+    {
+        auto machine = create_x86_64_emulator_from_environment();
+        const auto host_shared = machine->guest_sees_host_shared_data();
+        machine.reset();
+        if (!host_shared)
+        {
+            GTEST_SKIP() << "Only a backend that exposes the host's KUSER_SHARED_DATA";
+        }
+
+        emulator_settings settings{};
+        settings.use_instruction_precision = true;
+        settings.intercept_kusd = true;
+        EXPECT_THROW(create_sample_emulator(settings), std::invalid_argument);
+
+        settings.intercept_kusd = false;
+        auto emu = create_sample_emulator(settings);
+        EXPECT_TRUE(emu.uses_instruction_precision());
+        EXPECT_FALSE(emu.process.kusd.traps_reads());
+    }
+
     TEST(KusdRefreshTest, ClockTicksKeepTheCadenceOfTheClockInterval)
     {
         constexpr ULONG one_millisecond = 10'000;
