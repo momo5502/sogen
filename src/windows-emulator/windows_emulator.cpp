@@ -864,13 +864,12 @@ namespace sogen
         {
             const auto precision = runs_with_instruction_precision(settings, *emu);
             if (emu->guest_sees_host_shared_data() &&
-                (precision || settings.use_relative_time || custom_clock || settings.keep_guest_time_across_snapshots ||
+                (settings.use_relative_time || custom_clock || settings.keep_guest_time_across_snapshots ||
                  intercepts_kusd(settings, precision, *emu)))
             {
                 throw std::invalid_argument("The " + emu->get_name() +
-                                            " backend shows the guest the host's KUSER_SHARED_DATA and time: instruction precision, "
-                                            "relative time, a custom clock, guest time kept across snapshots and an intercepted KUSD "
-                                            "are unavailable");
+                                            " backend shows the guest the host's KUSER_SHARED_DATA and time: relative time, a custom "
+                                            "clock, guest time kept across snapshots and an intercepted KUSD are unavailable");
             }
 
             return emu;

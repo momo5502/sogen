@@ -33,10 +33,10 @@ address of. Use unicorn, icicle or a hypervisor backend for code you do not trus
 - **KUSER_SHARED_DATA on Windows hosts** at `0x7FFE0000` is the host kernel's own page in this process and cannot be replaced. The
   guest reads the host's page; what sogen maps or writes in that 64 KiB granule is dropped. Host values therefore
   show through: build and version numbers, processor count and features, time, the QPC configuration and
-  `SystemRoot`. Instruction precision, relative (reproducible) time, a custom clock, guest time kept across
-  snapshots and an intercepted KUSD are rejected when the emulator is created. The analyzer defaults to native timing with this backend.
-  On Linux hosts the address is free and the guest gets sogen's page; only an intercepted KUSD is unavailable there
-  (it needs MMIO).
+  `SystemRoot`. Relative (reproducible) time, a custom clock, guest time kept across snapshots and an intercepted KUSD
+  are rejected when the emulator is created. The analyzer defaults to instruction precision with native timing and
+  one vCPU; multiple vCPUs or `--no-inst-precision` disable precision. The sandbox disables it. On Linux hosts the
+  address is free and the guest gets sogen's page; only an intercepted KUSD is unavailable there (it needs MMIO).
 - **Faults are delivered on the guest stack on Windows hosts.** Guest code runs on the host CPU, so a guest fault is
   taken by the host kernel on the guest's own stack. If that stack is not writable the process cannot survive the fault
   (`reports_faults_without_a_writable_stack()` is false), and guarded stack growth is off there: thread stacks are
