@@ -52,12 +52,25 @@ namespace sogen::test
         {
             uint64_t pwnd;
             uint32_t msg;
+            uint64_t w_param;
+            uint64_t l_param;
+        };
+
+        // The fnINOUTLPPOINT5 and fnINLPWINDOWPOS callbacks carry the WINDOWPOS itself in place of lParam.
+        struct window_pos_callback_arguments
+        {
+            uint64_t pwnd;
+            uint32_t msg;
+            uint64_t w_param;
+            EMU_WINDOWPOS window_pos;
         };
 
         struct delivered_message
         {
             hwnd window;
             uint32_t message;
+            uint64_t l_param;
+            uint64_t window_pos;
         };
 
         class CreateWindowActivationTest : public testing::Test
@@ -126,10 +139,12 @@ namespace sogen::test
                 }
 
                 const auto arguments = this->emu.memory.read_memory<message_callback_arguments>(arguments_address);
-                return {.window = emulator_object<USER_WINDOW>{this->emu.memory, arguments.pwnd}.read().hWnd, .message = arguments.msg};
+                return {.window = emulator_object<USER_WINDOW>{this->emu.memory, arguments.pwnd}.read().hWnd,
+                        .message = arguments.msg,
+                        .l_param = arguments.l_param,
+                        .window_pos = arguments_address + offsetof(window_pos_callback_arguments, window_pos)};
             }
 
-            // Runs the messages a call sends, as if each window procedure returned 0 right away.
             void run_messages(bool callback_pending, const std::function<void(const delivered_message&)>& on_message,
                               const std::function<void(const syscall_context&)>& resume)
             {
@@ -151,6 +166,13 @@ namespace sogen::test
                     auto completion = this->context();
                     completion.is_callback_completion = true;
                     completion.current_completion_state = frame.state.get();
+                    completion.previous_callback_result.value = default_window_procedure_result(message.message);
+                    if (message.message == WM_WINDOWPOSCHANGING)
+                    {
+                        // user32's __fnINOUTLPPOINT5 returns the WINDOWPOS, which the window procedure may have changed.
+                        completion.previous_callback_result.output_size = static_cast<uint32_t>(sizeof(EMU_WINDOWPOS));
+                        completion.previous_callback_result.output = message.window_pos;
+                    }
                     resume(completion);
                     callback_pending = completion.run_callback;
                 }
@@ -434,5 +456,60 @@ namespace sogen::test
         const auto next = this->create_window(WS_POPUP | WS_VISIBLE);
         EXPECT_EQ(next, this->thread().active_window);
         EXPECT_NE(next, this->foreground_window());
+    }
+
+    TEST_F(CreateWindowActivationTest, AWindowCreatedVisibleTakesThePositionItsWindowProcedureWrites)
+    {
+        int changing_count{};
+        uint32_t changed_flags{};
+        uint64_t size{};
+        const auto window = this->create_window(WS_CAPTION | WS_THICKFRAME | WS_VISIBLE, 10, 20, 0, [&](const delivered_message& message) {
+            if (message.message == WM_WINDOWPOSCHANGING)
+            {
+                auto position = this->emu.memory.read_memory<EMU_WINDOWPOS>(message.window_pos);
+                position.x = -123;
+                position.y = -456;
+                position.cx = 800;
+                position.cy = 600;
+                position.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                this->emu.memory.write_memory(message.window_pos, &position, sizeof(position));
+                ++changing_count;
+            }
+            else if (message.message == WM_WINDOWPOSCHANGED)
+            {
+                changed_flags = this->emu.memory.read_memory<EMU_WINDOWPOS>(message.window_pos).flags;
+            }
+            else if (message.message == WM_SIZE)
+            {
+                size = message.l_param;
+            }
+        });
+
+        const auto& win = *this->emu.process.windows.get(window);
+        EXPECT_EQ(2, changing_count) << testing::PrintToString(this->messages);
+        EXPECT_NE(0u, changed_flags & SWP_SHOWWINDOW);
+        EXPECT_EQ(-123, win.x);
+        EXPECT_EQ(-456, win.y);
+        EXPECT_EQ(800, win.width);
+        EXPECT_EQ(600, win.height);
+        EXPECT_EQ(win.client_width(), static_cast<uint16_t>(size));
+        EXPECT_EQ(win.client_height(), static_cast<uint16_t>(size >> std::numeric_limits<uint16_t>::digits));
+    }
+
+    TEST_F(CreateWindowActivationTest, AWindowTheHostActivatesWhileItIsShownStillReceivesItsActivation)
+    {
+        bool host_activated{};
+        const auto window = this->create_window(WS_POPUP | WS_VISIBLE, 0, 0, 0, [&](const delivered_message& message) {
+            if (message.message == WM_WINDOWPOSCHANGING && !std::exchange(host_activated, true))
+            {
+                this->emu.handle_ui_event({.window = message.window, .message = WM_ACTIVATE, .wParam = WA_ACTIVE});
+            }
+        });
+
+        EXPECT_TRUE(host_activated);
+        EXPECT_TRUE(this->received(WM_NCACTIVATE)) << testing::PrintToString(this->messages);
+        EXPECT_TRUE(this->received(WM_ACTIVATE));
+        EXPECT_TRUE(this->received(WM_SETFOCUS));
+        EXPECT_EQ(window, this->thread().active_window);
     }
 }
