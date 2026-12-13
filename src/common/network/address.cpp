@@ -68,7 +68,7 @@ namespace sogen::network
         this->address_.sa_family = AF_UNSPEC;
     }
 
-    address address::resolve_address(const std::string_view addr, int family)
+    address address::resolve_address(const std::string_view addr, std::optional<int> family)
     {
         address result{};
         result.parse(addr, family);

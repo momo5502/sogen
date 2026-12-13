@@ -57,7 +57,7 @@ namespace sogen::network
 
         ~address() = default;
 
-        static address resolve_address(std::string_view addr, int family);
+        static address resolve_address(std::string_view addr, std::optional<int> family = std::nullopt);
 
         void set_ipv4(uint32_t ip);
         void set_ipv4(const in_addr& addr);
