@@ -88,6 +88,15 @@ namespace sogen
             ~gpu_bridge_device() override
             {
                 this->release_command_ring();
+                if (this->emulator_)
+                {
+                    this->release_guest_mappings(*this->emulator_);
+                }
+            }
+
+            void create(windows_emulator& win_emu, const io_device_creation_data&) override
+            {
+                this->emulator_ = &win_emu;
             }
 
             NTSTATUS io_control(windows_emulator& win_emu, const io_device_context& context) override
@@ -534,12 +543,13 @@ namespace sogen
                 buffer.read(this->restored_ring_.failed_records);
             }
 
-            // A restore unmaps the guest's memory and puts the snapshot's back, so the ring is unmapped first, while its range
-            // is still the ring's; the restored device maps its own (restore_after_state_restore).
+            // A restore unmaps the guest's memory and puts the snapshot's back, so the ring and the device memory mapped into
+            // the guest are unmapped first, while their ranges are still theirs; the restored device maps its own
+            // (restore_after_state_restore).
             void prepare_for_state_restore(windows_emulator& win_emu) override
             {
-                (void)win_emu;
                 this->release_command_ring();
+                this->release_guest_mappings(win_emu);
             }
 
             // The Vulkan objects are re-created only once the guest memory imported memory aliases is back, and the
@@ -547,6 +557,7 @@ namespace sogen
             // and where it had got to, since the guest keeps its own copy of the head.
             void restore_after_state_restore(windows_emulator& win_emu) override
             {
+                this->emulator_ = &win_emu;
                 if (const auto ring = std::exchange(this->restored_ring_, {});
                     ring.guest_address != 0 && !this->create_command_ring(win_emu, ring))
                 {
@@ -1079,6 +1090,8 @@ namespace sogen
 
             std::unordered_map<uint64_t, imported_memory> imported_memory_{};
 
+            windows_emulator* emulator_{};
+
             struct observed_semaphore
             {
                 uint64_t device{};
@@ -1241,6 +1254,22 @@ namespace sogen
                     win_emu.memory.release_memory(it->second.guest_address, static_cast<size_t>(it->second.size));
                     it = this->imported_memory_.erase(it);
                 }
+            }
+
+            // A device may use the guest memory imported into it until it is destroyed, so that memory goes after its device.
+            void release_guest_mappings(windows_emulator& win_emu)
+            {
+                for (const auto& [memory, mapping] : this->direct_mappings_)
+                {
+                    this->release_direct_mapping(win_emu, memory, mapping);
+                }
+                this->direct_mappings_.clear();
+
+                for (const auto& imported : this->imported_memory_ | std::views::values)
+                {
+                    this->vulkan_.destroy_device(imported.device);
+                }
+                this->release_imported_memory(win_emu, [](const imported_memory&) { return true; });
             }
 
             // Before the host GPU reads guest-produced data, make the guest's writes to every directly-aliased
