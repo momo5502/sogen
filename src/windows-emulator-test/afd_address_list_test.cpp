@@ -44,7 +44,7 @@ namespace sogen::test
 
         network::address ipv6_address(const std::string_view text, const uint32_t scope_id)
         {
-            network::address address{text, AF_INET6};
+            auto address = network::address::resolve_address(text, AF_INET6);
             address.get_in6_addr().sin6_scope_id = scope_id;
             return address;
         }
