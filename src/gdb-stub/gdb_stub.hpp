@@ -134,12 +134,6 @@ namespace sogen::gdb_stub
             return {};
         }
 
-        virtual std::string translate_path(std::string_view emulated_path) const
-        {
-            (void)emulated_path;
-            return {};
-        }
-
         virtual filesystem_interface* get_filesystem()
         {
             return nullptr;
