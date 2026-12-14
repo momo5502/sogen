@@ -44,7 +44,7 @@ namespace sogen::network
     {
       public:
         address();
-        address(const std::string& addr, uint16_t port = 0);
+        address(const std::string& addr, uint16_t port);
         address(const sockaddr_in& addr);
         address(const sockaddr_in6& addr);
         address(const sockaddr* addr, socklen_t length);
