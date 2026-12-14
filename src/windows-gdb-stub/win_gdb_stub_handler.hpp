@@ -1,6 +1,7 @@
 #pragma once
 #include "cpu_gdb_stub_handler.hpp"
 #include "windows_filesystem.hpp"
+#include "snapshot.hpp"
 
 #include <atomic>
 #include <windows_emulator.hpp>
@@ -272,6 +273,24 @@ namespace sogen
             }
 
             return cpu_gdb_stub_handler::write_register(reg, data, size);
+        }
+
+        std::vector<std::byte> create_snapshot() const override
+        {
+            return snapshot::create_emulator_snapshot(*win_emu_);
+        }
+
+        bool restore_snapshot(std::span<const std::byte> snapshot) noexcept override
+        {
+            try
+            {
+                snapshot::load_emulator_snapshot(*win_emu_, snapshot);
+                return true;
+            }
+            catch (...)
+            {
+                return false;
+            }
         }
 
       private:

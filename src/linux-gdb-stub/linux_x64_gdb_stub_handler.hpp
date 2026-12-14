@@ -143,6 +143,27 @@ namespace sogen
             return this->linux_emu_->mod_manager.get_executable_path().string();
         }
 
+        std::vector<std::byte> create_snapshot() const override
+        {
+            utils::buffer_serializer buffer{};
+            this->linux_emu_->serialize(buffer, false);
+            return buffer.get_buffer();
+        }
+
+        bool restore_snapshot(std::span<const std::byte> snapshot) noexcept override
+        {
+            try
+            {
+                utils::buffer_deserializer buffer{snapshot};
+                this->linux_emu_->deserialize(buffer, false);
+                return true;
+            }
+            catch (...)
+            {
+                return false;
+            }
+        }
+
       private:
         linux_emulator* linux_emu_{};
         utils::optional_function<bool()> should_stop_{};

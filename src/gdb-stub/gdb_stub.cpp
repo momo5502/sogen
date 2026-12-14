@@ -11,6 +11,7 @@
 #include "async_handler.hpp"
 #include "connection_handler.hpp"
 #include "command_parser.hpp"
+#include "shared_commands.hpp"
 
 using namespace std::literals;
 
@@ -1192,6 +1193,9 @@ namespace sogen::gdb_stub
         });
 
         c.handler.add_remote_commands(c.parser);
+
+        shared_commands commands{c.handler, c.parser};
+        commands.add_shared_commands();
 
         while (!should_stop())
         {
