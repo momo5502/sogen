@@ -348,7 +348,7 @@ namespace sogen::py
                             for (auto item : ret)
                             {
                                 const auto ip = nb::cast<std::string>(item);
-                                // Set the bytes via inet_pton; the address(string_view)
+                                // Set the bytes via inet_pton; the address
                                 // ctor re-resolves through the host getaddrinfo, which
                                 // would defeat the override.
                                 network::address addr{};

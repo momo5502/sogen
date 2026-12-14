@@ -11,7 +11,7 @@ namespace sogen
     TEST(network_address_test, parses_bind_endpoint_with_explicit_family)
     {
         const auto* bind_address = "127.0.0.1:28960";
-        const network::address address{std::string_view{bind_address}, std::optional<int>{AF_INET}};
+        const auto address = network::address::resolve_address(bind_address, AF_INET);
 
         EXPECT_TRUE(address.is_ipv4());
         EXPECT_EQ(AF_INET, address.get_family());
