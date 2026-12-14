@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "filesystem_interface.hpp"
+#include "command_parser.hpp"
 
 namespace sogen::gdb_stub
 {
@@ -141,6 +142,11 @@ namespace sogen::gdb_stub
         virtual filesystem_interface* get_filesystem()
         {
             return nullptr;
+        }
+
+        virtual void add_remote_commands(command_parser& parser)
+        {
+            (void)parser;
         }
     };
 
