@@ -44,8 +44,7 @@ namespace sogen::network
     {
       public:
         address();
-        address(std::string_view addr, const std::optional<int>& family = std::nullopt);
-        address(const std::string& addr, uint16_t port);
+        address(const std::string& addr, uint16_t port = 0);
         address(const sockaddr_in& addr);
         address(const sockaddr_in6& addr);
         address(const sockaddr* addr, socklen_t length);
@@ -57,6 +56,8 @@ namespace sogen::network
         address& operator=(address&&) noexcept = default;
 
         ~address() = default;
+
+        static address resolve_address(std::string_view addr, std::optional<int> family = std::nullopt);
 
         void set_ipv4(uint32_t ip);
         void set_ipv4(const in_addr& addr);

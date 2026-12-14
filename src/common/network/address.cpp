@@ -68,10 +68,12 @@ namespace sogen::network
         this->address_.sa_family = AF_UNSPEC;
     }
 
-    address::address(const std::string_view addr, const std::optional<int>& family)
-        : address()
+    address address::resolve_address(const std::string_view addr, std::optional<int> family)
     {
-        this->parse(addr, family);
+        address result{};
+        result.parse(addr, family);
+
+        return result;
     }
 
     address::address(const std::string& addr, const uint16_t port)
