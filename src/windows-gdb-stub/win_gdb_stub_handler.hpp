@@ -8,6 +8,7 @@
 #include <thread_context.hpp>
 #include <utils/function.hpp>
 #include <utils/string.hpp>
+#include <shared_commands.hpp>
 
 namespace sogen
 {
@@ -19,7 +20,7 @@ namespace sogen
         bits_32,
     };
 
-    class win_gdb_stub_handler : public cpu_gdb_stub_handler
+    class win_gdb_stub_handler : public cpu_gdb_stub_handler, public command_interface
     {
       public:
         win_gdb_stub_handler(windows_emulator& win_emu, utils::optional_function<bool()> should_stop = {},
@@ -273,6 +274,13 @@ namespace sogen
             }
 
             return cpu_gdb_stub_handler::write_register(reg, data, size);
+        }
+
+        void add_remote_commands(gdb_stub::command_parser& parser) override
+        {
+            gdb_stub::debugging_handler& handler = *this;
+            command_interface& commands = *this;
+            commands_ = std::make_unique<shared_commands>(handler, commands, parser);
         }
 
         std::vector<std::byte> create_snapshot() const override
@@ -538,6 +546,7 @@ namespace sogen
         utils::callback_id_type mod_load_id{};
         utils::callback_id_type mod_unload_id{};
         utils::callback_id_type dbg_msg_id{};
+        std::unique_ptr<shared_commands> commands_{};
     };
 
 } // namespace sogen

@@ -1,7 +1,6 @@
 #pragma once
 #include <cstdint>
 #include <network/address.hpp>
-#include <span>
 #include <stdexcept>
 
 #include "filesystem_interface.hpp"
@@ -142,16 +141,6 @@ namespace sogen::gdb_stub
         virtual void add_remote_commands(command_parser& parser)
         {
             (void)parser;
-        }
-
-        virtual std::vector<std::byte> create_snapshot() const
-        {
-            return {};
-        }
-
-        virtual void restore_snapshot(std::span<const std::byte> snapshot)
-        {
-            (void)snapshot;
         }
     };
 

@@ -1,14 +1,21 @@
 #pragma once
-#include "gdb_stub.hpp"
+#include <gdb_stub.hpp>
+#include <span>
 
-namespace sogen::gdb_stub
+namespace sogen
 {
     class snapshot_stack;
+
+    struct command_interface
+    {
+        virtual std::vector<std::byte> create_snapshot() const = 0;
+        virtual void restore_snapshot(std::span<const std::byte> snapshot) = 0;
+    };
 
     class shared_commands
     {
       public:
-        explicit shared_commands(debugging_handler& handler, command_parser& parser);
+        explicit shared_commands(gdb_stub::debugging_handler& handler, command_interface& commands, gdb_stub::command_parser& parser);
 
         shared_commands(shared_commands&&) = delete;
         shared_commands(const shared_commands&) = delete;
@@ -17,12 +24,11 @@ namespace sogen::gdb_stub
 
         ~shared_commands();
 
-        void add_shared_commands();
-
       private:
+        void add_shared_commands();
         void reset_to_defaults();
 
-        command_parser& parser_;
+        gdb_stub::command_parser& parser_;
 
         std::unique_ptr<snapshot_stack> stack_;
 

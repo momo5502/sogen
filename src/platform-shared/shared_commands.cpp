@@ -1,6 +1,6 @@
 #include "shared_commands.hpp"
 
-namespace sogen::gdb_stub
+namespace sogen
 {
     std::tm to_local_tm(std::time_t time)
     {
@@ -26,8 +26,9 @@ namespace sogen::gdb_stub
     class snapshot_stack
     {
       public:
-        explicit snapshot_stack(debugging_handler& handler)
-            : handler_(handler)
+        explicit snapshot_stack(gdb_stub::debugging_handler& handler, command_interface& commands)
+            : handler_(handler),
+              commands_(commands)
         {
         }
 
@@ -45,7 +46,7 @@ namespace sogen::gdb_stub
                     return failure("Maximum number of snapshots reached");
                 }
 
-                entries_.emplace_back(handler_.create_snapshot(), comment, now());
+                entries_.emplace_back(commands_.create_snapshot(), comment, now());
                 last_snapshot_ = static_cast<int>(entries_.size() - 1);
                 return success();
             }
@@ -317,7 +318,8 @@ namespace sogen::gdb_stub
 
         std::vector<snapshot_entry> entries_;
         std::string last_error_{};
-        debugging_handler& handler_;
+        gdb_stub::debugging_handler& handler_;
+        command_interface& commands_;
         std::optional<int> last_snapshot_{};
 
         static std::chrono::system_clock::time_point now()
@@ -327,7 +329,7 @@ namespace sogen::gdb_stub
 
         void restore_snapshot(std::span<const std::byte> snapshot, std::optional<int> pos = std::nullopt)
         {
-            handler_.restore_snapshot(snapshot);
+            commands_.restore_snapshot(snapshot);
             last_snapshot_ = pos;
         }
 
@@ -403,14 +405,15 @@ namespace sogen::gdb_stub
         }
     };
 
-    shared_commands::shared_commands(debugging_handler& handler, command_parser& parser)
+    shared_commands::shared_commands(gdb_stub::debugging_handler& handler, command_interface& commands, gdb_stub::command_parser& parser)
         : parser_(parser),
-          stack_(std::make_unique<snapshot_stack>(handler))
+          stack_(std::make_unique<snapshot_stack>(handler, commands))
     {
         reset_to_defaults();
         parser_.on_state_cleanup.add([this]() { //
             reset_to_defaults();
         });
+        add_shared_commands();
     }
 
     shared_commands::~shared_commands() = default;
