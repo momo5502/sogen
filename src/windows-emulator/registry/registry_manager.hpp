@@ -61,7 +61,9 @@ namespace sogen
 
         std::u16string to_string() const
         {
-            return this->hive.get().u16string() + u"\\" + this->path.get().u16string();
+            auto key_name = this->hive.get().u16string() + u"\\" + this->path.get().u16string();
+            std::ranges::replace(key_name, u'/', u'\\');
+            return key_name;
         }
     };
 
