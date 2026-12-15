@@ -150,18 +150,10 @@ namespace sogen
             return buffer.get_buffer();
         }
 
-        bool restore_snapshot(std::span<const std::byte> snapshot) noexcept override
+        void restore_snapshot(std::span<const std::byte> snapshot) override
         {
-            try
-            {
-                utils::buffer_deserializer buffer{snapshot};
-                this->linux_emu_->deserialize(buffer, false);
-                return true;
-            }
-            catch (...)
-            {
-                return false;
-            }
+            utils::buffer_deserializer buffer{snapshot};
+            this->linux_emu_->deserialize(buffer, false);
         }
 
       private:

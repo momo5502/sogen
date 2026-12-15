@@ -280,17 +280,9 @@ namespace sogen
             return snapshot::create_emulator_snapshot(*win_emu_);
         }
 
-        bool restore_snapshot(std::span<const std::byte> snapshot) noexcept override
+        void restore_snapshot(std::span<const std::byte> snapshot) override
         {
-            try
-            {
-                snapshot::load_emulator_snapshot(*win_emu_, snapshot);
-                return true;
-            }
-            catch (...)
-            {
-                return false;
-            }
+            snapshot::load_emulator_snapshot(*win_emu_, snapshot);
         }
 
       private:

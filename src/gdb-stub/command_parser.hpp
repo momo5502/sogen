@@ -28,9 +28,7 @@ namespace sogen::gdb_stub
         }
 
         void parse(std::string_view command_line);
-        // add text to the output of a command execution
         void append_output(std::string_view text);
-        // send text directly to the debugger without waiting for the command to complete
         void print_immediate_text(std::string_view text);
         void set_immediate_output_callback(immediate_output_callback output);
 

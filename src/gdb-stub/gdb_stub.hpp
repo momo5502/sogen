@@ -149,10 +149,9 @@ namespace sogen::gdb_stub
             return {};
         }
 
-        virtual bool restore_snapshot(std::span<const std::byte> snapshot) noexcept
+        virtual void restore_snapshot(std::span<const std::byte> snapshot)
         {
             (void)snapshot;
-            return false;
         }
     };
 
