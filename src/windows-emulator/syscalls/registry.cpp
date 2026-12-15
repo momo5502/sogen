@@ -264,7 +264,7 @@ namespace sogen
             if (key_information_class == KeyNameInformation)
             {
                 auto key_name = (key->hive.get() / key->path.get()).u16string();
-                std::ranges::replace(key_name, u'/', '\\');
+                std::ranges::replace(key_name, u'/', u'\\');
 
                 while (key_name.ends_with(u'\\'))
                 {
@@ -329,7 +329,7 @@ namespace sogen
             if (key_information_class == KeyCachedInformation)
             {
                 auto key_name = (key->hive.get() / key->path.get()).u16string();
-                std::ranges::replace(key_name, u'/', '\\');
+                std::ranges::replace(key_name, u'/', u'\\');
 
                 while (key_name.ends_with(u'\\'))
                 {
