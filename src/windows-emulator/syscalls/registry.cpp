@@ -153,8 +153,9 @@ namespace sogen
                 }
 
                 relative_key = std::move(key);
-                const std::filesystem::path full_path = parent_handle->hive.get() / parent_handle->path.get() / relative_key;
-                key = full_path.u16string();
+                auto full_path = (parent_handle->hive.get() / parent_handle->path.get() / relative_key).u16string();
+                std::ranges::replace(full_path, u'/', u'\\');
+                key = std::move(full_path);
             }
 
             c.win_emu.callbacks.on_generic_access("Registry key", key);
@@ -263,7 +264,7 @@ namespace sogen
             if (key_information_class == KeyNameInformation)
             {
                 auto key_name = (key->hive.get() / key->path.get()).u16string();
-                std::ranges::replace(key_name, u'/', '\\');
+                std::ranges::replace(key_name, u'/', u'\\');
 
                 while (key_name.ends_with(u'\\'))
                 {
@@ -328,7 +329,7 @@ namespace sogen
             if (key_information_class == KeyCachedInformation)
             {
                 auto key_name = (key->hive.get() / key->path.get()).u16string();
-                std::ranges::replace(key_name, u'/', '\\');
+                std::ranges::replace(key_name, u'/', u'\\');
 
                 while (key_name.ends_with(u'\\'))
                 {
