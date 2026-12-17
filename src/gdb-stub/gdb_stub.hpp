@@ -142,6 +142,10 @@ namespace sogen::gdb_stub
         {
             (void)parser;
         }
+
+        virtual void clean_remote_commands()
+        {
+        }
     };
 
     bool run_gdb_stub(const network::address& bind_address, debugging_handler& handler);

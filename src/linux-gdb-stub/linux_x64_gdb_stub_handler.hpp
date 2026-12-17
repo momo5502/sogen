@@ -151,6 +151,11 @@ namespace sogen
             commands_ = std::make_unique<shared_commands>(handler, commands, parser);
         }
 
+        void clean_remote_commands() override
+        {
+            commands_.reset();
+        }
+
         std::vector<std::byte> create_snapshot() const override
         {
             utils::buffer_serializer buffer{};

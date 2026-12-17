@@ -1204,6 +1204,8 @@ namespace sogen::gdb_stub
             process_packet(c, *packet);
         }
 
+        c.handler.clean_remote_commands();
+
         return true;
     }
 } // namespace sogen::gdb_stub

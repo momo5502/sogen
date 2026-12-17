@@ -416,7 +416,13 @@ namespace sogen
         add_shared_commands();
     }
 
-    shared_commands::~shared_commands() = default;
+    shared_commands::~shared_commands()
+    {
+        if (auto* snaphot = parser_.get_parser().get_subcommand_no_throw("snapshot"); snaphot != nullptr)
+        {
+            parser_.get_parser().remove_subcommand(snaphot);
+        }
+    }
 
     void shared_commands::reset_to_defaults()
     {
