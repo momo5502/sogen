@@ -53,6 +53,8 @@ namespace sogen::gdb_stub
         }
     };
 
+    using remote_commands_registration = std::unique_ptr<void, std::function<void(void*)>>;
+
     struct debugging_handler
     {
         virtual ~debugging_handler() = default;
@@ -138,13 +140,10 @@ namespace sogen::gdb_stub
             return nullptr;
         }
 
-        virtual void add_remote_commands(command_parser& parser)
+        virtual remote_commands_registration add_remote_commands(command_parser& parser)
         {
             (void)parser;
-        }
-
-        virtual void clean_remote_commands()
-        {
+            return {};
         }
     };
 

@@ -11,7 +11,6 @@
 #include "async_handler.hpp"
 #include "connection_handler.hpp"
 #include "command_parser.hpp"
-#include "utils/finally.hpp"
 
 using namespace std::literals;
 
@@ -1192,11 +1191,7 @@ namespace sogen::gdb_stub
             send_output(c, text);
         });
 
-        c.handler.add_remote_commands(c.parser);
-
-        const auto clean_commands = utils::finally([&] { //
-            c.handler.clean_remote_commands();
-        });
+        const auto registration = c.handler.add_remote_commands(c.parser);
 
         while (!should_stop())
         {

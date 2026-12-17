@@ -144,16 +144,14 @@ namespace sogen
             return this->linux_emu_->mod_manager.get_executable_path().string();
         }
 
-        void add_remote_commands(gdb_stub::command_parser& parser) override
+        gdb_stub::remote_commands_registration add_remote_commands(gdb_stub::command_parser& parser) override
         {
             gdb_stub::debugging_handler& handler = *this;
             command_interface& commands = *this;
             commands_ = std::make_unique<shared_commands>(handler, commands, parser);
-        }
-
-        void clean_remote_commands() override
-        {
-            commands_.reset();
+            return {this, [](void* p) { //
+                        static_cast<linux_x64_gdb_stub_handler*>(p)->commands_.reset();
+                    }};
         }
 
         std::vector<std::byte> create_snapshot() const override
