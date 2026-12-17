@@ -29,6 +29,7 @@ namespace sogen
         void reset_to_defaults();
 
         gdb_stub::command_parser& parser_;
+        utils::callback_id_type on_state_cleanup_key_{};
 
         std::unique_ptr<snapshot_stack> stack_;
 

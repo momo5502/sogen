@@ -410,7 +410,7 @@ namespace sogen
           stack_(std::make_unique<snapshot_stack>(handler, commands))
     {
         reset_to_defaults();
-        parser_.on_state_cleanup.add([this]() { //
+        on_state_cleanup_key_ = parser_.on_state_cleanup.add([this]() { //
             reset_to_defaults();
         });
         add_shared_commands();
@@ -422,6 +422,7 @@ namespace sogen
         {
             parser_.get_parser().remove_subcommand(snaphot);
         }
+        parser_.on_state_cleanup.remove(on_state_cleanup_key_);
     }
 
     void shared_commands::reset_to_defaults()
