@@ -139,4 +139,29 @@ namespace sogen::test
         EXPECT_EQ(region_count, this->emu->memory.get_reserved_regions().size());
         EXPECT_EQ(0, (emulator_object<uint64_t>{this->emu->memory, this->storage + 0x3000}.read()));
     }
+
+    TEST_F(ActivationContextRequestTest, ReadsBoundedManifestFromSectionHandleAndRejectsOversizedRequests)
+    {
+        constexpr std::string_view manifest = "<assembly xmlns=\"urn:schemas-microsoft-com:asm.v1\" manifestVersion=\"1.0\"></assembly>";
+        const auto backing = this->emu->memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, backing);
+        this->emu->memory.write_memory(backing, manifest.data(), manifest.size());
+
+        section sec{};
+        sec.backing_address = backing;
+        sec.maximum_size = manifest.size();
+        const auto sec_handle = this->emu->process.sections.store(std::move(sec));
+
+        // Clear inline address so read_stream falls back to section_handle.
+        this->write<uint64_t>(0x58, 0);
+        this->write<uint64_t>(0x50, sec_handle.bits);
+        this->write<uint64_t>(0x60, manifest.size() + 1);
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->port->handle_request(*this->emu, this->request).status);
+
+        this->write<uint64_t>(0x60, manifest.size());
+        ASSERT_EQ(STATUS_SUCCESS, this->port->handle_request(*this->emu, this->request).status);
+        const auto address = emulator_object<uint64_t>{this->emu->memory, this->storage + 0x3000}.read();
+        ASSERT_NE(0u, address);
+        EXPECT_TRUE(this->emu->memory.release_memory(address, 0));
+    }
 }
