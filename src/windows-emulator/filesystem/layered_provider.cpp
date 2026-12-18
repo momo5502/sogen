@@ -86,7 +86,9 @@ namespace sogen
             return left && right && *left == *right;
 #else
             struct stat left{};
+
             struct stat right{};
+
             return ::stat(first.c_str(), &left) == 0 && ::stat(second.c_str(), &right) == 0 && left.st_dev == right.st_dev;
 #endif
         }
@@ -613,8 +615,7 @@ namespace sogen
             }
         }
 
-        const auto lower_directory = this->lower_stat(path);
-        if (!lower_directory || !is_directory(*lower_directory) || this->journal_.hides_lower_children(path))
+        if (!this->lower_visible(path) || this->journal_.hides_lower_children(path))
         {
             return entries;
         }
@@ -662,8 +663,7 @@ namespace sogen
     {
         this->journal_.refresh();
         auto entries = this->upper_->list_names(path);
-        const auto lower_directory = this->lower_stat(path);
-        if (!lower_directory || !is_directory(*lower_directory) || this->journal_.hides_lower_children(path))
+        if (!this->lower_visible(path) || this->journal_.hides_lower_children(path))
         {
             return entries;
         }
@@ -808,7 +808,7 @@ namespace sogen
                 return this->upper_->open(path, mode);
             }
 
-            if (!this->lower_stat(path))
+            if (!this->lower_visible(path))
             {
                 return {.status = STATUS_OBJECT_NAME_NOT_FOUND};
             }
@@ -896,16 +896,18 @@ namespace sogen
             return status;
         }
 
-        if (!this->journal_.advance_generations({path}))
-        {
-            return STATUS_ACCESS_DENIED;
-        }
-
         // A deleted lower directory must not bring its old content back when it is created again.
         const auto hidden = this->lower_->stat(path);
-        if (hidden && is_directory(*hidden) && !this->journal_.hide_lower_children(path))
+        if (hidden)
         {
-            return STATUS_ACCESS_DENIED;
+            if (!this->journal_.advance_generations({path}))
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+            if (is_directory(*hidden) && !this->journal_.hide_lower_children(path))
+            {
+                return STATUS_ACCESS_DENIED;
+            }
         }
 
         return this->upper_->create_directory(path);
@@ -1021,14 +1023,17 @@ namespace sogen
             return STATUS_DIRECTORY_NOT_EMPTY;
         }
 
-        if (!this->journal_.advance_generations({path}))
+        if (this->lower_->stat(path))
         {
-            return STATUS_ACCESS_DENIED;
-        }
+            if (!this->journal_.advance_generations({path}))
+            {
+                return STATUS_ACCESS_DENIED;
+            }
 
-        if (this->lower_stat(path) && !this->journal_.hide(path))
-        {
-            return STATUS_ACCESS_DENIED;
+            if (this->lower_stat(path) && !this->journal_.hide(path))
+            {
+                return STATUS_ACCESS_DENIED;
+            }
         }
 
         if (const auto upper = this->upper_->stat(path))
