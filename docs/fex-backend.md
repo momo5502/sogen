@@ -95,6 +95,28 @@ For iOS, configure with `cmake --preset=ios-simulator-arm64` (Simulator) or `cma
 Only building and linking is covered: FEXCore has no executable-memory mechanism for iOS devices, so
 the backend cannot run JIT code on a device.
 
+### Hardware TSO on Apple Silicon
+
+The in-process `--backend fex` can use hardware x86 memory ordering on macOS 26.5 or later.
+Create an explicit App ID with the **Cross-architecture Compatibility Framework** capability
+(`com.apple.developer.cross-architecture-support`) and a macOS development provisioning profile
+for that ID, your signing identity, and your Mac. Ad-hoc signing cannot grant this entitlement.
+
+```sh
+cmake --preset=release \
+  -DSOGEN_FEX_TSO_PROFILE=/path/to/analyzer.provisionprofile \
+  -DSOGEN_FEX_TSO_APP_ID=TEAMID.com.example.sogen.analyzer \
+  -DSOGEN_FEX_TSO_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)"
+cmake --build --preset=release --target analyzer
+EMULATOR_FEX_HARDWARE_TSO=1 build/release/artifacts/analyzer.app/Contents/MacOS/analyzer \
+  --backend fex -e /path/to/emulation-root /path/to/program.exe
+```
+
+Run the development bundle from the build tree. With the variable unset, FEX uses software
+ordering, so the same signed executable can be used for an A/B comparison. If macOS lacks or
+denies the API, FEX reports the fallback and runs with software ordering. This applies only to
+single-vCPU in-process FEX; [`--backend hvf`](hvf-backend.md) has its own TSO path.
+
 ## Known limitations
 
 - **A read-modify-write to a `PAGE_NOACCESS` page is reported to the guest as a read.** Faults are
