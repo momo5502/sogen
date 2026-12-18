@@ -143,5 +143,43 @@ namespace sogen::test
             std::error_code ec{};
             std::filesystem::remove_all(root, ec);
         }
+
+        TEST(HostDirectoryProviderTest, ExternalPublishWithUnchangedMtimeAndDirectoryRenameAreVisible)
+        {
+            const auto root = std::filesystem::temp_directory_path() /
+                              ("sogen-host-cache-test-" + std::to_string(std::random_device{}()) + std::to_string(std::random_device{}()));
+            const auto cleanup = utils::finally([&] {
+                std::error_code ec{};
+                std::filesystem::remove_all(root, ec);
+            });
+
+            write_host_file(root / "SubDir" / "Existing.txt", "existing");
+            host_directory_provider provider{root};
+
+            // Populate cache for SubDir and confirm a miss does not hide a subsequent external publish
+            // even if the directory mtime stays unchanged (same coarse timestamp tick).
+            EXPECT_TRUE(provider.stat(guest({u"subdir", u"EXISTING.TXT"})).has_value());
+            EXPECT_FALSE(provider.stat(guest({u"subdir", u"PUBLISHED.TXT"})).has_value());
+
+            const auto subdir = root / "SubDir";
+            const auto saved_mtime = std::filesystem::last_write_time(subdir);
+            write_host_file(root / "staging.tmp", "published");
+            std::filesystem::rename(root / "staging.tmp", subdir / "Published.txt");
+            std::filesystem::last_write_time(subdir, saved_mtime);
+
+            EXPECT_TRUE(provider.stat(guest({u"subdir", u"PUBLISHED.TXT"})).has_value());
+
+            // Populate a nested subdirectory entry, rename the parent, and confirm renamed and recreated
+            // subtrees resolve cleanly without stale cached entries.
+            write_host_file(subdir / "Deep" / "ItemA.txt", "a");
+            EXPECT_TRUE(provider.stat(guest({u"subdir", u"deep", u"ITEMA.TXT"})).has_value());
+            ASSERT_EQ(STATUS_SUCCESS, provider.rename(guest({u"subdir"}), guest({u"RenamedDir"})));
+            EXPECT_FALSE(provider.stat(guest({u"subdir", u"deep", u"ITEMA.TXT"})).has_value());
+            EXPECT_TRUE(provider.stat(guest({u"renameddir", u"deep", u"ITEMA.TXT"})).has_value());
+
+            write_host_file(root / "SubDir" / "Deep" / "ItemB.txt", "b");
+            EXPECT_FALSE(provider.stat(guest({u"subdir", u"deep", u"ITEMA.TXT"})).has_value());
+            EXPECT_TRUE(provider.stat(guest({u"subdir", u"deep", u"ITEMB.TXT"})).has_value());
+        }
     } // namespace
 } // namespace sogen::test
