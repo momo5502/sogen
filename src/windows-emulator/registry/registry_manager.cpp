@@ -756,6 +756,19 @@ namespace sogen
         return true;
     }
 
+    void registry_manager::set_flush_callback(flush_callback callback)
+    {
+        this->flush_callback_ = std::move(callback);
+    }
+
+    void registry_manager::flush() const
+    {
+        if (this->flush_callback_)
+        {
+            this->flush_callback_(*this);
+        }
+    }
+
     void registry_manager::serialize_runtime_state(utils::buffer_serializer& buffer) const
     {
         buffer.write_map(this->overlay_values_);

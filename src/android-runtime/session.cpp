@@ -361,6 +361,11 @@ namespace sogen::android
             const auto configuration = describe_configuration(config);
             const auto registry_state =
                 config.registry_state.empty() ? nullptr : std::make_unique<registry_state_file>(config.registry_state);
+            if (registry_state)
+            {
+                win_emu.registry.set_flush_callback([&state = *registry_state](const registry_manager& registry) { state.save(registry); });
+            }
+            const auto registry_flush_guard = utils::finally([&] { win_emu.registry.set_flush_callback({}); });
             if (!config.resume_file.empty())
             {
                 if (runs_steam_provider)
