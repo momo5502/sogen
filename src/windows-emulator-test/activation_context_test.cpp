@@ -419,4 +419,75 @@ namespace sogen::test
             }
         }
     }
+
+    TEST_F(ActivationContextTest, FileLoadFromEmitsDllRedirectionPathSegmentAndFlags)
+    {
+        constexpr std::string_view manifest = R"(<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <file name="kernel32.dll" loadFrom="%SystemRoot%\system32\kernel32.dll" />
+</assembly>)";
+
+        const auto blob = build(file_system{this->root}, manifest);
+        const auto toc = find_toc_entry(blob, 2);
+        ASSERT_TRUE(toc);
+        EXPECT_EQ(toc->format, 1u);
+
+        const auto element_count = read_u32(blob, toc->offset + 20);
+        ASSERT_EQ(element_count, 1u);
+        const auto entry_offset = toc->offset + read_u32(blob, toc->offset + 24);
+        const auto data_offset = toc->offset + read_u32(blob, entry_offset + 12);
+        const auto flags = read_u32(blob, data_offset + 4);
+        const auto total_path_length = read_u32(blob, data_offset + 8);
+        const auto segment_count = read_u32(blob, data_offset + 12);
+        const auto segment_offset = toc->offset + read_u32(blob, data_offset + 16);
+
+        // PATH_INCLUDES_BASE_NAME (1) | PATH_EXPAND (4), without PATH_OMITS_ASSEMBLY_ROOT (2).
+        EXPECT_EQ(flags, 5u);
+        EXPECT_EQ(segment_count, 1u);
+        const auto seg_len = read_u32(blob, segment_offset);
+        const auto seg_path_offset = toc->offset + read_u32(blob, segment_offset + 4);
+        EXPECT_EQ(seg_len, total_path_length);
+        EXPECT_EQ(read_string(blob, seg_path_offset, seg_len), u"%SystemRoot%\\system32\\kernel32.dll");
+    }
+
+    TEST_F(ActivationContextTest, ComClassEmitsComServerRedirectionSection)
+    {
+        constexpr std::string_view manifest = R"(<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <file name="Plugin.dll">
+    <comClass clsid="{29BB3B66-6DB7-42CB-BCAF-8863A2D81E70}" threadingModel="apartment" tlbid="{9D8A61B8-DDAB-4389-86B7-C4D30A56C5A7}" />
+  </file>
+</assembly>)";
+
+        const auto blob = build(file_system{this->root}, manifest);
+        const auto toc = find_toc_entry(blob, 4);
+        ASSERT_TRUE(toc);
+        EXPECT_EQ(toc->format, 2u);
+        EXPECT_EQ(read_u32(blob, toc->offset), 0x64487347u); // 'GsHd'
+        EXPECT_EQ(read_u32(blob, toc->offset + 20), 1u);
+
+        const auto entry_offset = toc->offset + read_u32(blob, toc->offset + 24);
+        GUID clsid{};
+        std::memcpy(&clsid, blob.data() + entry_offset, sizeof(clsid));
+        EXPECT_EQ(clsid.Data1, 0x29BB3B66u);
+        EXPECT_EQ(clsid.Data2, 0x6DB7u);
+        EXPECT_EQ(clsid.Data3, 0x42CBu);
+
+        const auto data_offset = toc->offset + read_u32(blob, entry_offset + 16);
+        EXPECT_EQ(read_u32(blob, data_offset), 120u);
+        EXPECT_EQ(read_u32(blob, data_offset + 8), 1u); // Apartment
+        const auto module_len = read_u32(blob, data_offset + 0x4C);
+        const auto module_offset = toc->offset + read_u32(blob, data_offset + 0x50);
+        EXPECT_EQ(read_string(blob, module_offset, module_len), u"Plugin.dll");
+    }
+
+    TEST_F(ActivationContextTest, RejectsRelativeLoadFromWithEnvironmentVariable)
+    {
+        constexpr std::string_view manifest = R"(<?xml version="1.0" encoding="UTF-8"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <file name="x.dll" loadFrom="plugins\%PROCESSOR_ARCHITECTURE%\x.dll" />
+</assembly>)";
+
+        EXPECT_THROW((void)build(file_system{this->root}, manifest), std::runtime_error);
+    }
 }
