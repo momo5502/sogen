@@ -73,6 +73,17 @@ namespace sogen
         }
 #endif
 
+        bool is_gpu_bridge_disabled()
+        {
+            const char* env = std::getenv("SOGEN_DISABLE_GPU");
+            if (env == nullptr || env[0] == '\0')
+            {
+                return false;
+            }
+            const std::string_view value{env};
+            return value == "1" || value == "true" || value == "TRUE" || value == "yes" || value == "YES";
+        }
+
         // Host endpoint of the GPU paravirtualization bridge. The guest reaches it by opening
         // \\.\SogenGpu and issuing IOCTLs; each control code maps to one bridge command, with the
         // payload carried in the input/output buffers. Real Vulkan objects live on the host (behind
@@ -109,7 +120,10 @@ namespace sogen
                 if (queued_records_can_change_the_answer(context.io_control_code))
                 {
                     bridge.lock();
-                    this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                    if (!is_gpu_bridge_disabled())
+                    {
+                        this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                    }
                     this->vulkan_.set_conserve_guest_address_space(win_emu.process.is_wow64_process);
 
                     // A call answers as of everything the guest did before it, including the records it queued.
@@ -569,7 +583,10 @@ namespace sogen
                     return;
                 }
 
-                this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                if (!is_gpu_bridge_disabled())
+                {
+                    this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                }
                 this->vulkan_.set_conserve_guest_address_space(win_emu.process.is_wow64_process);
 
                 utils::buffer_deserializer buffer{this->restored_vulkan_state_};
@@ -1405,8 +1422,12 @@ namespace sogen
                 }
 
                 uint64_t instance = gpu_bridge::null_object;
-                auto& ui = win_emu.ui();
-                const auto extensions = this->run_unlocked(win_emu, [&ui] { return ui.vulkan_instance_extensions(); });
+                std::vector<std::string> extensions{};
+                if (!is_gpu_bridge_disabled())
+                {
+                    auto& ui = win_emu.ui();
+                    extensions = this->run_unlocked(win_emu, [&ui] { return ui.vulkan_instance_extensions(); });
+                }
                 const int32_t result = this->vulkan_.create_instance(extensions, instance);
 
                 const gpu_bridge::create_instance_response response{

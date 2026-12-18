@@ -294,4 +294,34 @@ namespace sogen::test
         EXPECT_EQ(1u, restored.failed_records);
         EXPECT_EQ(head, restored.tail);
     }
+
+    TEST_F(GpuBridgeRingTest, DisabledGpuBridgeRefusesInstanceCreation)
+    {
+        const char* previous_raw = std::getenv("SOGEN_DISABLE_GPU");
+        const std::optional<std::string> previous = previous_raw ? std::optional<std::string>{previous_raw} : std::nullopt;
+        const auto restore = utils::finally([&] {
+#ifdef _WIN32
+            _putenv_s("SOGEN_DISABLE_GPU", previous ? previous->c_str() : "");
+#else
+            if (previous)
+            {
+                setenv("SOGEN_DISABLE_GPU", previous->c_str(), 1);
+            }
+            else
+            {
+                unsetenv("SOGEN_DISABLE_GPU");
+            }
+#endif
+        });
+
+#ifdef _WIN32
+        ASSERT_EQ(0, _putenv_s("SOGEN_DISABLE_GPU", "1"));
+#else
+        ASSERT_EQ(0, setenv("SOGEN_DISABLE_GPU", "1", 1));
+#endif
+
+        const auto response = this->call<gpu_bridge::create_instance_response>(gpu_bridge::ioctl_create_instance);
+        EXPECT_EQ(vk_error_initialization_failed, response.vk_result);
+        EXPECT_EQ(gpu_bridge::null_object, response.instance);
+    }
 }
