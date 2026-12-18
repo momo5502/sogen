@@ -53,12 +53,28 @@ namespace sogen
         NTSTATUS remove(const windows_path& path) override;
 
       private:
+        struct cached_directory_entries
+        {
+            int64_t mtime_sec{};
+            int64_t mtime_nsec{};
+            bool populated{false};
+            std::unordered_map<std::u16string, std::u16string> lower_to_actual{};
+        };
+
         std::optional<std::filesystem::path> get_host_path(const windows_path& path) const override;
+        std::optional<std::filesystem::path> resolve_host_path(const windows_path& path,
+                                                               std::optional<struct compat_stat>* resolved_stat = nullptr) const;
+        std::optional<std::filesystem::path> find_entry_ignoring_case(const std::filesystem::path& directory,
+                                                                      const std::filesystem::path& name) const;
+        std::optional<std::filesystem::path> recover_host_case(const std::filesystem::path& root, const std::filesystem::path& candidate,
+                                                               std::optional<struct compat_stat>* resolved_stat = nullptr) const;
+        void invalidate_dir_cache(const std::filesystem::path& host_path);
         static bool avoids_links(const std::filesystem::path& root, const std::filesystem::path& host_path);
 
         std::filesystem::path target_{};
         host_links links_{};
         bool lookup_ignores_case_{};
+        mutable std::unordered_map<std::string, cached_directory_entries> dir_case_cache_{};
     };
 
 } // namespace sogen
