@@ -1,12 +1,14 @@
 #pragma once
 #include "cpu_gdb_stub_handler.hpp"
 #include "windows_filesystem.hpp"
+#include "snapshot.hpp"
 
 #include <atomic>
 #include <windows_emulator.hpp>
 #include <thread_context.hpp>
 #include <utils/function.hpp>
 #include <utils/string.hpp>
+#include <shared_commands.hpp>
 
 namespace sogen
 {
@@ -18,7 +20,7 @@ namespace sogen
         bits_32,
     };
 
-    class win_gdb_stub_handler : public cpu_gdb_stub_handler
+    class win_gdb_stub_handler : public cpu_gdb_stub_handler, public command_interface
     {
       public:
         win_gdb_stub_handler(windows_emulator& win_emu, utils::optional_function<bool()> should_stop = {},
@@ -274,6 +276,26 @@ namespace sogen
             return cpu_gdb_stub_handler::write_register(reg, data, size);
         }
 
+        gdb_stub::remote_commands_registration add_remote_commands(gdb_stub::command_parser& parser) override
+        {
+            gdb_stub::debugging_handler& handler = *this;
+            command_interface& commands = *this;
+            commands_ = std::make_unique<shared_commands>(handler, commands, parser);
+            return {this, [](void* p) { //
+                        static_cast<win_gdb_stub_handler*>(p)->commands_.reset();
+                    }};
+        }
+
+        std::vector<std::byte> create_snapshot() const override
+        {
+            return snapshot::create_emulator_snapshot(*win_emu_);
+        }
+
+        void restore_snapshot(std::span<const std::byte> snapshot) override
+        {
+            snapshot::load_emulator_snapshot(*win_emu_, snapshot);
+        }
+
       private:
         static constexpr size_t max_instructions_per_step = 1'000'000;
 
@@ -527,6 +549,7 @@ namespace sogen
         utils::callback_id_type mod_load_id{};
         utils::callback_id_type mod_unload_id{};
         utils::callback_id_type dbg_msg_id{};
+        std::unique_ptr<shared_commands> commands_{};
     };
 
 } // namespace sogen
