@@ -191,6 +191,36 @@ namespace sogen
         {
         }
 
+        virtual bool enable_dirty_page_tracking()
+        {
+            return false;
+        }
+
+        virtual bool get_dirty_pages(uint64_t /*address*/, size_t /*pages*/, uint8_t* /*bitmap*/)
+        {
+            return false;
+        }
+
+        virtual bool get_dirty_page_addresses(std::vector<uint64_t>& /*addresses*/)
+        {
+            return false;
+        }
+
+        virtual void clear_dirty_pages()
+        {
+        }
+
+        virtual bool unmap_memory_keeping(uint64_t address, size_t size)
+        {
+            this->unmap_memory(address, size);
+            return false;
+        }
+
+        virtual bool remap_kept_memory(uint64_t /*address*/, size_t /*size*/, memory_permission /*permissions*/)
+        {
+            return false;
+        }
+
         template <typename T>
         T read_memory(const uint64_t address) const
         {
