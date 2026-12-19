@@ -1162,8 +1162,6 @@ jobs:
           command: cd build/release/artifacts && chmod +x ./analyzer && ./analyzer --network live -e root --root-mode rw c:/test-sample.exe
         env:
           EMULATOR_FEX: "1"
-          # Standard CI artifacts are not provisioned: exercise the software fallback.
-          EMULATOR_FEX_HARDWARE_TSO: "1"
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
 

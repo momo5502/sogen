@@ -43,3 +43,4 @@ else()
 endif()
 
 sogen_strip_target(sandbox)
+sogen_sign_fex_host(sandbox)

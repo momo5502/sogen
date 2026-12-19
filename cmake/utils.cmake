@@ -359,6 +359,48 @@ function(sogen_enable_hypervisor_entitlement target)
   )
 endfunction()
 
+function(sogen_sign_fex_host target)
+  cmake_parse_arguments(SIGN "HYPERVISOR" "" "" ${ARGN})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Darwin" AND SOGEN_ENABLE_FEX)
+    string(TOUPPER "${target}" prefix)
+    set(profile_var "SOGEN_${prefix}_PROVISIONING_PROFILE")
+    set(${profile_var} "" CACHE FILEPATH "macOS provisioning profile for ${target}")
+    set(profile "${${profile_var}}")
+  endif()
+
+  if(NOT profile)
+    if(SIGN_HYPERVISOR)
+      sogen_enable_hypervisor_entitlement(${target})
+    endif()
+    return()
+  endif()
+
+  set(app_id_var "SOGEN_${prefix}_APPLICATION_ID")
+  set(${app_id_var} "" CACHE STRING "Full Apple application identifier for ${target} (prefix.bundle-id)")
+  set(SOGEN_MACOS_SIGN_IDENTITY "" CACHE STRING "Apple code-signing identity")
+  set(application_id "${${app_id_var}}")
+  if(NOT application_id MATCHES "^[A-Za-z0-9]+\\.([A-Za-z0-9-]+(\\.[A-Za-z0-9-]+)+)$")
+    message(FATAL_ERROR "Set ${app_id_var} to the full application identifier from the provisioning profile")
+  endif()
+  set_target_properties(${target} PROPERTIES MACOSX_BUNDLE TRUE MACOSX_BUNDLE_GUI_IDENTIFIER "${CMAKE_MATCH_1}")
+  if(NOT SOGEN_MACOS_SIGN_IDENTITY OR SOGEN_MACOS_SIGN_IDENTITY STREQUAL "-")
+    message(FATAL_ERROR "Set SOGEN_MACOS_SIGN_IDENTITY to a non-ad-hoc signing identity")
+  endif()
+
+  if(SIGN_HYPERVISOR)
+    set(hypervisor_entitlement "<key>com.apple.security.hypervisor</key><true/>")
+  endif()
+  set(entitlements "${CMAKE_CURRENT_BINARY_DIR}/${target}.entitlements")
+  configure_file("${CMAKE_CURRENT_FUNCTION_LIST_DIR}/fex-host.entitlements.in" "${entitlements}" @ONLY)
+  set_property(TARGET ${target} APPEND PROPERTY BUILD_RPATH "@loader_path/../../..")
+  set_property(TARGET ${target} APPEND PROPERTY LINK_DEPENDS "${entitlements}" "${profile}")
+  add_custom_command(TARGET ${target} POST_BUILD
+    COMMAND "${CMAKE_COMMAND}" -E copy "${profile}" "$<TARGET_BUNDLE_CONTENT_DIR:${target}>/embedded.provisionprofile"
+    COMMAND codesign --force --sign "${SOGEN_MACOS_SIGN_IDENTITY}" --entitlements "${entitlements}" "$<TARGET_BUNDLE_DIR:${target}>"
+    VERBATIM
+  )
+endfunction()
+
 ##########################################
 
 function(sogen_strip_target target)

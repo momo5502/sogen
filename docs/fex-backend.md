@@ -104,18 +104,22 @@ for that ID, your signing identity, and your Mac. Ad-hoc signing cannot grant th
 
 ```sh
 cmake --preset=release \
-  -DSOGEN_FEX_TSO_PROFILE=/path/to/analyzer.provisionprofile \
-  -DSOGEN_FEX_TSO_APP_ID=TEAMID.com.example.sogen.analyzer \
-  -DSOGEN_FEX_TSO_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)"
+  -DSOGEN_ANALYZER_PROVISIONING_PROFILE=/path/to/analyzer.provisionprofile \
+  -DSOGEN_ANALYZER_APPLICATION_ID=TEAMID.com.example.sogen.analyzer \
+  -DSOGEN_MACOS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)"
 cmake --build --preset=release --target analyzer
-EMULATOR_FEX_HARDWARE_TSO=1 build/release/artifacts/analyzer.app/Contents/MacOS/analyzer \
+build/release/artifacts/analyzer.app/Contents/MacOS/analyzer \
   --backend fex -e /path/to/emulation-root /path/to/program.exe
 ```
 
-Run the development bundle from the build tree. With the variable unset, FEX uses software
-ordering, so the same signed executable can be used for an A/B comparison. If macOS lacks or
-denies the API, FEX reports the fallback and runs with software ordering. This applies only to
-single-vCPU in-process FEX; [`--backend hvf`](hvf-backend.md) has its own TSO path.
+Run the development bundle from the build tree. Single-vCPU in-process FEX automatically uses
+hardware TSO when macOS allows it, and otherwise uses software ordering. [`--backend hvf`](hvf-backend.md)
+has its own TSO path.
+
+To provision Sogen's `sandbox` executable, use `SOGEN_SANDBOX_PROVISIONING_PROFILE` and
+`SOGEN_SANDBOX_APPLICATION_ID` with its own App ID and profile, and build the `sandbox` target.
+Its executable is `build/release/artifacts/sandbox.app/Contents/MacOS/sandbox`. The entitlement
+does not enable Apple's App Sandbox or change FEX's guest isolation.
 
 ## Known limitations
 

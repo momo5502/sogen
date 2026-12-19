@@ -2171,14 +2171,9 @@ namespace sogen::fex
                 report_missing_watchpoints_once();
                 // FEX's ordering setting applies to the whole context, not to an individual vCPU.
 #if TARGET_OS_OSX
-                const auto* tso = std::getenv("EMULATOR_FEX_HARDWARE_TSO");
-                if (vcpu_count == 1 && tso && std::string_view(tso) == "1")
+                if (vcpu_count == 1)
                 {
                     this->set_thread_tso_ = find_thread_tso();
-                    if (!this->set_thread_tso_)
-                    {
-                        std::fputs("[FEX backend] Hardware TSO is unavailable; using software ordering\n", stderr);
-                    }
                 }
 #endif
             }
@@ -6195,7 +6190,7 @@ namespace sogen::fex
                 return false;
             }
 
-            if (const auto status = this->set_thread_tso_(1); status != KERN_SUCCESS)
+            if (this->set_thread_tso_(1) != KERN_SUCCESS)
             {
                 this->set_thread_tso_ = nullptr;
                 if (this->hardware_tso_codegen_)
@@ -6206,7 +6201,6 @@ namespace sogen::fex
                     this->clear_code_cache();
                     this->hardware_tso_codegen_ = false;
                 }
-                std::fprintf(stderr, "[FEX backend] macOS denied hardware TSO (%d); using software ordering\n", status);
                 return false;
             }
 
@@ -6214,7 +6208,6 @@ namespace sogen::fex
             {
                 this->context_->SetHardwareTSOSupport(true);
                 this->hardware_tso_codegen_ = true;
-                std::fputs("[FEX backend] Hardware TSO enabled\n", stderr);
             }
             return true;
         }
@@ -6249,10 +6242,7 @@ namespace sogen::fex
             const auto leave_thread_tso = utils::finally([disable_thread_tso] {
                 if (disable_thread_tso)
                 {
-                    if (const auto status = disable_thread_tso(0); status != KERN_SUCCESS)
-                    {
-                        std::fprintf(stderr, "[FEX backend] Could not disable host thread TSO (%d)\n", status);
-                    }
+                    disable_thread_tso(0);
                 }
             });
 #endif
