@@ -1441,6 +1441,39 @@ namespace sogen::test
         EXPECT_EQ(machine->reg<uint32_t>(x86_register::eax), 9u);
     }
 
+    TEST_F(X8664BackendTest, KvmStopDuringCompatExceptionReturnsTheGuestContext)
+    {
+        if (machine->get_name() != "Linux KVM")
+        {
+            GTEST_SKIP() << "Requires KVM's compatibility-mode exception trampoline";
+        }
+
+        constexpr uint32_t compat_code = 0x200000;
+        constexpr uint32_t compat_stack = 0x210000;
+        ASSERT_TRUE(memory.allocate_memory(compat_code, 0x1000, memory_permission::read_exec));
+        ASSERT_TRUE(memory.allocate_memory(compat_stack, 0x1000, memory_permission::read_write));
+        machine->write_memory<uint64_t>(data_address + 0x20, 0x00CFFB000000FFFF);
+        machine->write_memory<uint64_t>(data_address + 0x28, 0x00CFF3000000FFFF);
+        machine->write_memory<uint64_t>(data_address + 0x30, 0x00AFFB000000FFFF);
+        machine->load_gdt(data_address, 0x7F);
+        machine->reg<uint16_t>(x86_register::cs, 0x33);
+        machine->reg<uint16_t>(x86_register::ss, 0x2B);
+        machine->reg<uint64_t>(x86_register::rsp, compat_stack + 0x1000);
+        // push 0x23; push 0x200000; retfq
+        load_code(std::array<uint8_t, 9>{0x6A, 0x23, 0x68, 0, 0, 0x20, 0, 0x48, 0xCB});
+        machine->write_memory<uint8_t>(compat_code, 0xCC);
+        machine->hook_interrupt([&](cpu_interface& raw, const int vector) {
+            EXPECT_EQ(vector, 3);
+            dynamic_cast<x86_64_cpu&>(raw).reg(x86_register::rip, compat_code + 1);
+            raw.stop();
+        });
+
+        machine->start();
+        EXPECT_EQ(machine->reg<uint64_t>(x86_register::rip), compat_code + 1);
+        EXPECT_EQ(machine->reg<uint64_t>(x86_register::rsp), compat_stack + 0x1000);
+        EXPECT_EQ(machine->reg<uint16_t>(x86_register::cs), 0x23);
+    }
+
     TEST_F(X8664BackendTest, GuestAccessesMemoryThroughItsTranslationsAcrossRuns)
     {
         if constexpr (!host_reaches_high_addresses)
