@@ -413,6 +413,37 @@ namespace sogen::test
         }
     }
 
+    TEST_F(GuardPageTest, RejectsInvalidCacheModifiers)
+    {
+        constexpr uint32_t invalid_protections[]{
+            PAGE_READWRITE | PAGE_GUARD | PAGE_NOCACHE,
+            PAGE_READWRITE | PAGE_GUARD | PAGE_WRITECOMBINE,
+            PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE,
+            PAGE_NOACCESS | PAGE_NOCACHE,
+            PAGE_NOACCESS | PAGE_WRITECOMBINE,
+            PAGE_EXECUTE | PAGE_WRITECOMBINE,
+            PAGE_EXECUTE_READ | PAGE_WRITECOMBINE,
+            PAGE_EXECUTE_READWRITE | PAGE_WRITECOMBINE,
+            PAGE_EXECUTE_WRITECOPY | PAGE_WRITECOMBINE,
+        };
+        const auto page = this->committed(page_size, PAGE_READWRITE);
+        for (const auto protection : invalid_protections)
+        {
+            SCOPED_TRACE(protection);
+            EXPECT_EQ(STATUS_INVALID_PAGE_PROTECTION, this->allocate(0, page_size, MEM_RESERVE | MEM_COMMIT, protection).status);
+            EXPECT_EQ(STATUS_INVALID_PAGE_PROTECTION, this->protect(page, page_size, protection).status);
+            EXPECT_EQ(static_cast<DWORD>(PAGE_READWRITE), this->query(page).Protect);
+        }
+    }
+
+    TEST_F(GuardPageTest, AcceptsValidCacheModifiers)
+    {
+        EXPECT_EQ(STATUS_SUCCESS, this->allocate(0, page_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE).status);
+        const auto page = this->committed(page_size, PAGE_READWRITE | PAGE_NOCACHE);
+        EXPECT_EQ(STATUS_SUCCESS, this->protect(page, page_size, PAGE_EXECUTE_READWRITE | PAGE_NOCACHE).status);
+        EXPECT_EQ(static_cast<DWORD>(PAGE_EXECUTE_READWRITE), this->query(page).Protect);
+    }
+
     TEST_F(GuardPageTest, QueriesReportTheGuardOfAllocatedAndProtectedPages)
     {
         constexpr std::array<uint32_t, 4> guarded_protections{PAGE_READONLY | PAGE_GUARD, PAGE_READWRITE | PAGE_GUARD,
