@@ -13,18 +13,23 @@ namespace sogen::sxs
     {
         constexpr uint32_t activation_context_magic = 0x78746341;
         constexpr uint32_t string_section_magic = 0x64487353;
+        constexpr uint32_t guid_section_magic = 0x64487347;
         constexpr uint32_t hash_string_algorithm_x65599 = 1;
         constexpr uint32_t activation_context_section_assembly_information = 1;
         constexpr uint32_t activation_context_section_dll_redirection = 2;
         constexpr uint32_t activation_context_section_window_class_redirection = 3;
+        constexpr uint32_t activation_context_section_com_server_redirection = 4;
         constexpr uint32_t activation_context_section_format_string_table = 1;
+        constexpr uint32_t activation_context_section_format_guid_table = 2;
         constexpr uint32_t string_section_case_insensitive = 1;
         constexpr uint32_t string_section_entries_in_pseudokey_order = 2;
         constexpr uint32_t roster_entry_invalid = 1;
         constexpr uint32_t roster_entry_root = 2;
         constexpr uint32_t assembly_information_root = 1;
         constexpr uint32_t assembly_information_private = 0x10;
+        constexpr uint32_t dll_redirection_path_includes_base_name = 1;
         constexpr uint32_t dll_redirection_path_omits_assembly_root = 2;
+        constexpr uint32_t dll_redirection_path_expand = 4;
         constexpr uint32_t activation_context_path_type_win32_file = 2;
         constexpr uint32_t rt_manifest = 24;
 
@@ -164,6 +169,12 @@ namespace sogen::sxs
             uint32_t path_segment_offset;
         };
 
+        struct dll_redirection_path_segment
+        {
+            uint32_t length;
+            uint32_t offset;
+        };
+
         struct window_class_redirection
         {
             uint32_t size;
@@ -173,6 +184,54 @@ namespace sogen::sxs
             uint32_t module_length;
             uint32_t module_offset;
         };
+
+        struct guid_section_header
+        {
+            uint32_t magic;
+            uint32_t header_size;
+            uint32_t format_version;
+            uint32_t data_format_version;
+            uint32_t flags;
+            uint32_t element_count;
+            uint32_t element_list_offset;
+            uint32_t search_structure_offset;
+            uint32_t user_data_offset;
+            uint32_t user_data_size;
+        };
+
+        struct guid_section_entry
+        {
+            GUID guid;
+            uint32_t offset;
+            uint32_t length;
+            uint32_t assembly_roster_index;
+        };
+
+        struct com_server_redirection
+        {
+            uint32_t size;
+            uint32_t flags;
+            uint32_t threading_model;
+            GUID reference_clsid;
+            GUID configured_clsid;
+            GUID implemented_clsid;
+            GUID typelib_id;
+            uint32_t module_length;
+            uint32_t module_offset;
+            uint32_t progid_length;
+            uint32_t progid_offset;
+            uint32_t shim_data_length;
+            uint32_t shim_data_offset;
+            uint32_t misc_status_default;
+            uint32_t misc_status_content;
+            uint32_t misc_status_thumbnail;
+            uint32_t misc_status_icon;
+            uint32_t misc_status_docprint;
+        };
+
+        static_assert(sizeof(guid_section_header) == 40);
+        static_assert(sizeof(guid_section_entry) == 28);
+        static_assert(sizeof(com_server_redirection) == 120);
 
         static_assert(sizeof(activation_context_data) == 32);
         static_assert(sizeof(activation_context_toc_header) == 16);
@@ -184,6 +243,7 @@ namespace sogen::sxs
         static_assert(sizeof(assembly_global_information) == 56);
         static_assert(sizeof(assembly_information) == 108);
         static_assert(sizeof(dll_redirection) == 20);
+        static_assert(sizeof(dll_redirection_path_segment) == 8);
         static_assert(sizeof(window_class_redirection) == 24);
 
         struct version
@@ -240,12 +300,28 @@ namespace sogen::sxs
             bool versioned{};
         };
 
+        struct manifest_file
+        {
+            std::u16string name{};
+            std::u16string load_from{};
+        };
+
+        struct manifest_com_server
+        {
+            GUID clsid{};
+            GUID typelib_id{};
+            std::u16string file{};
+            std::u16string progid{};
+            uint32_t threading_model{};
+        };
+
         struct manifest_document
         {
             std::optional<assembly_identity> identity{};
             std::vector<assembly_dependency> dependencies{};
-            std::vector<std::u16string> files{};
+            std::vector<manifest_file> files{};
             std::vector<manifest_window_class> window_classes{};
+            std::vector<manifest_com_server> com_servers{};
         };
 
         struct xml_element
@@ -274,8 +350,9 @@ namespace sogen::sxs
             std::u16string manifest_path{};
             std::u16string policy_path{};
             std::u16string directory_name{};
-            std::vector<std::u16string> files{};
+            std::vector<manifest_file> files{};
             std::vector<manifest_window_class> window_classes{};
+            std::vector<manifest_com_server> com_servers{};
             std::vector<assembly_dependency> dependencies{};
             uint32_t flags{};
             uint32_t pseudokey{};
@@ -741,6 +818,68 @@ namespace sogen::sxs
             return {reinterpret_cast<const char*>(data.data() + offset), data.size() - offset};
         }
 
+        std::optional<GUID> parse_guid_string(std::string_view text)
+        {
+            if (text.size() == 38 && text.front() == '{' && text.back() == '}')
+            {
+                text.remove_prefix(1);
+                text.remove_suffix(1);
+            }
+            if (text.size() != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-')
+            {
+                return std::nullopt;
+            }
+
+            const auto parse_hex = [](const std::string_view slice, auto& out) -> bool {
+                const auto [ptr, ec] = std::from_chars(slice.data(), slice.data() + slice.size(), out, 16);
+                return ec == std::errc{} && ptr == slice.data() + slice.size();
+            };
+
+            GUID guid{};
+            if (!parse_hex(text.substr(0, 8), guid.Data1) || !parse_hex(text.substr(9, 4), guid.Data2) ||
+                !parse_hex(text.substr(14, 4), guid.Data3))
+            {
+                return std::nullopt;
+            }
+
+            constexpr std::array<size_t, 8> byte_offsets{19, 21, 24, 26, 28, 30, 32, 34};
+            for (size_t i = 0; i < byte_offsets.size(); ++i)
+            {
+                uint8_t value = 0;
+                if (!parse_hex(text.substr(byte_offsets[i], 2), value))
+                {
+                    return std::nullopt;
+                }
+                guid.Data4[i] = value;
+            }
+            return guid;
+        }
+
+        uint32_t parse_threading_model(const std::string_view value)
+        {
+            if (equal_insensitive(value, "apartment"))
+            {
+                return 1;
+            }
+            if (equal_insensitive(value, "free"))
+            {
+                return 2;
+            }
+            if (equal_insensitive(value, "single"))
+            {
+                return 3;
+            }
+            if (equal_insensitive(value, "both"))
+            {
+                return 4;
+            }
+            if (equal_insensitive(value, "neutral"))
+            {
+                return 5;
+            }
+            return 0;
+        }
+
         manifest_document parse_manifest(const std::string& xml)
         {
             manifest_document manifest{};
@@ -777,7 +916,10 @@ namespace sogen::sxs
                 {
                     continue;
                 }
-                manifest.files.push_back(u8_to_u16(name->second));
+                const auto load_from = file->attributes.find("loadfrom");
+                manifest.files.push_back(
+                    {.name = u8_to_u16(name->second),
+                     .load_from = load_from != file->attributes.end() ? u8_to_u16(load_from->second) : std::u16string{}});
                 for (const auto* window_class_element : find_xml_children(document, *file, "windowclass"))
                 {
                     if (window_class_element->text.empty())
@@ -789,6 +931,41 @@ namespace sogen::sxs
                         {.name = u8_to_u16(window_class_element->text),
                          .file = u8_to_u16(name->second),
                          .versioned = versioned == window_class_element->attributes.end() || !equal_insensitive(versioned->second, "no")});
+                }
+                for (const auto* com_class_element : find_xml_children(document, *file, "comclass"))
+                {
+                    const auto clsid_attr = com_class_element->attributes.find("clsid");
+                    if (clsid_attr == com_class_element->attributes.end())
+                    {
+                        continue;
+                    }
+                    const auto clsid = parse_guid_string(clsid_attr->second);
+                    if (!clsid)
+                    {
+                        continue;
+                    }
+                    manifest_com_server server{};
+                    server.clsid = *clsid;
+                    server.file = u8_to_u16(name->second);
+                    if (const auto tlbid_attr = com_class_element->attributes.find("tlbid");
+                        tlbid_attr != com_class_element->attributes.end())
+                    {
+                        if (const auto tlbid = parse_guid_string(tlbid_attr->second))
+                        {
+                            server.typelib_id = *tlbid;
+                        }
+                    }
+                    if (const auto progid_attr = com_class_element->attributes.find("progid");
+                        progid_attr != com_class_element->attributes.end())
+                    {
+                        server.progid = u8_to_u16(progid_attr->second);
+                    }
+                    if (const auto tm_attr = com_class_element->attributes.find("threadingmodel");
+                        tm_attr != com_class_element->attributes.end())
+                    {
+                        server.threading_model = parse_threading_model(tm_attr->second);
+                    }
+                    manifest.com_servers.push_back(std::move(server));
                 }
             }
             return manifest;
@@ -1225,6 +1402,7 @@ namespace sogen::sxs
                 result.directory_name = entry.directory_name;
                 result.files = std::move(manifest.files);
                 result.window_classes = std::move(manifest.window_classes);
+                result.com_servers = std::move(manifest.com_servers);
                 result.dependencies = std::move(manifest.dependencies);
                 result.flags = assembly_information_private;
                 return result;
@@ -1302,6 +1480,7 @@ namespace sogen::sxs
                 result.directory_name = stem;
                 result.files = std::move(manifest.files);
                 result.window_classes = std::move(manifest.window_classes);
+                result.com_servers = std::move(manifest.com_servers);
                 result.dependencies = std::move(manifest.dependencies);
                 if (identity_matches(result.identity, identity, true))
                 {
@@ -1626,6 +1805,7 @@ namespace sogen::sxs
         struct dll_entry
         {
             std::u16string name{};
+            std::u16string load_from{};
             uint32_t roster_index{};
             uint32_t hash{};
             uint32_t entry_offset{};
@@ -1639,9 +1819,10 @@ namespace sogen::sxs
                 for (const auto& file : assemblies[index].files)
                 {
                     dll_entry dll{};
-                    dll.name = file;
+                    dll.name = file.name;
+                    dll.load_from = file.load_from;
                     dll.roster_index = checked_u32(index + 1);
-                    dll.hash = hash_string(file, casing);
+                    dll.hash = hash_string(file.name, casing);
                     dlls.push_back(std::move(dll));
                 }
             }
@@ -1664,9 +1845,46 @@ namespace sogen::sxs
                 section.align(4);
                 dll_redirection redirection{};
                 redirection.size = sizeof(redirection);
-                redirection.flags = dll_redirection_path_omits_assembly_root;
-                entry.offset = checked_u32(section.append(redirection));
-                entry.length = sizeof(dll_redirection);
+                if (dll.load_from.empty())
+                {
+                    redirection.flags = dll_redirection_path_omits_assembly_root;
+                    entry.offset = checked_u32(section.append(redirection));
+                    entry.length = sizeof(dll_redirection);
+                }
+                else
+                {
+                    const auto ends_with_sep = dll.load_from.back() == u'\\' || dll.load_from.back() == u'/';
+                    const auto has_env_var = dll.load_from.find(u'%') != std::u16string::npos;
+                    const auto is_rooted = dll.load_from.front() == u'\\' || dll.load_from.front() == u'/' ||
+                                           (dll.load_from.size() >= 2 && dll.load_from[1] == u':') || dll.load_from.front() == u'%';
+                    if (!ends_with_sep)
+                    {
+                        redirection.flags |= dll_redirection_path_includes_base_name;
+                    }
+                    if (!is_rooted && has_env_var)
+                    {
+                        throw std::runtime_error("Relative loadFrom path cannot use environment variable expansion");
+                    }
+                    if (!is_rooted)
+                    {
+                        redirection.flags |= dll_redirection_path_omits_assembly_root;
+                    }
+                    if (has_env_var)
+                    {
+                        redirection.flags |= dll_redirection_path_expand;
+                    }
+
+                    entry.offset = checked_u32(section.append(redirection));
+                    const auto segment_offset = checked_u32(section.append<dll_redirection_path_segment>());
+                    const auto path_offset = checked_u32(section.append_string(dll.load_from));
+                    const auto path_length = byte_length(dll.load_from);
+                    section.write(segment_offset, dll_redirection_path_segment{.length = path_length, .offset = path_offset});
+                    redirection.total_path_length = path_length;
+                    redirection.path_segment_count = 1;
+                    redirection.path_segment_offset = segment_offset;
+                    section.write(entry.offset, redirection);
+                    entry.length = checked_u32(sizeof(dll_redirection) + sizeof(dll_redirection_path_segment));
+                }
                 dll.entry_offset = checked_u32(entries_offset + index * sizeof(entry));
                 section.write(dll.entry_offset, entry);
             }
@@ -1792,19 +2010,90 @@ namespace sogen::sxs
             return section.release();
         }
 
+        std::vector<std::byte> build_com_server_section(const std::vector<resolved_assembly>& assemblies)
+        {
+            struct com_server_source
+            {
+                const manifest_com_server* server{};
+                uint32_t roster_index{};
+            };
+
+            std::vector<com_server_source> servers{};
+            for (size_t index = 0; index < assemblies.size(); ++index)
+            {
+                for (const auto& server : assemblies[index].com_servers)
+                {
+                    servers.push_back({.server = &server, .roster_index = checked_u32(index + 1)});
+                }
+            }
+            if (servers.empty())
+            {
+                return {};
+            }
+
+            byte_buffer section{};
+            const auto header_offset = section.append<guid_section_header>();
+            const auto entries_offset = section.append_array<guid_section_entry>(servers.size());
+            for (size_t index = 0; index < servers.size(); ++index)
+            {
+                const auto& server = *servers[index].server;
+                section.align(4);
+
+                com_server_redirection redirection{};
+                redirection.size = sizeof(redirection);
+                redirection.threading_model = server.threading_model;
+                redirection.reference_clsid = server.clsid;
+                redirection.configured_clsid = server.clsid;
+                redirection.implemented_clsid = server.clsid;
+                redirection.typelib_id = server.typelib_id;
+                redirection.module_length = byte_length(server.file);
+
+                const auto data_offset = checked_u32(section.append(redirection));
+                if (!server.progid.empty())
+                {
+                    redirection.progid_offset = sizeof(redirection);
+                    redirection.progid_length = byte_length(server.progid);
+                    section.append_string(server.progid);
+                }
+                const auto data_length = checked_u32(section.size() - data_offset);
+                section.align(4);
+                redirection.module_offset = checked_u32(section.append_string(server.file));
+                section.write(data_offset, redirection);
+
+                guid_section_entry entry{};
+                entry.guid = server.clsid;
+                entry.offset = data_offset;
+                entry.length = data_length;
+                entry.assembly_roster_index = servers[index].roster_index;
+                section.write(entries_offset + index * sizeof(entry), entry);
+            }
+
+            guid_section_header header{};
+            header.magic = guid_section_magic;
+            header.header_size = sizeof(header);
+            header.format_version = 1;
+            header.data_format_version = 1;
+            header.element_count = checked_u32(servers.size());
+            header.element_list_offset = checked_u32(entries_offset);
+            section.write(header_offset, header);
+            return section.release();
+        }
+
         std::vector<std::byte> build_blob(const std::vector<resolved_assembly>& assemblies, const std::u16string_view application_directory,
                                           const case_table& casing)
         {
             auto assembly_section = build_assembly_section(assemblies, application_directory);
             auto dll_section = build_dll_section(assemblies, casing);
             auto window_class_section = build_window_class_section(assemblies, casing);
+            auto com_server_section = build_com_server_section(assemblies);
 
             byte_buffer result{};
             const auto header_offset = result.append<activation_context_data>();
             const auto roster_header_offset = result.append<assembly_roster_header>();
             const auto roster_entries_offset = result.append_array<assembly_roster_entry>(assemblies.size() + 1);
             const auto toc_header_offset = result.append<activation_context_toc_header>();
-            const auto toc_entry_count = 1u + (dll_section.empty() ? 0u : 1u) + (window_class_section.empty() ? 0u : 1u);
+            const auto toc_entry_count =
+                1u + (dll_section.empty() ? 0u : 1u) + (window_class_section.empty() ? 0u : 1u) + (com_server_section.empty() ? 0u : 1u);
             const auto toc_entries_offset = result.append_array<activation_context_toc_entry>(toc_entry_count);
             result.align(4);
 
@@ -1814,6 +2103,8 @@ namespace sogen::sxs
             result.append(dll_section);
             const auto window_class_section_offset = result.size();
             result.append(window_class_section);
+            const auto com_server_section_offset = result.size();
+            result.append(com_server_section);
 
             assembly_roster_entry invalid_roster_entry{};
             invalid_roster_entry.flags = roster_entry_invalid;
@@ -1846,19 +2137,20 @@ namespace sogen::sxs
                                                                           .length = checked_u32(assembly_section.data.size()),
                                                                           .format = activation_context_section_format_string_table});
             size_t next_toc_entry = 1;
-            const auto write_toc_entry = [&](const uint32_t id, const size_t offset, const std::vector<std::byte>& section) {
+            const auto write_toc_entry = [&](const uint32_t id, const size_t offset, const std::vector<std::byte>& section,
+                                             const uint32_t format = activation_context_section_format_string_table) {
                 if (section.empty())
                 {
                     return;
                 }
                 result.write(toc_entries_offset + next_toc_entry++ * sizeof(activation_context_toc_entry),
-                             activation_context_toc_entry{.id = id,
-                                                          .offset = checked_u32(offset),
-                                                          .length = checked_u32(section.size()),
-                                                          .format = activation_context_section_format_string_table});
+                             activation_context_toc_entry{
+                                 .id = id, .offset = checked_u32(offset), .length = checked_u32(section.size()), .format = format});
             };
             write_toc_entry(activation_context_section_dll_redirection, dll_section_offset, dll_section);
             write_toc_entry(activation_context_section_window_class_redirection, window_class_section_offset, window_class_section);
+            write_toc_entry(activation_context_section_com_server_redirection, com_server_section_offset, com_server_section,
+                            activation_context_section_format_guid_table);
             activation_context_data header{};
             header.magic = activation_context_magic;
             header.header_size = sizeof(header);
@@ -1894,6 +2186,7 @@ namespace sogen::sxs
             }
             root.files = std::move(manifest.files);
             root.window_classes = std::move(manifest.window_classes);
+            root.com_servers = std::move(manifest.com_servers);
             root.flags = assembly_information_root | assembly_information_private;
 
             std::vector<resolved_assembly> assemblies{};
