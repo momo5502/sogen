@@ -480,6 +480,7 @@ namespace sogen
                                             uint32_t state_change_type, uint64_t extended_information, uint64_t extended_information_length,
                                             uint64_t reserved);
         NTSTATUS handle_NtResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
+        NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
         NTSTATUS handle_NtContinue(const syscall_context& c, uint64_t thread_context, BOOLEAN raise_alert);
         NTSTATUS handle_NtContinueEx(const syscall_context& c, uint64_t thread_context, uint64_t continue_argument);
         NTSTATUS handle_NtGetNextThread(const syscall_context& c, handle process_handle, handle thread_handle,
@@ -2125,6 +2126,7 @@ namespace sogen
         add_handler(NtAlertThreadByThreadIdEx);
         add_handler(NtAlertThreadByThreadId);
         add_handler(NtAlertThread);
+        add_handler(NtAlertResumeThread);
         add_handler(NtReadFile);
         add_handler(NtSetInformationFile);
         add_handler(NtUserRegisterWindowMessage);

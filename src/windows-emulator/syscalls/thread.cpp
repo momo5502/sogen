@@ -1134,9 +1134,26 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        // KeAlertThread in user mode: a thread in an alertable wait has it ended with STATUS_ALERTED at once (KiSignalThread);
-        // any other, a suspended one included, keeps the alert for its next alertable wait, NtTestAlert or NtContinue's
-        // test-alert (emulator_thread::user_alerted), and an alert already pending stays as it is.
+        static void alert_thread(const syscall_context& c, emulator_thread& thread, bool& alerted)
+        {
+            if (alerted)
+            {
+                return;
+            }
+
+            // A wait already ended by an object, timeout, or APC must finish before the new alert.
+            if (thread.is_in_alertable_wait() && !thread.user_apc_ended_wait && !thread.is_thread_ready(c.win_emu))
+            {
+                thread.end_wait_with_alert();
+            }
+            else
+            {
+                alerted = true;
+            }
+
+            c.win_emu.wake_idle_vcpu();
+        }
+
         NTSTATUS handle_NtAlertThread(const syscall_context& c, const handle thread_handle)
         {
             auto* thread = thread_handle == CURRENT_THREAD ? c.vcpu.active_thread : c.proc.threads.get(thread_handle);
@@ -1145,24 +1162,7 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
-            if (thread->user_alerted)
-            {
-                return STATUS_SUCCESS;
-            }
-
-            // The scheduler looks at a wait only when it passes it. A wait that its object's signal, its timeout or a user APC
-            // queued meanwhile (KiSignalThreadForApc) ended before the alert has ended on Windows, so it ends that way here
-            // first (as NtPulseEvent wakes its waiters), and the alert stays pending.
-            if (thread->is_in_alertable_wait() && !thread->user_apc_ended_wait && !thread->is_thread_ready(c.win_emu))
-            {
-                thread->end_wait_with_alert();
-            }
-            else
-            {
-                thread->user_alerted = true;
-            }
-
-            c.win_emu.wake_idle_vcpu();
+            alert_thread(c, *thread, thread->user_alerted);
             return STATUS_SUCCESS;
         }
 
@@ -1283,11 +1283,16 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtResumeThread(const syscall_context& c, const handle thread_handle,
-                                       const emulator_object<ULONG> previous_suspend_count)
+        static NTSTATUS resume_thread(const syscall_context& c, const handle thread_handle,
+                                      const emulator_object<ULONG> previous_suspend_count, const bool alert)
         {
             if (auto* managed = c.proc.managed_threads.get(thread_handle))
             {
+                if (alert)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+
                 auto* manager = c.win_emu.processes();
                 if (!manager)
                 {
@@ -1322,6 +1327,11 @@ namespace sogen
                 previous_suspend_count.write(old_count);
             }
 
+            if (alert)
+            {
+                alert_thread(c, *thread, thread->kernel_alerted);
+            }
+
             if (old_count > 0)
             {
                 thread->suspended -= 1;
@@ -1333,6 +1343,18 @@ namespace sogen
             }
 
             return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtResumeThread(const syscall_context& c, const handle thread_handle,
+                                       const emulator_object<ULONG> previous_suspend_count)
+        {
+            return resume_thread(c, thread_handle, previous_suspend_count, false);
+        }
+
+        NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, const handle thread_handle,
+                                            const emulator_object<ULONG> previous_suspend_count)
+        {
+            return resume_thread(c, thread_handle, previous_suspend_count, true);
         }
 
         NTSTATUS handle_NtCreateThreadStateChange(const syscall_context& c, const emulator_object<handle> state_change_handle,

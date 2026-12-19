@@ -9,6 +9,8 @@ namespace sogen::syscalls
     NTSTATUS handle_NtReleaseMutant(const syscall_context& c, handle mutant_handle, emulator_object<LONG> previous_count);
     NTSTATUS handle_NtSuspendThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
     NTSTATUS handle_NtResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
+    NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
+    NTSTATUS handle_NtTestAlert(const syscall_context& c);
     NTSTATUS handle_NtClose(const syscall_context& c, handle h);
     NTSTATUS handle_NtAlertThread(const syscall_context& c, handle thread_handle);
     NTSTATUS handle_NtQueueApcThread(const syscall_context& c, handle thread_handle, uint64_t apc_routine, uint64_t apc_argument1,
@@ -671,5 +673,58 @@ namespace sogen::test
         EXPECT_TRUE(this->check(a));
         EXPECT_EQ(this->wait_status(STATUS_ALERTED), a.pending_status);
         EXPECT_TRUE(this->event_of(e).waiters.empty());
+    }
+
+    TEST_F(ObjectWaitListTest, AlertResumeEndsAnAlertableWaitWithAKernelAlert)
+    {
+        const auto e = this->store_event(SynchronizationEvent);
+        auto& a = this->add_thread(11);
+        this->wait(a, {e}, true, true);
+        ASSERT_EQ(STATUS_SUCCESS, this->suspend(a));
+
+        EXPECT_EQ(STATUS_SUCCESS, this->call([&](const syscall_context& c) {
+            return syscalls::handle_NtAlertResumeThread(c, this->handle_of(a), {this->emu->memory});
+        }));
+        EXPECT_EQ(0u, a.suspended);
+        EXPECT_FALSE(a.user_alerted);
+        EXPECT_FALSE(this->parked(a));
+        EXPECT_TRUE(this->check(a));
+        EXPECT_EQ(this->wait_status(STATUS_ALERTED), a.pending_status);
+        EXPECT_TRUE(this->event_of(e).waiters.empty());
+    }
+
+    TEST_F(ObjectWaitListTest, AlertResumeDoesNotSetAUserModeTestAlert)
+    {
+        EXPECT_EQ(STATUS_SUCCESS, this->call([&](const syscall_context& c) {
+            return syscalls::handle_NtAlertResumeThread(c, CURRENT_THREAD, {this->emu->memory});
+        }));
+        EXPECT_EQ(STATUS_SUCCESS, this->call([](const syscall_context& c) { return syscalls::handle_NtTestAlert(c); }));
+    }
+
+    TEST_F(ObjectWaitListTest, AlertResumeLeavesAnAlertPendingWhenAUserApcAlreadyEndedTheWait)
+    {
+        const auto e = this->store_event(SynchronizationEvent);
+        auto& a = this->add_thread(11);
+        this->wait(a, {e}, true, true);
+        ASSERT_EQ(STATUS_SUCCESS, this->call([&](const syscall_context& c) {
+            return syscalls::handle_NtQueueApcThread(c, this->handle_of(a), 0x10000, 0, 0, 0);
+        }));
+        ASSERT_EQ(STATUS_SUCCESS, this->suspend(a));
+        ASSERT_EQ(STATUS_SUCCESS, this->call([&](const syscall_context& c) {
+            return syscalls::handle_NtAlertResumeThread(c, this->handle_of(a), {this->emu->memory});
+        }));
+
+        EXPECT_FALSE(this->parked(a));
+        this->check(a);
+        EXPECT_FALSE(a.pending_status.has_value());
+        EXPECT_TRUE(a.kernel_alerted);
+    }
+
+    TEST_F(ObjectWaitListTest, AlertResumeRejectsManagedThreadsInsteadOfResumingWithoutAnAlert)
+    {
+        const auto target = this->emu->process.managed_threads.store(managed_process_thread{});
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, this->call([&](const syscall_context& c) {
+            return syscalls::handle_NtAlertResumeThread(c, target, {this->emu->memory});
+        }));
     }
 }
