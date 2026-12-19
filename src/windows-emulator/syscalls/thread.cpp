@@ -1288,6 +1288,11 @@ namespace sogen
         {
             if (auto* managed = c.proc.managed_threads.get(thread_handle))
             {
+                if (alert)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+
                 auto* manager = c.win_emu.processes();
                 if (!manager)
                 {

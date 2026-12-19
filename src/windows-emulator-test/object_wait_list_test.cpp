@@ -719,4 +719,12 @@ namespace sogen::test
         EXPECT_FALSE(a.pending_status.has_value());
         EXPECT_TRUE(a.kernel_alerted);
     }
+
+    TEST_F(ObjectWaitListTest, AlertResumeRejectsManagedThreadsInsteadOfResumingWithoutAnAlert)
+    {
+        const auto target = this->emu->process.managed_threads.store(managed_process_thread{});
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, this->call([&](const syscall_context& c) {
+            return syscalls::handle_NtAlertResumeThread(c, target, {this->emu->memory});
+        }));
+    }
 }
