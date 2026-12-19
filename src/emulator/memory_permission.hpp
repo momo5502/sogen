@@ -14,7 +14,9 @@ namespace sogen
         read_exec = read | exec,
         write_exec = write | exec,
         all = read | write | exec,
-        guard = 1 << 3
+        guard = 1 << 3,
+        no_cache = 1 << 4,
+        write_combine = 1 << 5,
     };
 
     /*****************************************************************************

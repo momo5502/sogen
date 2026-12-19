@@ -25,8 +25,24 @@ namespace sogen
 
     inline std::optional<nt_memory_permission> try_map_nt_to_emulator_protection(uint32_t nt_protection)
     {
-        memory_permission_ext ext = memory_permission_ext::none;
-        // TODO: Check for invalid combinations
+        constexpr uint32_t cache_mask = PAGE_NOCACHE | PAGE_WRITECOMBINE;
+        constexpr uint32_t execute_mask = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        const auto cache = nt_protection & cache_mask;
+        if (cache != 0 && (cache == cache_mask || (nt_protection & (PAGE_GUARD | PAGE_NOACCESS)) != 0 ||
+                           (cache == PAGE_WRITECOMBINE && (nt_protection & execute_mask) != 0)))
+        {
+            return std::nullopt;
+        }
+
+        auto ext = memory_permission_ext::none;
+        if (cache == PAGE_NOCACHE)
+        {
+            ext = memory_permission_ext::no_cache;
+        }
+        else if (cache == PAGE_WRITECOMBINE)
+        {
+            ext = memory_permission_ext::write_combine;
+        }
         if (nt_protection & PAGE_GUARD)
         {
             // Unset the guard flag so the following switch statement will still work
@@ -34,9 +50,9 @@ namespace sogen
             ext = memory_permission_ext::guard;
         }
 
-        // Remove the highest nibble since we are not currently handling those memory protection constants
+        // The high protection bits are not currently modeled.
         // https://github.com/winsiderss/phnt/blob/master/ntmmapi.h#L26
-        nt_protection &= ~0xF0000000;
+        nt_protection &= ~(0xF0000000 | cache_mask);
 
         memory_permission common = memory_permission::none;
         switch (nt_protection)
@@ -115,8 +131,20 @@ namespace sogen
 
     inline uint32_t map_emulator_to_nt_protection(const nt_memory_permission permission)
     {
-        const auto protection = map_emulator_to_nt_protection(permission.common);
-        return permission.is_guarded() ? protection | PAGE_GUARD : protection;
+        auto protection = map_emulator_to_nt_protection(permission.common);
+        if (permission.is_guarded())
+        {
+            protection |= PAGE_GUARD;
+        }
+        if ((permission.extended & memory_permission_ext::no_cache) != memory_permission_ext::none)
+        {
+            protection |= PAGE_NOCACHE;
+        }
+        if ((permission.extended & memory_permission_ext::write_combine) != memory_permission_ext::none)
+        {
+            protection |= PAGE_WRITECOMBINE;
+        }
+        return protection;
     }
 
 } // namespace sogen
