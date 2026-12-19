@@ -95,6 +95,32 @@ For iOS, configure with `cmake --preset=ios-simulator-arm64` (Simulator) or `cma
 Only building and linking is covered: FEXCore has no executable-memory mechanism for iOS devices, so
 the backend cannot run JIT code on a device.
 
+### Hardware TSO on Apple Silicon
+
+The in-process `--backend fex` can use hardware x86 memory ordering on macOS 26.5 or later.
+Create an explicit App ID with the **Cross-architecture Compatibility Framework** capability
+(`com.apple.developer.cross-architecture-support`) and a macOS development provisioning profile
+for that ID, your signing identity, and your Mac. Ad-hoc signing cannot grant this entitlement.
+
+```sh
+cmake --preset=release \
+  -DSOGEN_ANALYZER_PROVISIONING_PROFILE=/path/to/analyzer.provisionprofile \
+  -DSOGEN_ANALYZER_APPLICATION_ID=TEAMID.com.example.sogen.analyzer \
+  -DSOGEN_MACOS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)"
+cmake --build --preset=release --target analyzer
+build/release/artifacts/analyzer.app/Contents/MacOS/analyzer \
+  --backend fex -e /path/to/emulation-root /path/to/program.exe
+```
+
+Run the development bundle from the build tree. Single-vCPU in-process FEX automatically uses
+hardware TSO when macOS allows it, and otherwise uses software ordering. [`--backend hvf`](hvf-backend.md)
+has its own TSO path.
+
+To provision Sogen's `sandbox` executable, use `SOGEN_SANDBOX_PROVISIONING_PROFILE` and
+`SOGEN_SANDBOX_APPLICATION_ID` with its own App ID and profile, and build the `sandbox` target.
+Its executable is `build/release/artifacts/sandbox.app/Contents/MacOS/sandbox`. The entitlement
+does not enable Apple's App Sandbox or change FEX's guest isolation.
+
 ## Known limitations
 
 - **A read-modify-write to a `PAGE_NOACCESS` page is reported to the guest as a read.** Faults are

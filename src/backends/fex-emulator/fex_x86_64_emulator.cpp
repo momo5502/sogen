@@ -54,10 +54,15 @@
 #endif
 
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
 #include <mach/arm/thread_status.h>
 #include <libkern/OSCacheControl.h>
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include <dlfcn.h>
 #endif
 
 #include <atomic>
@@ -65,6 +70,7 @@
 #include <bit>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
@@ -111,7 +117,6 @@
 #if SOGEN_FEX_HYPERVISOR
 #include <hvf_arm64_emulator.hpp>
 
-#include <dlfcn.h>
 #include <mach-o/loader.h>
 #endif
 
@@ -665,6 +670,19 @@ namespace sogen::fex
                 }
             });
         }
+
+#if TARGET_OS_OSX
+        using set_thread_tso_fn = kern_return_t (*)(uint32_t);
+
+        set_thread_tso_fn find_thread_tso()
+        {
+            if (__builtin_available(macOS 26.5, *))
+            {
+                return reinterpret_cast<set_thread_tso_fn>(::dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat"));
+            }
+            return nullptr;
+        }
+#endif
 
         constexpr size_t pages_per_host_page_apple = host_page_size_apple / page_size;
         constexpr uint64_t no_generation_apple = ~uint64_t{0};
@@ -2151,6 +2169,13 @@ namespace sogen::fex
             if (!this->hypervisor_)
             {
                 report_missing_watchpoints_once();
+                // FEX's ordering setting applies to the whole context, not to an individual vCPU.
+#if TARGET_OS_OSX
+                if (vcpu_count == 1)
+                {
+                    this->set_thread_tso_ = find_thread_tso();
+                }
+#endif
             }
 #endif
             try
@@ -6157,6 +6182,37 @@ namespace sogen::fex
             return true;
         }
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+        bool enable_thread_tso()
+        {
+            if (!this->set_thread_tso_)
+            {
+                return false;
+            }
+
+            if (this->set_thread_tso_(1) != KERN_SUCCESS)
+            {
+                this->set_thread_tso_ = nullptr;
+                if (this->hardware_tso_codegen_)
+                {
+                    // This host thread must not execute blocks compiled while TSO was active.
+                    const auto invalidation = this->lock_code_invalidation();
+                    this->context_->SetHardwareTSOSupport(false);
+                    this->clear_code_cache();
+                    this->hardware_tso_codegen_ = false;
+                }
+                return false;
+            }
+
+            if (!this->hardware_tso_codegen_)
+            {
+                this->context_->SetHardwareTSOSupport(true);
+                this->hardware_tso_codegen_ = true;
+            }
+            return true;
+        }
+#endif
+
         void run(fex_vcpu& vcpu, size_t count)
         {
             if (count != 0)
@@ -6179,6 +6235,16 @@ namespace sogen::fex
                 vcpu.start_in_vm();
                 return;
             }
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+            const auto disable_thread_tso = this->enable_thread_tso() ? this->set_thread_tso_ : nullptr;
+            const auto leave_thread_tso = utils::finally([disable_thread_tso] {
+                if (disable_thread_tso)
+                {
+                    disable_thread_tso(0);
+                }
+            });
 #endif
 
             const auto signal_stack = vcpu.use_signal_stack();
@@ -6466,6 +6532,10 @@ namespace sogen::fex
 
         fextl::unique_ptr<FEXCore::Context::Context> context_{};
         std::vector<std::unique_ptr<fex_vcpu>> vcpus_;
+#if defined(__APPLE__) && TARGET_OS_OSX
+        set_thread_tso_fn set_thread_tso_ = nullptr;
+        bool hardware_tso_codegen_ = false;
+#endif
 
         std::unique_ptr<fex_syscall_handler> syscall_handler_{};
         // Does no fault handling; the plain base only carries the dispatcher config
