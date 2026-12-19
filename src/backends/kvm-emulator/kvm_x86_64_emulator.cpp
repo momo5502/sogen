@@ -15,25 +15,58 @@
 #include <cpuid.h>
 #include <immintrin.h>
 
+#include <capstone/capstone.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cerrno>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
+#include <utils/finally.hpp>
 #include <utils/object.hpp>
+
+extern "C"
+{
+    extern const uint8_t sogen_kvm_coverage_handler_start[];
+    extern const uint8_t sogen_kvm_coverage_breakpoint_handler[];
+    extern const uint8_t sogen_kvm_coverage_debug_handler[];
+    extern const uint8_t sogen_kvm_coverage_state_pointer[];
+    extern const uint8_t sogen_kvm_coverage_table_pointer[];
+    extern const uint8_t sogen_kvm_coverage_discovered_bitmap_pointer[];
+    extern const uint8_t sogen_kvm_coverage_range_start[];
+    extern const uint8_t sogen_kvm_coverage_range_end[];
+    extern const uint8_t sogen_kvm_coverage_breakpoint_fallback[];
+    extern const uint8_t sogen_kvm_coverage_debug_fallback[];
+    extern const uint8_t sogen_kvm_coverage_fast_ret32_load[];
+    extern const uint8_t sogen_kvm_coverage_fast_ret64_load[];
+    extern const uint8_t sogen_kvm_coverage_restore_label[];
+    extern const uint8_t sogen_kvm_coverage_handler_end[];
+    extern const uint8_t sogen_kvm_static_coverage_handler_start[];
+    extern const uint8_t sogen_kvm_static_coverage_breakpoint_handler[];
+    extern const uint8_t sogen_kvm_static_coverage_state_pointer[];
+    extern const uint8_t sogen_kvm_static_coverage_table_pointer[];
+    extern const uint8_t sogen_kvm_static_coverage_table_mask[];
+    extern const uint8_t sogen_kvm_static_coverage_breakpoint_fallback[];
+    extern const uint8_t sogen_kvm_static_coverage_handler_end[];
+}
 
 #ifndef MSR_LSTAR
 #define MSR_LSTAR 0xC0000082
@@ -71,6 +104,149 @@ namespace sogen::kvm
         constexpr uintptr_t cache_line_size = 64;
         constexpr uint64_t guest_physical_page_base = 0x0000000100000000ull;
         constexpr uint64_t internal_virtual_memory_base = 0xFFFF800000000000ull;
+
+        enum class coverage_patch_kind : uint8_t
+        {
+            none = 0,
+            block = 1,
+            transition = 2,
+            block_transition = 3,
+            one_shot_transition = 4,
+            block_one_shot_transition = 5,
+            frontier = 6,
+        };
+
+        constexpr uint64_t coverage_ring_size = 0x100000;
+        constexpr uint64_t coverage_table_offset = coverage_ring_size;
+        constexpr uint64_t coverage_table_entries = 524288;
+        constexpr uint64_t coverage_table_entry_size = 32;
+        constexpr uint64_t coverage_discovered_bitmap_offset = coverage_table_offset + coverage_table_entries * coverage_table_entry_size;
+        constexpr uint64_t coverage_discovered_bitmap_size = 0x20000;
+        constexpr uint64_t coverage_discovered_bitmap_bits = coverage_discovered_bitmap_size * 8;
+        constexpr uint64_t coverage_state_size = coverage_discovered_bitmap_offset + coverage_discovered_bitmap_size;
+        constexpr uint64_t coverage_record_capacity = (coverage_ring_size - 32) / 16;
+        static_assert(coverage_record_capacity == 65534);
+        static_assert(coverage_discovered_bitmap_bits == (uint64_t{1} << 20));
+        constexpr uint64_t coverage_target_address_mask = 0x0000FFFFFFFFFFFFull;
+        constexpr uint64_t coverage_target_sign_bit = 1ull << 47;
+        constexpr uint64_t retired_coverage_table_address = UINT64_MAX;
+        constexpr uint16_t coverage_saturation_selector = 0xFFFFu;
+        constexpr size_t max_coverage_block_bytes = 256;
+
+        struct guest_coverage_record
+        {
+            uint64_t address{};
+            uint64_t encoded_target{};
+        };
+
+        static_assert(sizeof(guest_coverage_record) == 16);
+
+        struct guest_coverage_table_entry
+        {
+            uint64_t address{};
+            std::byte original{};
+            coverage_patch_kind kind{};
+            uint8_t transition_register{0xFF};
+            uint8_t reserved0{};
+            uint16_t same_target_hits{};
+            uint16_t total_hits{};
+            uint64_t transition_imm{};
+            uint64_t last_target{UINT64_MAX};
+        };
+
+        static_assert(offsetof(guest_coverage_table_entry, transition_register) == 10);
+        static_assert(offsetof(guest_coverage_table_entry, same_target_hits) == 12);
+        static_assert(offsetof(guest_coverage_table_entry, total_hits) == 14);
+        static_assert(offsetof(guest_coverage_table_entry, transition_imm) == 16);
+        static_assert(offsetof(guest_coverage_table_entry, last_target) == 24);
+        static_assert(sizeof(guest_coverage_table_entry) == coverage_table_entry_size);
+
+        struct coverage_patch
+        {
+            std::byte original{};
+            coverage_patch_kind kind{coverage_patch_kind::none};
+            uint16_t code_selector{0x33};
+        };
+
+        struct coverage_block_info
+        {
+            size_t size{};
+            uint16_t code_selector{0x33};
+            bool fired{};
+            std::optional<uint64_t> dynamic_transition{};
+            bool dynamic_transition_is_return{};
+        };
+
+        struct execution_coverage_hook_entry
+        {
+            uint64_t address{};
+            uint64_t size{};
+            execution_coverage_callback callback{};
+        };
+
+        constexpr uint64_t static_coverage_state_size = 0x100000;
+        constexpr uint64_t static_coverage_record_capacity = (static_coverage_state_size - 16) / sizeof(uint64_t);
+        static_assert(static_coverage_record_capacity == 131070);
+
+        struct static_coverage_table_entry
+        {
+            uint64_t address{};
+            std::byte original{};
+            uint8_t active{};
+            std::array<uint8_t, 6> reserved{};
+        };
+
+        static_assert(sizeof(static_coverage_table_entry) == 16);
+        static_assert(offsetof(static_coverage_table_entry, original) == 8);
+        static_assert(offsetof(static_coverage_table_entry, active) == 9);
+
+        struct static_coverage_block
+        {
+            uint64_t address{};
+            uint32_t table_slot{};
+            std::byte original{};
+            bool fired{};
+            bool detached{};
+        };
+
+        struct execution_hook_patch
+        {
+            std::byte original{};
+            bool planted{};
+        };
+
+        bool instruction_has_group(const cs_insn& instruction, const uint8_t group)
+        {
+            if (instruction.detail == nullptr)
+            {
+                return false;
+            }
+            for (uint8_t i = 0; i < instruction.detail->groups_count; ++i)
+            {
+                if (instruction.detail->groups[i] == group)
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+
+        constexpr bool coverage_kind_has_block(const coverage_patch_kind kind)
+        {
+            return kind == coverage_patch_kind::block || kind == coverage_patch_kind::block_transition ||
+                   kind == coverage_patch_kind::block_one_shot_transition;
+        }
+
+        constexpr bool coverage_kind_has_transition(const coverage_patch_kind kind)
+        {
+            return kind == coverage_patch_kind::transition || kind == coverage_patch_kind::one_shot_transition ||
+                   kind == coverage_patch_kind::block_transition || kind == coverage_patch_kind::block_one_shot_transition;
+        }
+
+        constexpr bool coverage_kind_is_one_shot_transition(const coverage_patch_kind kind)
+        {
+            return kind == coverage_patch_kind::one_shot_transition || kind == coverage_patch_kind::block_one_shot_transition;
+        }
 
         // clflushopt is unordered, so consecutive evictions pipeline instead of serializing like clflush does
         // on every line; for the bulk flushes the GPU bridge issues before each submit that is a meaningful
@@ -134,6 +310,30 @@ namespace sogen::kvm
         constexpr uint16_t task_state_selector = 0x38;
         constexpr uint16_t tss_descriptor_limit = 0x67;
         constexpr uint8_t exception_ist_index = 1;
+        constexpr uint8_t coverage_ist_index = 2;
+
+        constexpr bool is_compat_code_selector(const uint16_t selector)
+        {
+            return selector != kernel_code_selector && (selector | 3u) != 0x33;
+        }
+
+        kvm_segment make_kernel_code_segment()
+        {
+            kvm_segment segment{};
+            segment.base = 0;
+            segment.limit = 0xFFFFFFFF;
+            segment.selector = kernel_code_selector;
+            segment.type = 0xB;
+            segment.present = 1;
+            segment.dpl = 0;
+            segment.db = 0;
+            segment.s = 1;
+            segment.l = 1;
+            segment.g = 1;
+            segment.avl = 0;
+            segment.unusable = 0;
+            return segment;
+        }
 
         bool exception_has_error_code(const uint32_t vector)
         {
@@ -233,6 +433,7 @@ namespace sogen::kvm
             const int signal_number = SIGRTMIN;
 
             struct sigaction action{};
+
             action.sa_handler = vcpu_kick_handler;
             sigemptyset(&action.sa_mask);
             action.sa_flags = 0;
@@ -326,6 +527,10 @@ namespace sogen::kvm
             auto* raw_memory = static_cast<uint8_t*>(::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
             if (raw_memory == MAP_FAILED)
             {
+                if (errno == ENOMEM)
+                {
+                    throw std::bad_alloc();
+                }
                 throw_errno("mmap");
             }
 
@@ -340,6 +545,8 @@ namespace sogen::kvm
             table,
             fp,
             fp_control,
+            fp_metadata,
+            constant_zero,
             xmm_control,
             reg128,
         };
@@ -370,6 +577,8 @@ namespace sogen::kvm
             es,
             fs,
             gs,
+            ldtr,
+            tr,
             gdtr,
             idtr,
             cr0,
@@ -432,10 +641,32 @@ namespace sogen::kvm
                 utils::reset_object_with_delayed_destruction(this->memory_write_hooks_);
                 utils::reset_object_with_delayed_destruction(this->memory_read_hooks_);
                 utils::reset_object_with_delayed_destruction(this->memory_execution_hooks_);
+                utils::reset_object_with_delayed_destruction(this->execution_coverage_hooks_);
                 utils::reset_object_with_delayed_destruction(this->memory_violation_hooks_);
                 utils::reset_object_with_delayed_destruction(this->interrupt_hooks_);
                 utils::reset_object_with_delayed_destruction(this->basic_block_hooks_);
                 utils::reset_object_with_delayed_destruction(this->instruction_hooks_);
+
+                if (this->cs_insn_ != nullptr)
+                {
+                    cs_free(this->cs_insn_, 1);
+                    this->cs_insn_ = nullptr;
+                }
+                if (this->cs_handle_64_ != 0)
+                {
+                    cs_close(&this->cs_handle_64_);
+                }
+                if (this->cs_handle_32_ != 0)
+                {
+                    cs_close(&this->cs_handle_32_);
+                }
+
+#if defined(KVM_CAP_DIRTY_LOG_RING) && defined(KVM_RESET_DIRTY_RINGS)
+                if (this->dirty_ring_ != nullptr)
+                {
+                    ::munmap(this->dirty_ring_, this->dirty_ring_size_ * sizeof(kvm_dirty_gfn));
+                }
+#endif
 
                 if (this->run_ != nullptr)
                 {
@@ -472,6 +703,41 @@ namespace sogen::kvm
                 this->vcpu_thread_.store(pthread_self(), std::memory_order_release);
                 this->run_->immediate_exit = 0;
 
+                const auto finish_run = utils::finally([this] {
+                    this->settle_internal_trampolines_on_stop();
+                    if (this->pending_execution_hook_rearm_)
+                    {
+                        const auto rearm_address = *this->pending_execution_hook_rearm_;
+                        const bool had_tf = this->pending_execution_hook_rearm_had_tf_;
+                        if (!had_tf)
+                        {
+                            auto regs = this->get_regs();
+                            if ((regs.rflags & (uint64_t{1} << 8)) != 0)
+                            {
+                                regs.rflags &= ~(uint64_t{1} << 8);
+                                this->set_regs(regs);
+                            }
+                        }
+                        if (this->read_instruction_pointer() != rearm_address)
+                        {
+                            this->pending_execution_hook_rearm_.reset();
+                            this->pending_execution_hook_rearm_had_tf_ = false;
+                            if (this->execution_hook_patches_.contains(rearm_address))
+                            {
+                                this->plant_execution_hook_patch(rearm_address);
+                            }
+                        }
+                    }
+                    if (this->execution_coverage_hooks_.empty())
+                    {
+                        return;
+                    }
+                    if (!this->is_inside_coverage_handler(this->read_instruction_pointer()))
+                    {
+                        this->collect_execution_coverage();
+                    }
+                });
+
                 // The access of a KVM_EXIT_MMIO is only carried out by the next KVM_RUN, on whatever register state the
                 // vCPU holds then. Returning before that would hand the access to the next thread scheduled on this vCPU,
                 // so a stop waits for one more KVM_RUN: stop sets immediate_exit, and KVM completes pending MMIO before it
@@ -480,7 +746,27 @@ namespace sogen::kvm
                 while (!this->stop_requested_ || mmio_completion_pending)
                 {
                     const auto step_rip = this->read_instruction_pointer();
-                    if (this->handle_pre_run_instruction())
+                    if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ != step_rip &&
+                        step_rip != this->iretq_trampoline_)
+                    {
+                        this->pending_execution_hook_rearm_.reset();
+                        this->pending_execution_hook_rearm_had_tf_ = false;
+                    }
+                    this->ensure_execution_hook_patches_planted();
+
+                    if (!this->static_coverage_active_ && !this->execution_coverage_hooks_.empty() &&
+                        this->should_discover_coverage_block(step_rip) && !this->coverage_blocks_.contains(step_rip))
+                    {
+                        this->discover_reachable_coverage_blocks(step_rip, this->code_selector());
+                    }
+
+                    const bool is_guest_coverage_patch =
+                        this->coverage_patches_.contains(step_rip) || this->has_active_static_coverage_patch(step_rip);
+                    const bool is_execution_hook_patch = this->is_execution_hook_planted(step_rip);
+                    const bool is_execution_hook_rearm =
+                        this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == step_rip;
+                    if (!is_guest_coverage_patch && !is_execution_hook_patch && !is_execution_hook_rearm &&
+                        this->handle_pre_run_instruction())
                     {
                         this->run_memory_execution_hooks(step_rip);
                         if (single_step)
@@ -491,15 +777,54 @@ namespace sogen::kvm
                         continue;
                     }
 
+                    if (!single_step && is_execution_hook_rearm)
+                    {
+                        auto regs = this->get_regs();
+                        regs.rflags |= (uint64_t{1} << 8);
+                        this->set_regs(regs);
+                    }
+
+                    if (!single_step && this->compat_entry_pending_)
+                    {
+                        this->compat_entry_pending_ = false;
+                        this->prepare_compat_entry_trampoline();
+                    }
+
                     this->refresh_mmio_pages();
                     this->flush_dirty_mappings();
+                    const bool flushing_tlb = this->tlb_flush_needed_;
+                    if (flushing_tlb)
+                    {
+                        this->tlb_flush_needed_ = false;
+                        this->flush_translation_cache();
+                    }
                     this->flush_register_cache();
 
-                    this->run_active_ = true;
+                    this->kick_sent_.store(false, std::memory_order_release);
+                    this->run_active_.store(true, std::memory_order_seq_cst);
+                    if (this->stop_requested_.load(std::memory_order_seq_cst))
+                    {
+                        this->run_->immediate_exit = 1;
+                    }
+                    this->vcpu_events_may_be_dirty_ = true;
                     const auto rc = ::ioctl(this->vcpu_fd_.get(), KVM_RUN, 0);
-                    this->run_active_ = false;
+                    this->run_active_.store(false, std::memory_order_release);
                     mmio_completion_pending = false;
-                    this->invalidate_register_cache();
+                    this->dirty_ring_harvested_ = false;
+                    this->invalidate_register_cache(rc == 0);
+
+                    if (rc < 0 && flushing_tlb)
+                    {
+                        this->tlb_flush_needed_ = true;
+                    }
+
+                    if (rc == 0 && !this->execution_coverage_hooks_.empty())
+                    {
+                        if (!this->is_inside_coverage_handler(this->read_instruction_pointer()))
+                        {
+                            this->collect_execution_coverage();
+                        }
+                    }
 
                     if (rc < 0)
                     {
@@ -522,6 +847,9 @@ namespace sogen::kvm
                         const auto rip = this->read_instruction_pointer();
                         if (this->syscall_hook_ && rip == (this->syscall_hook_page_ + 1))
                         {
+                            // A completed SYSCALL->HLT transition leaves no pending/injected exception
+                            // or interrupt shadow in KVM vcpu_events.
+                            this->vcpu_events_may_be_dirty_ = false;
                             if (const auto executed_rip = this->handle_syscall_halt())
                             {
                                 if (single_step)
@@ -584,6 +912,12 @@ namespace sogen::kvm
                         }
 
                         continue;
+#if defined(KVM_EXIT_DIRTY_RING_FULL)
+                    case KVM_EXIT_DIRTY_RING_FULL:
+                        this->dirty_ring_harvested_ = false;
+                        this->ensure_dirty_ring_harvested();
+                        continue;
+#endif
                     case KVM_EXIT_SHUTDOWN:
                         throw std::runtime_error("KVM guest triple-faulted (SHUTDOWN) at " +
                                                  std::to_string(this->read_instruction_pointer()));
@@ -599,7 +933,7 @@ namespace sogen::kvm
 
             void stop() override
             {
-                this->stop_requested_ = true;
+                this->stop_requested_.store(true, std::memory_order_seq_cst);
 
                 if (this->run_ != nullptr)
                 {
@@ -608,10 +942,10 @@ namespace sogen::kvm
                     this->run_->immediate_exit = 1;
                 }
 
-                if (this->run_active_)
+                if (this->run_active_.load(std::memory_order_seq_cst) && !this->kick_sent_.exchange(true, std::memory_order_acq_rel))
                 {
                     // The vCPU may already be executing guest code, where immediate_exit no longer
-                    // applies. Signal the vCPU thread to force the in-flight KVM_RUN to return EINTR.
+                    // applies. Signal the vCPU thread once per KVM_RUN to force it to return EINTR.
                     pthread_kill(this->vcpu_thread_.load(std::memory_order_acquire), this->kick_signal_);
                 }
             }
@@ -740,6 +1074,23 @@ namespace sogen::kvm
                     }
                     return size;
                 }
+                case register_kind::fp_metadata: {
+                    const auto fpu = this->get_fpu();
+                    const void* source = &fpu.last_dp;
+                    if (xreg == x86_register::fop)
+                    {
+                        source = &fpu.last_opcode;
+                    }
+                    else if (xreg == x86_register::fip)
+                    {
+                        source = &fpu.last_ip;
+                    }
+                    std::memcpy(value, source, (std::min)(size, mapping.logical_size));
+                    return size;
+                }
+                case register_kind::constant_zero:
+                    std::memset(value, 0, size);
+                    return size;
                 case register_kind::xmm_control: {
                     const auto fpu = this->get_fpu();
                     std::memcpy(value, &fpu.mxcsr, (std::min)(size, sizeof(fpu.mxcsr)));
@@ -865,7 +1216,17 @@ namespace sogen::kvm
                     }
                     else
                     {
-                        std::memcpy(&segment.selector, value, (std::min)(size, sizeof(segment.selector)));
+                        uint16_t selector{};
+                        std::memcpy(&selector, value, (std::min)(size, sizeof(selector)));
+                        if (mapping.name == register_name::cs)
+                        {
+                            segment = detail::make_segment(selector, true, (selector & 3u) == 3u);
+                            this->compat_entry_pending_ = is_compat_code_selector(selector);
+                        }
+                        else
+                        {
+                            segment.selector = selector;
+                        }
                     }
                     this->set_sregs(sregs);
                     return size;
@@ -903,6 +1264,23 @@ namespace sogen::kvm
                     this->set_fpu(fpu);
                     return size;
                 }
+                case register_kind::fp_metadata: {
+                    auto fpu = this->get_fpu();
+                    void* target = &fpu.last_dp;
+                    if (xreg == x86_register::fop)
+                    {
+                        target = &fpu.last_opcode;
+                    }
+                    else if (xreg == x86_register::fip)
+                    {
+                        target = &fpu.last_ip;
+                    }
+                    std::memcpy(target, value, (std::min)(size, mapping.logical_size));
+                    this->set_fpu(fpu);
+                    return size;
+                }
+                case register_kind::constant_zero:
+                    return size;
                 case register_kind::xmm_control: {
                     auto fpu = this->get_fpu();
                     std::memcpy(&fpu.mxcsr, value, (std::min)(size, sizeof(fpu.mxcsr)));
@@ -921,15 +1299,83 @@ namespace sogen::kvm
                 return size;
             }
 
+            void read_floating_point_state(floating_point_state& state) override
+            {
+                const auto fpu = this->get_fpu();
+                state.control_word = fpu.fcw;
+                state.status_word = fpu.fsw;
+                state.tag_word = fpu.ftwx;
+                state.mxcsr = fpu.mxcsr;
+                for (size_t i = 0; i < state.st.size(); ++i)
+                {
+                    std::memcpy(state.st[i].data(), fpu.fpr[i], state.st[i].size());
+                }
+                for (size_t i = 0; i < state.xmm.size(); ++i)
+                {
+                    std::memcpy(state.xmm[i].data(), fpu.xmm[i], state.xmm[i].size());
+                }
+            }
+
+            void write_floating_point_state(const floating_point_state& state) override
+            {
+                if (this->xcr0_mask_ != 0)
+                {
+                    auto xsave = this->get_xsave();
+                    auto* raw = reinterpret_cast<uint8_t*>(xsave.data());
+                    const auto ftwx = static_cast<uint8_t>(state.tag_word);
+                    std::memcpy(raw + 0, &state.control_word, sizeof(state.control_word));
+                    std::memcpy(raw + 2, &state.status_word, sizeof(state.status_word));
+                    raw[4] = ftwx;
+                    raw[5] = 0;
+                    std::memcpy(raw + 24, &state.mxcsr, sizeof(state.mxcsr));
+                    for (size_t i = 0; i < state.st.size(); ++i)
+                    {
+                        std::memcpy(raw + 32 + i * 16, state.st[i].data(), state.st[i].size());
+                    }
+                    for (size_t i = 0; i < state.xmm.size(); ++i)
+                    {
+                        std::memcpy(raw + 160 + i * 16, state.xmm[i].data(), state.xmm[i].size());
+                    }
+                    uint64_t xstate_bv{};
+                    std::memcpy(&xstate_bv, raw + 512, sizeof(xstate_bv));
+                    xstate_bv |= 0x3ull;
+                    std::memcpy(raw + 512, &xstate_bv, sizeof(xstate_bv));
+                    this->set_xsave(xsave);
+                    return;
+                }
+
+                auto fpu = this->get_fpu();
+                fpu.fcw = state.control_word;
+                fpu.fsw = state.status_word;
+                fpu.ftwx = static_cast<uint8_t>(state.tag_word);
+                fpu.mxcsr = state.mxcsr;
+                for (size_t i = 0; i < state.st.size(); ++i)
+                {
+                    std::memcpy(fpu.fpr[i], state.st[i].data(), state.st[i].size());
+                }
+                for (size_t i = 0; i < state.xmm.size(); ++i)
+                {
+                    std::memcpy(fpu.xmm[i], state.xmm[i].data(), state.xmm[i].size());
+                }
+                this->set_fpu(fpu);
+            }
+
             std::vector<std::byte> save_registers() const override
             {
                 register_snapshot snapshot{};
                 snapshot.regs = this->get_regs();
                 snapshot.sregs = this->get_sregs();
                 snapshot.xsave = this->get_xsave();
-                snapshot.star = this->get_msr(MSR_STAR);
-                snapshot.lstar = this->get_msr(MSR_LSTAR);
-                snapshot.sfmask = this->get_msr(MSR_SYSCALL_MASK);
+                if (!this->syscall_msrs_cached_)
+                {
+                    this->cached_star_ = this->get_msr(MSR_STAR);
+                    this->cached_lstar_ = this->get_msr(MSR_LSTAR);
+                    this->cached_sfmask_ = this->get_msr(MSR_SYSCALL_MASK);
+                    this->syscall_msrs_cached_ = true;
+                }
+                snapshot.star = this->cached_star_;
+                snapshot.lstar = this->cached_lstar_;
+                snapshot.sfmask = this->cached_sfmask_;
 
                 std::vector<std::byte> bytes(sizeof(snapshot));
                 std::memcpy(bytes.data(), &snapshot, sizeof(snapshot));
@@ -945,12 +1391,55 @@ namespace sogen::kvm
 
                 register_snapshot snapshot{};
                 std::memcpy(&snapshot, register_data.data(), sizeof(snapshot));
+                snapshot.sregs.efer |= (1ull << 11); // NXE
                 this->set_regs(snapshot.regs);
                 this->set_sregs(snapshot.sregs);
                 this->set_xsave(snapshot.xsave);
-                this->set_msr(MSR_STAR, snapshot.star);
-                this->set_msr(MSR_LSTAR, snapshot.lstar);
-                this->set_msr(MSR_SYSCALL_MASK, snapshot.sfmask);
+                if (!this->syscall_msrs_cached_ || this->cached_star_ != snapshot.star)
+                {
+                    this->set_msr(MSR_STAR, snapshot.star);
+                    this->cached_star_ = snapshot.star;
+                }
+                if (!this->syscall_msrs_cached_ || this->cached_lstar_ != snapshot.lstar)
+                {
+                    this->set_msr(MSR_LSTAR, snapshot.lstar);
+                    this->cached_lstar_ = snapshot.lstar;
+                }
+                if (!this->syscall_msrs_cached_ || this->cached_sfmask_ != snapshot.sfmask)
+                {
+                    this->set_msr(MSR_SYSCALL_MASK, snapshot.sfmask);
+                    this->cached_sfmask_ = snapshot.sfmask;
+                }
+                this->syscall_msrs_cached_ = true;
+                if (this->pending_writable_exec_page_replant_)
+                {
+                    const auto page_va = *this->pending_writable_exec_page_replant_;
+                    this->pending_writable_exec_page_replant_.reset();
+                    this->pending_writable_exec_page_had_tf_ = false;
+                    this->replant_execution_hooks_on_page(page_va);
+                }
+                this->pending_execution_hook_rearm_.reset();
+                this->pending_execution_hook_rearm_had_tf_ = false;
+                this->compat_entry_pending_ = is_compat_code_selector(snapshot.sregs.cs.selector);
+                if (this->pending_writable_exec_page_replant_)
+                {
+                    const auto page_va = *this->pending_writable_exec_page_replant_;
+                    const bool had_tf = this->pending_writable_exec_page_had_tf_;
+                    this->pending_writable_exec_page_replant_.reset();
+                    this->pending_writable_exec_page_had_tf_ = false;
+                    this->replant_execution_hooks_on_page(page_va);
+                    if (!had_tf)
+                    {
+                        auto regs = this->get_regs();
+                        if ((regs.rflags & (uint64_t{1} << 8)) != 0)
+                        {
+                            regs.rflags &= ~(uint64_t{1} << 8);
+                            this->set_regs(regs);
+                        }
+                    }
+                }
+
+                this->clear_pending_exception_state();
             }
 
             bool has_violation() const override
@@ -1013,7 +1502,48 @@ namespace sogen::kvm
 
             bool try_read_memory(uint64_t address, void* data, size_t size) const override
             {
-                return detail::access_memory(this->mapped_pages_, address, data, size, false);
+                if (!detail::access_memory(this->mapped_pages_, address, data, size, false))
+                {
+                    return false;
+                }
+
+                if (!this->coverage_patches_.empty() && size > 0)
+                {
+                    auto* const bytes = static_cast<std::byte*>(data);
+                    for (auto it = this->coverage_patches_.lower_bound(address);
+                         it != this->coverage_patches_.end() && it->first - address < size; ++it)
+                    {
+                        bytes[it->first - address] = it->second.original;
+                    }
+                }
+
+                if (!this->static_coverage_blocks_.empty() && size > 0)
+                {
+                    auto* const bytes = static_cast<std::byte*>(data);
+                    for (auto it = this->lower_bound_static_coverage_block(address);
+                         it != this->static_coverage_blocks_.end() && it->address - address < size; ++it)
+                    {
+                        if (!it->fired && !it->detached)
+                        {
+                            bytes[it->address - address] = it->original;
+                        }
+                    }
+                }
+
+                if (!this->execution_hook_patches_.empty() && size > 0)
+                {
+                    auto* const bytes = static_cast<std::byte*>(data);
+                    for (auto it = this->execution_hook_patches_.lower_bound(address);
+                         it != this->execution_hook_patches_.end() && it->first - address < size; ++it)
+                    {
+                        if (it->second.planted)
+                        {
+                            bytes[it->first - address] = it->second.original;
+                        }
+                    }
+                }
+
+                return true;
             }
 
             void write_memory(uint64_t address, const void* data, size_t size) override
@@ -1026,7 +1556,609 @@ namespace sogen::kvm
 
             bool try_write_memory(uint64_t address, const void* data, size_t size) override
             {
-                return detail::access_memory(this->mapped_pages_, address, const_cast<void*>(data), size, true);
+                std::vector<std::pair<uint64_t, std::byte>> saved_originals{};
+                if (!this->coverage_patches_.empty() && size > 0)
+                {
+                    const auto* const bytes = static_cast<const std::byte*>(data);
+                    for (auto it = this->coverage_patches_.lower_bound(address);
+                         it != this->coverage_patches_.end() && it->first - address < size; ++it)
+                    {
+                        saved_originals.emplace_back(it->first, it->second.original);
+                        it->second.original = bytes[it->first - address];
+                    }
+                }
+
+                std::vector<std::pair<size_t, std::byte>> saved_static_originals{};
+                if (!this->static_coverage_blocks_.empty() && size > 0)
+                {
+                    const auto* const bytes = static_cast<const std::byte*>(data);
+                    for (auto it = this->lower_bound_static_coverage_block(address);
+                         it != this->static_coverage_blocks_.end() && it->address - address < size; ++it)
+                    {
+                        if (!it->fired && !it->detached)
+                        {
+                            saved_static_originals.emplace_back(static_cast<size_t>(it - this->static_coverage_blocks_.begin()),
+                                                                it->original);
+                            it->original = bytes[it->address - address];
+                        }
+                    }
+                }
+
+                std::vector<std::pair<uint64_t, std::byte>> saved_execution_originals{};
+                if (!this->execution_hook_patches_.empty() && size > 0)
+                {
+                    const auto* const bytes = static_cast<const std::byte*>(data);
+                    for (auto it = this->execution_hook_patches_.lower_bound(address);
+                         it != this->execution_hook_patches_.end() && it->first - address < size; ++it)
+                    {
+                        if (it->second.planted)
+                        {
+                            saved_execution_originals.emplace_back(it->first, it->second.original);
+                            it->second.original = bytes[it->first - address];
+                        }
+                    }
+                }
+
+                if (!detail::access_memory(this->mapped_pages_, address, const_cast<void*>(data), size, true))
+                {
+                    for (const auto& [patch_address, original] : saved_originals)
+                    {
+                        if (const auto it = this->coverage_patches_.find(patch_address); it != this->coverage_patches_.end())
+                        {
+                            it->second.original = original;
+                        }
+                    }
+                    for (const auto& [index, original] : saved_static_originals)
+                    {
+                        this->static_coverage_blocks_[index].original = original;
+                    }
+                    for (const auto& [patch_address, original] : saved_execution_originals)
+                    {
+                        if (const auto it = this->execution_hook_patches_.find(patch_address); it != this->execution_hook_patches_.end())
+                        {
+                            it->second.original = original;
+                        }
+                    }
+                    return false;
+                }
+
+                if (!saved_static_originals.empty())
+                {
+                    auto* const table = this->static_coverage_table();
+                    for (const auto& [index, _] : saved_static_originals)
+                    {
+                        auto& block = this->static_coverage_blocks_[index];
+                        if (block.original == int3_opcode)
+                        {
+                            block.fired = true;
+                            if (table != nullptr)
+                            {
+                                table[block.table_slot].active = 0;
+                            }
+                            if (const auto page_va = detail::align_down_to_page(block.address);
+                                this->rwx_write_protected_pages_.contains(page_va))
+                            {
+                                this->sync_patched_page_write_protection(page_va);
+                            }
+                        }
+                        else if (!this->execution_hook_patches_.contains(block.address))
+                        {
+                            if (table != nullptr)
+                            {
+                                table[block.table_slot].original = block.original;
+                                table[block.table_slot].active = 1;
+                            }
+                            auto opcode = int3_opcode;
+                            (void)detail::access_memory(this->mapped_pages_, block.address, &opcode, 1, true);
+                        }
+                    }
+                }
+
+                for (const auto& [patch_address, _] : saved_originals)
+                {
+                    const auto it = this->coverage_patches_.find(patch_address);
+                    if (it == this->coverage_patches_.end())
+                    {
+                        continue;
+                    }
+
+                    if (it->second.original == int3_opcode)
+                    {
+                        this->retire_guest_coverage_patch(patch_address);
+                        this->coverage_patches_.erase(it);
+                    }
+                    else if (!this->execution_hook_patches_.contains(patch_address))
+                    {
+                        this->saturated_coverage_transitions_.erase(patch_address);
+                        if (this->set_guest_coverage_patch(patch_address, it->second.original, it->second.kind, it->second.code_selector))
+                        {
+                            auto opcode = int3_opcode;
+                            (void)detail::access_memory(this->mapped_pages_, patch_address, &opcode, 1, true);
+                        }
+                        else
+                        {
+                            this->coverage_patches_.erase(it);
+                        }
+                    }
+                }
+
+                for (const auto& [patch_address, _] : saved_execution_originals)
+                {
+                    const auto it = this->execution_hook_patches_.find(patch_address);
+                    if (it != this->execution_hook_patches_.end() && it->second.planted)
+                    {
+                        auto opcode = int3_opcode;
+                        (void)detail::access_memory(this->mapped_pages_, patch_address, &opcode, 1, true);
+                    }
+                }
+
+                this->mark_dirty_range(address, size);
+                return true;
+            }
+
+            bool enable_dirty_page_tracking() override
+            {
+                if (!this->manual_dirty_log_ && this->dirty_ring_ == nullptr)
+                {
+                    return false;
+                }
+
+                if (!this->log_dirty_pages_)
+                {
+                    this->log_dirty_pages_ = true;
+                    this->rebuild_mappings();
+                    this->flush_dirty_mappings();
+                }
+
+                return true;
+            }
+
+            bool get_dirty_pages(const uint64_t address, const size_t pages, uint8_t* const bitmap) override
+            {
+                if (!this->log_dirty_pages_)
+                {
+                    return false;
+                }
+
+                this->ensure_dirty_ring_harvested();
+
+                auto slot = this->current_slots_.cend();
+                uint64_t slot_end = 0;
+                auto page_it = this->mapped_pages_.end();
+
+                for (size_t i = 0; i < pages; ++i)
+                {
+                    const auto page_base = detail::align_down_to_page(address + i * page_size);
+                    if (page_it != this->mapped_pages_.end() && std::next(page_it) != this->mapped_pages_.end() &&
+                        std::next(page_it)->first == page_base)
+                    {
+                        ++page_it;
+                    }
+                    else
+                    {
+                        page_it = this->mapped_pages_.find(page_base);
+                    }
+
+                    const auto physical =
+                        page_it != this->mapped_pages_.end() && page_it->second ? page_it->second->physical_page : std::nullopt;
+                    if (!physical || slot == this->current_slots_.cend() || *physical < slot->first || *physical >= slot_end)
+                    {
+                        slot = physical ? this->find_memslot(*physical) : this->current_slots_.cend();
+                        slot_end = slot != this->current_slots_.cend() ? slot->first + slot->second.size : 0;
+                    }
+
+                    if (slot == this->current_slots_.cend())
+                    {
+                        bitmap[i] = 1;
+                        continue;
+                    }
+
+                    if (this->dirty_ring_ == nullptr && !this->queried_slots_.contains(slot->first))
+                    {
+                        this->query_dirty_slot(slot->first, slot->second.id, slot->second.size);
+                        this->queried_slots_.insert(slot->first);
+                    }
+
+                    bitmap[i] = (this->dirty_gpas_.contains(*physical) || this->permanent_dirty_.contains(*physical)) ? 1 : 0;
+                }
+
+                return true;
+            }
+
+            bool get_dirty_page_addresses(std::vector<uint64_t>& addresses) override
+            {
+                if (!this->log_dirty_pages_)
+                {
+                    return false;
+                }
+
+                this->ensure_dirty_ring_harvested();
+
+                if (this->dirty_ring_ == nullptr)
+                {
+                    for (const auto& [gpa, slot] : this->current_slots_)
+                    {
+                        if ((slot.flags & KVM_MEM_LOG_DIRTY_PAGES) != 0 && !this->queried_slots_.contains(gpa))
+                        {
+                            this->query_dirty_slot(gpa, slot.id, slot.size);
+                            this->queried_slots_.insert(gpa);
+                        }
+                    }
+                }
+
+                addresses.clear();
+                addresses.reserve(this->dirty_gpas_.size() + this->permanent_dirty_.size());
+                const auto append_gpa = [&](const uint64_t gpa) {
+                    const auto it = this->gpa_pages_.find(gpa);
+                    if (it != this->gpa_pages_.end() && it->second != nullptr && it->second->active_guest_mapping &&
+                        it->second->guest_address != 0)
+                    {
+                        addresses.push_back(it->second->guest_address);
+                    }
+                };
+                for (const auto gpa : this->dirty_gpas_)
+                {
+                    append_gpa(gpa);
+                }
+                for (const auto gpa : this->permanent_dirty_)
+                {
+                    append_gpa(gpa);
+                }
+                return true;
+            }
+
+            void clear_dirty_pages() override
+            {
+                if (!this->log_dirty_pages_)
+                {
+                    return;
+                }
+
+                this->ensure_dirty_ring_harvested();
+
+                if (this->dirty_ring_ == nullptr && this->manual_dirty_log_)
+                {
+                    for (const auto& [_, slot] : this->current_slots_)
+                    {
+                        if ((slot.flags & KVM_MEM_LOG_DIRTY_PAGES) != 0)
+                        {
+                            this->clear_dirty_slot(static_cast<uint32_t>(slot.id), slot.size);
+                        }
+                    }
+                }
+
+                this->dirty_gpas_.clear();
+                this->queried_slots_.clear();
+                this->dirty_ring_harvested_ = false;
+            }
+
+            bool unmap_memory_keeping(const uint64_t address, const size_t size) override
+            {
+                if (!is_page_aligned(address) || !is_page_aligned(size))
+                {
+                    throw std::runtime_error("KVM memory unmappings must be page aligned");
+                }
+
+                if (!this->coverage_patches_.empty() || !this->coverage_blocks_.empty())
+                {
+                    this->erase_coverage_range(address, size, true);
+                }
+
+                if (!this->static_coverage_blocks_.empty())
+                {
+                    this->erase_static_coverage_range(address, size, true);
+                }
+
+                if (!this->execution_hook_patches_.empty())
+                {
+                    this->unplant_execution_hook_range(address, size);
+                }
+
+                for (size_t offset = 0; offset < size; offset += page_size)
+                {
+                    const auto guest_address = address + offset;
+                    this->rwx_write_protected_pages_.erase(guest_address);
+                    this->dynamic_coverage_retired_pages_.erase(guest_address);
+                    const auto entry = this->mapped_pages_.find(guest_address);
+                    if (entry == this->mapped_pages_.end() || !entry->second)
+                    {
+                        continue;
+                    }
+
+                    if (entry->second->physical_page)
+                    {
+                        const auto physical_page = *entry->second->physical_page;
+                        if (this->coverage_writable_gpas_.erase(physical_page) != 0)
+                        {
+                            this->rebuild_mappings_range(physical_page, physical_page + page_size);
+                        }
+                    }
+
+                    if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, guest_address);
+                        pte != nullptr && (*pte & detail::page_table_entry_present) != 0)
+                    {
+                        *pte = 0;
+                        this->tlb_flush_needed_ = true;
+                    }
+
+                    entry->second->active_guest_mapping = false;
+                    if (const auto existing = this->kept_pages_.find(guest_address); existing != this->kept_pages_.end())
+                    {
+                        this->release_detached_page(std::move(existing->second));
+                        existing->second = std::move(entry->second);
+                    }
+                    else
+                    {
+                        this->kept_pages_.emplace(guest_address, std::move(entry->second));
+                    }
+                    this->mapped_pages_.erase(entry);
+                }
+
+                for (auto it = this->mmio_regions_.begin(); it != this->mmio_regions_.end();)
+                {
+                    if (it->first >= address && it->first < address + size)
+                    {
+                        it = this->mmio_regions_.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+
+                return true;
+            }
+
+            bool remap_kept_memory(const uint64_t address, const size_t size, const memory_permission permissions) override
+            {
+                if (!is_page_aligned(address) || !is_page_aligned(size))
+                {
+                    throw std::runtime_error("KVM memory remappings must be page aligned");
+                }
+
+                for (size_t offset = 0; offset < size; offset += page_size)
+                {
+                    if (!this->kept_pages_.contains(address + offset))
+                    {
+                        return false;
+                    }
+                }
+
+                for (size_t offset = 0; offset < size; offset += page_size)
+                {
+                    const auto guest_address = address + offset;
+                    const auto kept = this->kept_pages_.find(guest_address);
+                    auto page = std::move(kept->second);
+                    this->kept_pages_.erase(kept);
+
+                    const auto old_permissions = page->permissions;
+                    page->permissions = permissions;
+                    page->active_guest_mapping = true;
+                    page->guest_address = guest_address;
+                    const auto physical = this->ensure_guest_physical_page(*page, guest_address);
+                    if (this->to_kvm_map_flags(old_permissions, physical) != this->to_kvm_map_flags(permissions, physical))
+                    {
+                        this->rebuild_mappings_range(physical, physical + page_size);
+                    }
+                    const bool no_execute = (permissions & memory_permission::exec) == memory_permission::none;
+                    this->ensure_virtual_mapping(guest_address, physical, true, no_execute);
+                    if (const auto existing = this->mapped_pages_.find(guest_address); existing != this->mapped_pages_.end())
+                    {
+                        this->release_detached_page(std::move(existing->second));
+                        existing->second = std::move(page);
+                    }
+                    else
+                    {
+                        this->mapped_pages_.emplace(guest_address, std::move(page));
+                    }
+                    this->mark_dirty_range(guest_address, page_size);
+                }
+
+                return true;
+            }
+
+            bool supports_exit_free_execution_coverage() const override
+            {
+                return true;
+            }
+
+            emulator_hook* hook_execution_coverage(uint64_t address, uint64_t size, execution_coverage_callback callback) override
+            {
+                if (this->static_coverage_active_)
+                {
+                    this->teardown_static_coverage();
+                }
+                this->ensure_coverage_initialized();
+                auto* hook = this->make_hook();
+                this->execution_coverage_hooks_[hook] = execution_coverage_hook_entry{
+                    .address = address,
+                    .size = size,
+                    .callback = std::move(callback),
+                };
+                this->refresh_coverage_handler_ranges();
+
+                const auto resume = this->read_instruction_pointer();
+                if (resume != 0 && this->should_discover_coverage_block(resume))
+                {
+                    this->discover_reachable_coverage_blocks(resume, this->code_selector());
+                }
+                return hook;
+            }
+
+            emulator_hook* hook_static_execution_coverage(uint64_t address, uint64_t size, const std::span<const uint64_t> block_addresses,
+                                                          execution_coverage_callback callback) override
+            {
+                if (this->coverage_idt_installed_)
+                {
+                    this->teardown_dynamic_coverage();
+                }
+
+                auto* hook = this->make_hook();
+                this->execution_coverage_hooks_[hook] = execution_coverage_hook_entry{
+                    .address = address,
+                    .size = size,
+                    .callback = std::move(callback),
+                };
+
+                this->install_static_coverage_blocks(address, size, block_addresses);
+                return hook;
+            }
+
+            void seed_execution_coverage(const std::span<const uint64_t> addresses) override
+            {
+                if (this->static_coverage_active_ || this->execution_coverage_hooks_.empty() || addresses.empty())
+                {
+                    return;
+                }
+
+                const auto selector = this->code_selector();
+                for (const auto address : addresses)
+                {
+                    if (!this->has_execution_coverage_hook(address) || this->coverage_blocks_.contains(address) ||
+                        this->is_coverage_data_address(address))
+                    {
+                        continue;
+                    }
+                    (void)this->patch_coverage_address(address, coverage_patch_kind::frontier, selector);
+                }
+            }
+
+            void rearm_execution_coverage_blocks(const std::span<const uint64_t> addresses) override
+            {
+                if (this->execution_coverage_hooks_.empty() || addresses.empty())
+                {
+                    return;
+                }
+
+                if (this->static_coverage_active_)
+                {
+                    auto* const table = this->static_coverage_table();
+                    for (const auto address : addresses)
+                    {
+                        auto* const block = this->find_static_coverage_block(address);
+                        if (block == nullptr || !block->fired || block->detached)
+                        {
+                            continue;
+                        }
+                        block->fired = false;
+                        if (!this->execution_hook_patches_.contains(address))
+                        {
+                            this->prepare_guest_coverage_page(address);
+                            if (table != nullptr)
+                            {
+                                table[block->table_slot].active = 1;
+                            }
+                            auto opcode = int3_opcode;
+                            (void)detail::access_memory(this->mapped_pages_, address, &opcode, 1, true);
+                        }
+                    }
+                    return;
+                }
+
+                for (const auto address : addresses)
+                {
+                    const auto block = this->coverage_blocks_.find(address);
+                    if (block == this->coverage_blocks_.end() || !block->second.fired)
+                    {
+                        continue;
+                    }
+                    block->second.fired = false;
+                    (void)this->patch_coverage_address(address, coverage_patch_kind::block, block->second.code_selector);
+                }
+            }
+
+            std::vector<uint64_t> begin_full_execution_coverage() override
+            {
+                std::vector<uint64_t> previously_fired{};
+                if (this->execution_coverage_hooks_.empty())
+                {
+                    return previously_fired;
+                }
+
+                if (this->static_coverage_active_)
+                {
+                    auto* const table = this->static_coverage_table();
+                    for (auto& block : this->static_coverage_blocks_)
+                    {
+                        if (!block.fired || block.detached)
+                        {
+                            continue;
+                        }
+                        previously_fired.push_back(block.address);
+                        block.fired = false;
+                        if (!this->execution_hook_patches_.contains(block.address))
+                        {
+                            this->prepare_guest_coverage_page(block.address);
+                            if (table != nullptr)
+                            {
+                                table[block.table_slot].active = 1;
+                            }
+                            auto opcode = int3_opcode;
+                            (void)detail::access_memory(this->mapped_pages_, block.address, &opcode, 1, true);
+                        }
+                    }
+                    return previously_fired;
+                }
+
+                previously_fired.reserve(this->coverage_blocks_.size());
+                for (auto& [address, info] : this->coverage_blocks_)
+                {
+                    if (!info.fired)
+                    {
+                        continue;
+                    }
+                    previously_fired.push_back(address);
+                    info.fired = false;
+                    (void)this->patch_coverage_address(address, coverage_patch_kind::block, info.code_selector);
+                }
+                return previously_fired;
+            }
+
+            void end_full_execution_coverage(const std::span<const uint64_t> previously_fired) override
+            {
+                if (this->execution_coverage_hooks_.empty() || previously_fired.empty())
+                {
+                    return;
+                }
+
+                if (this->static_coverage_active_)
+                {
+                    auto* const table = this->static_coverage_table();
+                    for (const auto address : previously_fired)
+                    {
+                        auto* const block = this->find_static_coverage_block(address);
+                        if (block == nullptr || block->fired || block->detached)
+                        {
+                            continue;
+                        }
+                        block->fired = true;
+                        if (table != nullptr)
+                        {
+                            table[block->table_slot].active = 0;
+                        }
+                        if (!this->execution_hook_patches_.contains(address))
+                        {
+                            auto original = block->original;
+                            (void)detail::access_memory(this->mapped_pages_, address, &original, 1, true);
+                        }
+                        if (const auto page_va = detail::align_down_to_page(address); this->rwx_write_protected_pages_.contains(page_va))
+                        {
+                            this->sync_patched_page_write_protection(page_va);
+                        }
+                    }
+                    return;
+                }
+
+                for (const auto address : previously_fired)
+                {
+                    const auto block = this->coverage_blocks_.find(address);
+                    if (block == this->coverage_blocks_.end() || block->second.fired)
+                    {
+                        continue;
+                    }
+                    block->second.fired = true;
+                    this->retire_block_coverage_patch(address);
+                }
             }
 
             // Fine-grained memory read/write/execution and basic-block hooks are registered for API
@@ -1045,6 +2177,7 @@ namespace sogen::kvm
             {
                 auto* hook = this->make_hook();
                 this->memory_execution_hooks_[hook] = execution_hook_entry{.address = address, .size = 1, .callback = std::move(callback)};
+                this->ensure_execution_hook_patch(address);
                 return hook;
             }
 
@@ -1095,7 +2228,7 @@ namespace sogen::kvm
             emulator_hook* hook_memory_violation(memory_violation_hook_callback callback) override
             {
                 auto* hook = this->make_hook();
-                this->memory_violation_hooks_[hook] = std::move(callback);
+                this->memory_violation_hooks_.emplace_back(hook, std::move(callback));
                 return hook;
             }
 
@@ -1117,10 +2250,35 @@ namespace sogen::kvm
                 this->instruction_hooks_.erase(hook);
                 this->basic_block_hooks_.erase(hook);
                 this->interrupt_hooks_.erase(hook);
-                this->memory_violation_hooks_.erase(hook);
-                this->memory_execution_hooks_.erase(hook);
+                std::erase_if(this->memory_violation_hooks_, [hook](const auto& entry) { return entry.first == hook; });
+                std::optional<uint64_t> erased_execution_address{};
+                if (const auto exec_it = this->memory_execution_hooks_.find(hook); exec_it != this->memory_execution_hooks_.end())
+                {
+                    if (exec_it->second.address && exec_it->second.size == 1)
+                    {
+                        erased_execution_address = exec_it->second.address;
+                    }
+                    this->memory_execution_hooks_.erase(exec_it);
+                }
+                if (erased_execution_address && !this->has_single_address_execution_hook(*erased_execution_address))
+                {
+                    this->remove_execution_hook_patch(*erased_execution_address);
+                }
                 this->memory_read_hooks_.erase(hook);
                 this->memory_write_hooks_.erase(hook);
+
+                if (this->execution_coverage_hooks_.erase(hook) != 0)
+                {
+                    if (this->execution_coverage_hooks_.empty())
+                    {
+                        this->teardown_coverage();
+                    }
+                    else
+                    {
+                        this->refresh_coverage_handler_ranges();
+                        this->prune_unowned_coverage_patches();
+                    }
+                }
             }
 
             void serialize_state(utils::buffer_serializer& buffer, bool) const override
@@ -1130,6 +2288,66 @@ namespace sogen::kvm
 
             void deserialize_state(utils::buffer_deserializer& buffer, bool) override
             {
+                if (this->static_coverage_active_ && this->static_coverage_state_backing_)
+                {
+                    std::memset(this->static_coverage_state_backing_.get(), 0, sizeof(uint64_t) * 2);
+                    this->coverage_flush_requested_ = false;
+                }
+                else if (this->coverage_state_backing_)
+                {
+                    uint64_t count{};
+                    std::memcpy(&count, this->coverage_state_backing_.get(), sizeof(count));
+                    count = (std::min)(count, coverage_record_capacity);
+                    for (uint64_t i = 0; i < count; ++i)
+                    {
+                        guest_coverage_record record{};
+                        std::memcpy(&record, this->coverage_state_backing_.get() + 32 + i * sizeof(record), sizeof(record));
+                        if (static_cast<uint16_t>(record.encoded_target >> 48) == coverage_saturation_selector)
+                        {
+                            this->saturated_coverage_transitions_.insert(record.address);
+                        }
+                    }
+
+                    uint64_t pending{};
+                    std::memcpy(&pending, this->coverage_state_backing_.get() + 16, sizeof(pending));
+                    const bool is_one_shot = (pending & (uint64_t{1} << 63)) != 0;
+                    const auto pending_address = pending & ~(uint64_t{1} << 63);
+                    if (pending_address != 0 && !is_one_shot)
+                    {
+                        if (const auto patch = this->coverage_patches_.find(pending_address);
+                            patch != this->coverage_patches_.end() && !this->execution_hook_patches_.contains(pending_address))
+                        {
+                            auto opcode = int3_opcode;
+                            (void)detail::access_memory(this->mapped_pages_, pending_address, &opcode, 1, true);
+                            this->mark_dirty_range(pending_address, 1);
+                        }
+                    }
+
+                    for (const auto address : this->saturated_coverage_transitions_)
+                    {
+                        if (this->coverage_patches_.contains(address) && !this->execution_hook_patches_.contains(address))
+                        {
+                            auto opcode = int3_opcode;
+                            (void)detail::access_memory(this->mapped_pages_, address, &opcode, 1, true);
+                        }
+                    }
+                    this->saturated_coverage_transitions_.clear();
+
+                    auto* const table = this->guest_coverage_table();
+                    for (const auto slot : this->active_transition_table_slots_)
+                    {
+                        auto& entry = table[slot];
+                        if (entry.address != 0 && entry.address != retired_coverage_table_address)
+                        {
+                            entry.same_target_hits = 0;
+                            entry.total_hits = 0;
+                        }
+                    }
+
+                    this->coverage_flush_requested_ = false;
+                    this->reset_guest_coverage_state(true);
+                }
+
                 this->restore_registers(buffer.read_vector<std::byte>());
             }
 
@@ -1151,6 +2369,14 @@ namespace sogen::kvm
             }
 
           private:
+            struct installed_memslot
+            {
+                int id = -1;
+                size_t size = 0;
+                void* host = nullptr;
+                uint32_t flags = 0;
+            };
+
             void map_mmio(uint64_t address, size_t size, mmio_read_callback read_cb, mmio_write_callback write_cb) override
             {
                 if (!is_page_aligned(address) || !is_page_aligned(size))
@@ -1182,9 +2408,12 @@ namespace sogen::kvm
                     }
 
                     page->permissions = memory_permission::read;
+                    page->active_guest_mapping = true;
                     const auto chunk = (std::min)(static_cast<size_t>(page_size), size - offset);
                     region.read_cb(offset, page->host_page, chunk);
-                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                    const auto physical = this->ensure_guest_physical_page(*page, guest_address);
+                    this->permanent_dirty_.insert(physical);
+                    this->ensure_virtual_mapping(guest_address, physical, true, true);
                 }
 
                 this->rebuild_mappings();
@@ -1198,12 +2427,16 @@ namespace sogen::kvm
                     throw std::runtime_error("KVM memory mappings must be page aligned");
                 }
 
-                bool can_batch_map = true;
-                for (size_t offset = 0; offset < size; offset += page_size)
+                const bool want_writable = (permissions & memory_permission::write) != memory_permission::none;
+                auto& retained_pool = want_writable ? this->retained_rw_pages_ : this->retained_ro_pages_;
+                const auto needed_pages = size / page_size;
+                bool can_batch_map = permissions == memory_permission::none || retained_pool.size() < needed_pages;
+                for (size_t offset = 0; can_batch_map && offset < size; offset += page_size)
                 {
                     const auto guest_address = address + offset;
                     const auto entry = this->mapped_pages_.find(guest_address);
-                    if (entry != this->mapped_pages_.end() && entry->second && entry->second->host_page != nullptr)
+                    if (entry != this->mapped_pages_.end() && entry->second &&
+                        (entry->second->host_page != nullptr || entry->second->physical_page.has_value()))
                     {
                         can_batch_map = false;
                         break;
@@ -1214,46 +2447,209 @@ namespace sogen::kvm
                 {
                     auto backing = allocate_backing_memory(size);
                     auto* backing_base = backing.get();
+                    const auto batch_gpa = this->try_allocate_guest_physical_range(size);
+                    size_t mapped_end = 0;
+                    try
+                    {
+                        for (size_t offset = 0; offset < size; offset += page_size)
+                        {
+                            const auto guest_address = address + offset;
+                            mapped_end = offset + page_size;
+                            auto& page = this->mapped_pages_[guest_address];
+                            if (!page)
+                            {
+                                page = std::make_unique<mapped_page>();
+                            }
+
+                            page->owned_page = backing;
+                            page->backing_pages = needed_pages;
+                            page->host_page = backing_base + offset;
+                            page->permissions = permissions;
+                            page->active_guest_mapping = true;
+                            uint64_t physical{};
+                            if (batch_gpa)
+                            {
+                                page->guest_address = guest_address;
+                                const auto candidate_gpa = *batch_gpa + offset;
+                                if (!this->gpa_pages_.emplace(candidate_gpa, page.get()).second)
+                                {
+                                    throw std::logic_error("Duplicate KVM guest physical page");
+                                }
+                                page->physical_page = candidate_gpa;
+                                physical = candidate_gpa;
+                            }
+                            else
+                            {
+                                physical = this->ensure_guest_physical_page(*page, guest_address);
+                                this->rebuild_mappings_range(physical, physical + page_size);
+                            }
+                            const bool no_execute = (permissions & memory_permission::exec) == memory_permission::none;
+                            this->ensure_virtual_mapping(guest_address, physical, true, no_execute);
+                        }
+
+                        this->mark_dirty_range(address, size);
+                        if (batch_gpa)
+                        {
+                            this->rebuild_mappings_range(*batch_gpa, *batch_gpa + size);
+                        }
+                        return;
+                    }
+                    catch (...)
+                    {
+                        // Pass 1 (zero-allocation): drop every reference to the backing slab and clear PTEs
+                        // first so the large host mapping is munmap()'d before GPA/memslot bookkeeping runs.
+                        for (size_t offset = 0; offset < mapped_end; offset += page_size)
+                        {
+                            const auto guest_address = address + offset;
+                            if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, guest_address);
+                                pte != nullptr && (*pte & detail::page_table_entry_present) != 0)
+                            {
+                                *pte = 0;
+                                this->tlb_flush_needed_ = true;
+                            }
+                            if (const auto entry = this->mapped_pages_.find(guest_address);
+                                entry != this->mapped_pages_.end() && entry->second)
+                            {
+                                entry->second->owned_page.reset();
+                                entry->second->host_page = nullptr;
+                                entry->second->active_guest_mapping = false;
+                            }
+                        }
+                        backing.reset();
+
+                        // Pass 2: erase partially installed page entries and return GPAs.
+                        for (size_t offset = 0; offset < mapped_end; offset += page_size)
+                        {
+                            const auto guest_address = address + offset;
+                            this->rwx_write_protected_pages_.erase(guest_address);
+                            this->dynamic_coverage_retired_pages_.erase(guest_address);
+                            const auto entry = this->mapped_pages_.find(guest_address);
+                            if (entry == this->mapped_pages_.end())
+                            {
+                                continue;
+                            }
+                            if (entry->second && entry->second->physical_page)
+                            {
+                                const auto physical_page = *entry->second->physical_page;
+                                this->coverage_writable_gpas_.erase(physical_page);
+                                this->gpa_pages_.erase(physical_page);
+                                this->dirty_gpas_.erase(physical_page);
+                                this->permanent_dirty_.erase(physical_page);
+                                if (!batch_gpa)
+                                {
+                                    try
+                                    {
+                                        if (physical_page >= guest_physical_page_base && physical_page < internal_page_table_base)
+                                        {
+                                            this->release_guest_physical_page(physical_page);
+                                        }
+                                        this->rebuild_mappings_range(physical_page, physical_page + page_size);
+                                    }
+                                    catch (...)
+                                    {
+                                    }
+                                }
+                            }
+                            this->mapped_pages_.erase(entry);
+                        }
+
+                        if (batch_gpa)
+                        {
+                            const auto batch_end = *batch_gpa + size;
+                            try
+                            {
+                                if (*batch_gpa >= guest_physical_page_base && batch_end <= internal_page_table_base)
+                                {
+                                    this->release_guest_physical_range(*batch_gpa, batch_end);
+                                }
+                            }
+                            catch (...)
+                            {
+                            }
+                        }
+
+                        throw;
+                    }
+                }
+
+                std::vector<uint64_t> newly_mapped_pages{};
+                uint64_t current_guest_address = 0;
+                bool current_is_new_mapping = false;
+                try
+                {
                     for (size_t offset = 0; offset < size; offset += page_size)
                     {
+                        bool page_memslot_change = false;
                         const auto guest_address = address + offset;
+                        current_guest_address = guest_address;
+                        current_is_new_mapping = false;
                         auto& page = this->mapped_pages_[guest_address];
+                        const bool was_unmapped = !page || page->host_page == nullptr;
+                        current_is_new_mapping = was_unmapped;
+                        if (!page && permissions != memory_permission::none && !retained_pool.empty())
+                        {
+                            page = std::move(retained_pool.back());
+                            retained_pool.pop_back();
+                            std::memset(page->host_page, 0, page_size);
+                            if (this->to_kvm_map_flags(page->permissions) != this->to_kvm_map_flags(permissions))
+                            {
+                                page_memslot_change = true;
+                            }
+                        }
+                        else
+                        {
+                            page_memslot_change = true;
+                        }
                         if (!page)
                         {
                             page = std::make_unique<mapped_page>();
                         }
 
-                        page->owned_page = backing;
-                        page->host_page = backing_base + offset;
+                        if (page->host_page == nullptr)
+                        {
+                            auto backing = allocate_backing_memory(page_size);
+                            page->owned_page = std::move(backing);
+                            page->backing_pages = 1;
+                            page->host_page = page->owned_page.get();
+                            page_memslot_change = true;
+                        }
+
                         page->permissions = permissions;
-                        this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                        page->active_guest_mapping = true;
+                        if (was_unmapped)
+                        {
+                            newly_mapped_pages.push_back(guest_address);
+                            current_is_new_mapping = false;
+                        }
+                        const auto physical = this->ensure_guest_physical_page(*page, guest_address);
+                        if (page_memslot_change)
+                        {
+                            this->rebuild_mappings_range(physical, physical + page_size);
+                        }
+                        const bool no_execute = (permissions & memory_permission::exec) == memory_permission::none;
+                        this->ensure_virtual_mapping(guest_address, physical, true, no_execute);
                     }
-
-                    this->rebuild_mappings();
-                    return;
                 }
-
-                for (size_t offset = 0; offset < size; offset += page_size)
+                catch (...)
                 {
-                    const auto guest_address = address + offset;
-                    auto& page = this->mapped_pages_[guest_address];
-                    if (!page)
+                    try
                     {
-                        page = std::make_unique<mapped_page>();
+                        if (current_is_new_mapping && current_guest_address != 0)
+                        {
+                            this->unmap_memory(current_guest_address, page_size);
+                        }
+                        for (const auto guest_address : newly_mapped_pages)
+                        {
+                            this->unmap_memory(guest_address, page_size);
+                        }
                     }
-
-                    if (page->host_page == nullptr)
+                    catch (...)
                     {
-                        auto backing = allocate_backing_memory(page_size);
-                        page->owned_page = std::move(backing);
-                        page->host_page = page->owned_page.get();
                     }
-
-                    page->permissions = permissions;
-                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                    throw;
                 }
 
-                this->rebuild_mappings();
+                this->mark_dirty_range(address, size);
             }
 
             bool supports_host_memory_mapping() const override
@@ -1288,10 +2684,15 @@ namespace sogen::kvm
                     page->owned_page = nullptr;
                     page->host_page = host_base + offset;
                     page->permissions = permissions;
-                    this->ensure_virtual_mapping(guest_address, this->ensure_guest_physical_page(*page));
+                    page->active_guest_mapping = true;
+                    const auto physical = this->ensure_guest_physical_page(*page, guest_address);
+                    this->permanent_dirty_.insert(physical);
+                    const bool no_execute = (permissions & memory_permission::exec) == memory_permission::none;
+                    this->ensure_virtual_mapping(guest_address, physical, true, no_execute);
+                    this->rebuild_mappings_range(physical, physical + page_size);
                 }
 
-                this->rebuild_mappings();
+                this->mark_dirty_range(address, size);
                 return true;
             }
 
@@ -1315,23 +2716,77 @@ namespace sogen::kvm
                     throw std::runtime_error("KVM memory unmappings must be page aligned");
                 }
 
+                if (!this->coverage_patches_.empty() || !this->coverage_blocks_.empty())
+                {
+                    this->erase_coverage_range(address, size, true);
+                }
+
+                if (!this->static_coverage_blocks_.empty())
+                {
+                    this->erase_static_coverage_range(address, size, true);
+                }
+
+                if (!this->execution_hook_patches_.empty())
+                {
+                    this->unplant_execution_hook_range(address, size);
+                }
+
+                constexpr size_t max_retained_owned_pages = 16384;
+                // Do not retain individual pages belonging to large multi-page backing slabs (> 1 MiB):
+                // keeping even one page alive holds the shared_ptr to the entire slab and prevents munmap().
+                constexpr size_t max_retainable_slab_pages = 256;
                 for (size_t offset = 0; offset < size; offset += page_size)
                 {
-                    const auto entry = this->mapped_pages_.find(address + offset);
+                    const auto guest_address = address + offset;
+                    this->rwx_write_protected_pages_.erase(guest_address);
+                    this->dynamic_coverage_retired_pages_.erase(guest_address);
+                    const auto entry = this->mapped_pages_.find(guest_address);
                     if (entry == this->mapped_pages_.end())
                     {
                         continue;
                     }
+
+                    if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, guest_address);
+                        pte != nullptr && (*pte & detail::page_table_entry_present) != 0)
+                    {
+                        *pte = 0;
+                        this->tlb_flush_needed_ = true;
+                    }
+
                     if (entry->second && entry->second->physical_page)
                     {
-                        this->gpa_pages_.erase(*entry->second->physical_page);
+                        const auto physical_page = *entry->second->physical_page;
+                        const bool was_coverage_writable = this->coverage_writable_gpas_.erase(physical_page) != 0;
+                        const bool is_writable_page = (entry->second->permissions & memory_permission::write) != memory_permission::none;
+                        auto& retained_pool = is_writable_page ? this->retained_rw_pages_ : this->retained_ro_pages_;
+                        const bool retainable =
+                            !was_coverage_writable && entry->second->owned_page != nullptr &&
+                            entry->second->backing_pages <= max_retainable_slab_pages &&
+                            entry->second->permissions != memory_permission::none &&
+                            (this->retained_rw_pages_.size() + this->retained_ro_pages_.size()) < max_retained_owned_pages &&
+                            !this->permanent_dirty_.contains(physical_page);
+                        if (retainable)
+                        {
+                            entry->second->active_guest_mapping = false;
+                            entry->second->guest_address = 0;
+                            this->dirty_gpas_.erase(physical_page);
+                            retained_pool.push_back(std::move(entry->second));
+                        }
+                        else
+                        {
+                            this->gpa_pages_.erase(physical_page);
+                            this->dirty_gpas_.erase(physical_page);
+                            this->permanent_dirty_.erase(physical_page);
+                            if (physical_page >= guest_physical_page_base && physical_page < internal_page_table_base)
+                            {
+                                this->release_guest_physical_page(physical_page);
+                            }
+                            this->rebuild_mappings_range(physical_page, physical_page + page_size);
+                        }
                     }
                     this->mapped_pages_.erase(entry);
                 }
 
-                // Drop any MMIO region whose backing pages were just removed. Regions are mapped and
-                // unmapped wholesale, so erase by overlap rather than requiring an exact size match;
-                // otherwise a stale region would keep routing exits to a callback over dead pages.
                 for (auto it = this->mmio_regions_.begin(); it != this->mmio_regions_.end();)
                 {
                     if (it->first >= address && it->first < address + size)
@@ -1343,8 +2798,6 @@ namespace sogen::kvm
                         ++it;
                     }
                 }
-
-                this->rebuild_mappings();
             }
 
             void apply_memory_protection(uint64_t address, size_t size, memory_permission permissions) override
@@ -1369,17 +2822,77 @@ namespace sogen::kvm
                         continue;
                     }
 
-                    auto& page = *it->second;
-                    const bool present = page.host_page != nullptr;
-                    const auto old_key =
-                        (present && page.permissions != memory_permission::none) ? this->to_kvm_map_flags(page.permissions) : absent;
-                    const auto new_key = (present && permissions != memory_permission::none) ? this->to_kvm_map_flags(permissions) : absent;
-                    if (old_key != new_key)
+                    const auto page_va = address + offset;
+                    const bool want_write = (permissions & memory_permission::write) != memory_permission::none;
+                    const bool want_exec = (permissions & memory_permission::exec) != memory_permission::none;
+                    if (want_write)
                     {
-                        memslot_change = true;
+                        if (!this->coverage_patches_.empty() || !this->coverage_blocks_.empty())
+                        {
+                            this->erase_coverage_range(page_va, page_size, true);
+                        }
+                        if (!this->static_coverage_blocks_.empty())
+                        {
+                            this->retire_static_coverage_range(page_va, page_size);
+                        }
+                        if (!want_exec)
+                        {
+                            this->unplant_execution_hook_range(page_va, page_size);
+                        }
+                    }
+                    else
+                    {
+                        this->dynamic_coverage_retired_pages_.erase(page_va);
                     }
 
+                    auto& page = *it->second;
+                    const bool present = page.host_page != nullptr;
+                    const auto physical_page = page.physical_page.value_or(0);
+                    const auto old_key = (present && page.permissions != memory_permission::none)
+                                             ? this->to_kvm_map_flags(page.permissions, physical_page)
+                                             : absent;
+                    const auto new_key =
+                        (present && permissions != memory_permission::none) ? this->to_kvm_map_flags(permissions, physical_page) : absent;
                     page.permissions = permissions;
+                    if (old_key != new_key)
+                    {
+                        if (physical_page != 0)
+                        {
+                            this->rebuild_mappings_range(physical_page, physical_page + page_size);
+                        }
+                        else
+                        {
+                            memslot_change = true;
+                        }
+                    }
+
+                    if (physical_page != 0)
+                    {
+                        if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_va);
+                            pte != nullptr)
+                        {
+                            const bool want_nx = !want_exec;
+                            const bool is_nx = (*pte & detail::page_table_entry_no_execute) != 0;
+                            if (want_nx != is_nx)
+                            {
+                                if (want_nx)
+                                {
+                                    *pte |= detail::page_table_entry_no_execute;
+                                }
+                                else
+                                {
+                                    *pte &= ~detail::page_table_entry_no_execute;
+                                }
+                                this->tlb_flush_needed_ = true;
+                            }
+                        }
+                    }
+
+                    this->sync_patched_page_write_protection(page_va);
+                    if (want_exec)
+                    {
+                        this->replant_execution_hooks_on_page(page_va);
+                    }
                 }
 
                 if (memslot_change)
@@ -1423,6 +2936,14 @@ namespace sogen::kvm
                     throw std::runtime_error("KVM does not support the required KVM_CAP_XSAVE extension");
                 }
 
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_REGS) && defined(KVM_SYNC_X86_SREGS)
+                const auto synchronized_registers = ::ioctl(this->kvm_fd_.get(), KVM_CHECK_EXTENSION, KVM_CAP_SYNC_REGS);
+                constexpr auto required_synchronized_registers = KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS;
+                this->synchronized_registers_ =
+                    synchronized_registers >= 0 &&
+                    (static_cast<uint64_t>(synchronized_registers) & required_synchronized_registers) == required_synchronized_registers;
+#endif
+
                 this->vcpu_mmap_size_ = static_cast<size_t>(::ioctl(this->kvm_fd_.get(), KVM_GET_VCPU_MMAP_SIZE, 0));
                 if (this->vcpu_mmap_size_ < sizeof(kvm_run))
                 {
@@ -1435,6 +2956,32 @@ namespace sogen::kvm
                 this->vm_fd_.reset(::ioctl(this->kvm_fd_.get(), KVM_CREATE_VM, 0));
                 check_ioctl_result(this->vm_fd_.get(), "KVM_CREATE_VM");
                 (void)::ioctl(this->vm_fd_.get(), KVM_SET_TSS_ADDR, 0xfffbd000);
+
+#if defined(KVM_CAP_DIRTY_LOG_RING) && defined(KVM_ENABLE_CAP) && defined(KVM_RESET_DIRTY_RINGS)
+                const auto max_ring_bytes = ::ioctl(this->vm_fd_.get(), KVM_CHECK_EXTENSION, KVM_CAP_DIRTY_LOG_RING);
+                if (max_ring_bytes > 0)
+                {
+                    constexpr uint64_t desired_ring_bytes = 65536ull * sizeof(kvm_dirty_gfn);
+                    const auto ring_bytes = (std::min)(static_cast<uint64_t>(max_ring_bytes), desired_ring_bytes);
+                    kvm_enable_cap cap{};
+                    cap.cap = KVM_CAP_DIRTY_LOG_RING;
+                    cap.args[0] = ring_bytes;
+                    if (::ioctl(this->vm_fd_.get(), KVM_ENABLE_CAP, &cap) == 0)
+                    {
+                        this->dirty_ring_size_ = static_cast<size_t>(ring_bytes / sizeof(kvm_dirty_gfn));
+                    }
+                }
+#endif
+
+#if defined(KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2) && defined(KVM_ENABLE_CAP) && defined(KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE)
+                if (this->dirty_ring_size_ == 0 && ::ioctl(this->vm_fd_.get(), KVM_CHECK_EXTENSION, KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2) > 0)
+                {
+                    kvm_enable_cap cap{};
+                    cap.cap = KVM_CAP_MANUAL_DIRTY_LOG_PROTECT2;
+                    cap.args[0] = KVM_DIRTY_LOG_MANUAL_PROTECT_ENABLE;
+                    this->manual_dirty_log_ = ::ioctl(this->vm_fd_.get(), KVM_ENABLE_CAP, &cap) == 0;
+                }
+#endif
             }
 
             void configure_virtual_processor()
@@ -1449,6 +2996,30 @@ namespace sogen::kvm
                     this->run_ = nullptr;
                     throw_errno("mmap(KVM_RUN)");
                 }
+
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_REGS) && defined(KVM_SYNC_X86_SREGS)
+                if (this->synchronized_registers_)
+                {
+                    this->run_->kvm_valid_regs = KVM_SYNC_X86_REGS | KVM_SYNC_X86_SREGS;
+                }
+#endif
+
+#if defined(KVM_CAP_DIRTY_LOG_RING) && defined(KVM_RESET_DIRTY_RINGS)
+                if (this->dirty_ring_size_ != 0)
+                {
+                    const auto ring_offset = static_cast<off_t>(KVM_DIRTY_LOG_PAGE_OFFSET * page_size);
+                    auto* mapped = ::mmap(nullptr, this->dirty_ring_size_ * sizeof(kvm_dirty_gfn), PROT_READ | PROT_WRITE, MAP_SHARED,
+                                          this->vcpu_fd_.get(), ring_offset);
+                    if (mapped != MAP_FAILED)
+                    {
+                        this->dirty_ring_ = static_cast<kvm_dirty_gfn*>(mapped);
+                    }
+                    else
+                    {
+                        this->dirty_ring_size_ = 0;
+                    }
+                }
+#endif
 
                 this->initialize_cpuid();
             }
@@ -1497,7 +3068,7 @@ namespace sogen::kvm
                 sregs.cr0 = 0x80000033ull;                                    // PE | MP | ET | NE | PG
                 sregs.cr4 = 0x620ull | (this->xcr0_mask_ ? (1ull << 18) : 0); // PAE | OSFXSR | OSXMMEXCPT | OSXSAVE
                 sregs.cr3 = this->pml4_gpa_;
-                sregs.efer = (1ull << 0) | (1ull << 8) | (1ull << 10); // SCE | LME | LMA
+                sregs.efer = (1ull << 0) | (1ull << 8) | (1ull << 10) | (1ull << 11); // SCE | LME | LMA | NXE
                 this->set_sregs(sregs);
 
                 auto regs = this->get_regs();
@@ -1565,10 +3136,15 @@ namespace sogen::kvm
                 }
 
                 // 64-bit TSS providing the stack the CPU switches to on a privilege-changing exception.
+                // IST1 uses the upper half of exception_stack_page_ for host-handled faults (#PF, etc.)
+                // and IST2 uses the lower half for the guest coverage #BP/#DB handler so a nested #PF
+                // during fast ret emulation cannot clobber the #BP frame.
                 const auto stack_top = this->exception_stack_page_ + page_size;
+                const auto coverage_stack_top = this->exception_stack_page_ + (page_size / 2);
                 auto* tss = static_cast<uint8_t*>(this->mapped_pages_.at(this->exception_tss_page_)->host_page);
-                std::memcpy(tss + 0x04, &stack_top, sizeof(stack_top)); // RSP0
-                std::memcpy(tss + 0x24, &stack_top, sizeof(stack_top)); // IST1
+                std::memcpy(tss + 0x04, &stack_top, sizeof(stack_top));                   // RSP0
+                std::memcpy(tss + 0x24, &stack_top, sizeof(stack_top));                   // IST1
+                std::memcpy(tss + 0x2C, &coverage_stack_top, sizeof(coverage_stack_top)); // IST2
                 const uint16_t io_map_base = 0x68;
                 std::memcpy(tss + 0x66, &io_map_base, sizeof(io_map_base));
 
@@ -1672,12 +3248,62 @@ namespace sogen::kvm
                     this->ensure_virtual_mapping(result, page_gpa, false);
                 }
 
-                this->rebuild_mappings();
+                this->rebuild_mappings_range(page_gpa, page_gpa + page_size);
                 return result;
+            }
+
+            std::optional<uint64_t> try_allocate_guest_physical_range(const size_t size)
+            {
+                for (auto range = this->free_guest_physical_ranges_.begin(); range != this->free_guest_physical_ranges_.end(); ++range)
+                {
+                    if (range->second - range->first >= size)
+                    {
+                        const auto base = range->first;
+                        const auto range_end = range->second;
+                        if (base + size < range_end)
+                        {
+                            auto node = this->free_guest_physical_ranges_.extract(range);
+                            node.key() = base + size;
+                            this->free_guest_physical_ranges_.insert(std::move(node));
+                        }
+                        else
+                        {
+                            this->free_guest_physical_ranges_.erase(range);
+                        }
+                        return base;
+                    }
+                }
+
+                const auto base = this->next_guest_physical_page_;
+                if (base < internal_page_table_base && internal_page_table_base - base >= size)
+                {
+                    this->next_guest_physical_page_ += size;
+                    return base;
+                }
+
+                return std::nullopt;
             }
 
             uint64_t allocate_guest_physical_page()
             {
+                if (!this->free_guest_physical_ranges_.empty())
+                {
+                    const auto range = this->free_guest_physical_ranges_.begin();
+                    const auto page_gpa = range->first;
+                    const auto range_end = range->second;
+                    if (page_gpa + page_size < range_end)
+                    {
+                        auto node = this->free_guest_physical_ranges_.extract(range);
+                        node.key() = page_gpa + page_size;
+                        this->free_guest_physical_ranges_.insert(std::move(node));
+                    }
+                    else
+                    {
+                        this->free_guest_physical_ranges_.erase(range);
+                    }
+                    return page_gpa;
+                }
+
                 const auto page_gpa = this->next_guest_physical_page_;
                 if (page_gpa >= internal_page_table_base || internal_page_table_base - page_gpa < page_size)
                 {
@@ -1688,8 +3314,86 @@ namespace sogen::kvm
                 return page_gpa;
             }
 
-            uint64_t ensure_guest_physical_page(mapped_page& page)
+            void release_guest_physical_range(const uint64_t range_begin, const uint64_t range_end)
             {
+                if (range_end <= range_begin)
+                {
+                    return;
+                }
+
+                auto next = this->free_guest_physical_ranges_.lower_bound(range_begin);
+
+                if (next != this->free_guest_physical_ranges_.begin())
+                {
+                    const auto previous = std::prev(next);
+                    if (previous->second > range_begin)
+                    {
+                        throw std::logic_error("Duplicate KVM guest physical page release");
+                    }
+                    if (previous->second == range_begin)
+                    {
+                        if (next != this->free_guest_physical_ranges_.end())
+                        {
+                            if (next->first < range_end)
+                            {
+                                throw std::logic_error("Duplicate KVM guest physical page release");
+                            }
+                            if (next->first == range_end)
+                            {
+                                previous->second = next->second;
+                                this->free_guest_physical_ranges_.erase(next);
+                                return;
+                            }
+                        }
+                        previous->second = range_end;
+                        return;
+                    }
+                }
+
+                if (next != this->free_guest_physical_ranges_.end())
+                {
+                    if (next->first < range_end)
+                    {
+                        throw std::logic_error("Duplicate KVM guest physical page release");
+                    }
+                    if (next->first == range_end)
+                    {
+                        auto node = this->free_guest_physical_ranges_.extract(next);
+                        node.key() = range_begin;
+                        this->free_guest_physical_ranges_.insert(std::move(node));
+                        return;
+                    }
+                }
+
+                this->free_guest_physical_ranges_.emplace(range_begin, range_end);
+            }
+
+            void release_guest_physical_page(const uint64_t page_gpa)
+            {
+                this->release_guest_physical_range(page_gpa, page_gpa + page_size);
+            }
+
+            void release_detached_page(std::unique_ptr<mapped_page> page)
+            {
+                if (!page || !page->physical_page)
+                {
+                    return;
+                }
+                const auto physical_page = *page->physical_page;
+                this->coverage_writable_gpas_.erase(physical_page);
+                this->gpa_pages_.erase(physical_page);
+                this->dirty_gpas_.erase(physical_page);
+                this->permanent_dirty_.erase(physical_page);
+                if (physical_page >= guest_physical_page_base && physical_page < internal_page_table_base)
+                {
+                    this->release_guest_physical_page(physical_page);
+                }
+                this->rebuild_mappings_range(physical_page, physical_page + page_size);
+            }
+
+            uint64_t ensure_guest_physical_page(mapped_page& page, const uint64_t guest_address)
+            {
+                page.guest_address = guest_address;
                 if (!page.physical_page)
                 {
                     page.physical_page = this->allocate_guest_physical_page();
@@ -1702,14 +3406,18 @@ namespace sogen::kvm
                 return *page.physical_page;
             }
 
-            void ensure_virtual_mapping(uint64_t guest_address, uint64_t physical_page, bool user_accessible = true)
+            void ensure_virtual_mapping(uint64_t guest_address, uint64_t physical_page, bool user_accessible = true,
+                                        bool no_execute = false)
             {
-                detail::ensure_virtual_mapping(
-                    this->page_table_views_, this->pml4_gpa_,
-                    [this](const bool executable, const bool map_into_guest) {
-                        return this->allocate_internal_page(executable, map_into_guest);
-                    },
-                    guest_address, physical_page, user_accessible);
+                if (detail::ensure_virtual_mapping(
+                        this->page_table_views_, this->pml4_gpa_,
+                        [this](const bool executable, const bool map_into_guest) {
+                            return this->allocate_internal_page(executable, map_into_guest);
+                        },
+                        guest_address, physical_page, user_accessible, no_execute))
+                {
+                    this->tlb_flush_needed_ = true;
+                }
             }
 
             // Defer the (O(total mappings)) memslot reconciliation. A single high-level memory operation can
@@ -1719,7 +3427,29 @@ namespace sogen::kvm
             // host pointers, not memslots), so they need only be current when the vCPU actually runs.
             void rebuild_mappings()
             {
+                this->full_memslot_sync_needed_ = true;
                 this->mappings_dirty_ = true;
+            }
+
+            void rebuild_mappings_range(const uint64_t gpa_begin, const uint64_t gpa_end)
+            {
+                if (gpa_end <= gpa_begin)
+                {
+                    return;
+                }
+
+                this->mappings_dirty_ = true;
+                if (!this->dirty_memslot_ranges_.empty())
+                {
+                    auto& last = this->dirty_memslot_ranges_.back();
+                    if (gpa_begin <= last.second && gpa_end >= last.first)
+                    {
+                        last.first = (std::min)(last.first, gpa_begin);
+                        last.second = (std::max)(last.second, gpa_end);
+                        return;
+                    }
+                }
+                this->dirty_memslot_ranges_.emplace_back(gpa_begin, gpa_end);
             }
 
             void flush_dirty_mappings()
@@ -1733,58 +3463,83 @@ namespace sogen::kvm
                 this->synchronize_memslots();
             }
 
-            void synchronize_memslots()
+            void synchronize_memslots_in_range(const uint64_t range_begin, const uint64_t range_end, const bool full_scan)
             {
-                // Project mapped_pages_ onto the desired memslot layout (physically contiguous,
-                // host-contiguous runs of pages with the same flags become one memslot), then reconcile it
-                // against the slots that are already installed, only deleting/creating the ones that
-                // actually change. Every KVM_SET_USER_MEMORY_REGION forces an NPT/TLB rebuild, so leaving
-                // unchanged slots in place is what keeps a memory operation from costing O(total mappings)
-                // each time.
-                struct desired_page
-                {
-                    uint64_t gpa = 0;
-                    uint8_t* host = nullptr;
-                    uint32_t flags = 0;
+                const auto gpa_start = full_scan ? this->gpa_pages_.cbegin() : this->gpa_pages_.lower_bound(range_begin);
+                const auto gpa_stop = full_scan ? this->gpa_pages_.cend() : this->gpa_pages_.lower_bound(range_end);
+
+                std::map<uint64_t, installed_memslot> desired{};
+                bool have_run = false;
+                uint64_t run_gpa = 0;
+                uint8_t* run_host = nullptr;
+                uint32_t run_flags = 0;
+                size_t run_size = 0;
+                const auto flush_run = [&] {
+                    if (have_run)
+                    {
+                        desired[run_gpa] = installed_memslot{.size = run_size, .host = run_host, .flags = run_flags};
+                        have_run = false;
+                    }
                 };
 
-                // Iterate the GPA-sorted view directly: it is already ordered and deduplicated (unique
-                // physical addresses), so no per-flush sort or std::map rebuild is needed even with
-                // hundreds of thousands of mapped pages.
-                std::vector<desired_page> pages{};
-                pages.reserve(this->gpa_pages_.size());
-                for (const auto& [gpa, page] : this->gpa_pages_)
+                for (auto it = gpa_start; it != gpa_stop; ++it)
                 {
+                    const auto gpa = it->first;
+                    const auto* const page = it->second;
                     if (!page || page->host_page == nullptr || page->permissions == memory_permission::none)
                     {
                         continue;
                     }
 
-                    pages.push_back(desired_page{
-                        .gpa = gpa, .host = static_cast<uint8_t*>(page->host_page), .flags = this->to_kvm_map_flags(page->permissions)});
-                }
-
-                std::map<uint64_t, installed_memslot> desired{};
-                for (size_t i = 0; i < pages.size();)
-                {
-                    const auto run_gpa = pages[i].gpa;
-                    auto* const run_host_base = pages[i].host;
-                    const auto run_flags = pages[i].flags;
-
-                    size_t run_size = page_size;
-                    size_t j = i + 1;
-                    while (j < pages.size() && pages[j].gpa == run_gpa + run_size && pages[j].host == run_host_base + run_size &&
-                           pages[j].flags == run_flags)
+                    auto* const host = static_cast<uint8_t*>(page->host_page);
+                    const auto flags = this->to_kvm_map_flags(page->permissions, gpa);
+                    if (have_run && gpa == run_gpa + run_size && host == run_host + run_size && flags == run_flags)
                     {
                         run_size += page_size;
-                        ++j;
+                        continue;
                     }
 
-                    desired[run_gpa] = installed_memslot{.size = run_size, .host = run_host_base, .flags = run_flags};
-                    i = j;
+                    flush_run();
+                    run_gpa = gpa;
+                    run_host = host;
+                    run_flags = flags;
+                    run_size = page_size;
+                    have_run = true;
+                }
+                flush_run();
+
+                const auto slot_start = full_scan ? this->current_slots_.begin() : this->current_slots_.lower_bound(range_begin);
+                const auto slot_stop = full_scan ? this->current_slots_.end() : this->current_slots_.lower_bound(range_end);
+
+                bool has_slot_deletions = false;
+                for (auto it = slot_start; it != slot_stop; ++it)
+                {
+                    const auto entry = desired.find(it->first);
+                    if (entry == desired.end() || entry->second.size != it->second.size || entry->second.host != it->second.host ||
+                        entry->second.flags != it->second.flags)
+                    {
+                        has_slot_deletions = true;
+                        break;
+                    }
                 }
 
-                for (auto it = this->current_slots_.begin(); it != this->current_slots_.end();)
+                if (has_slot_deletions && this->log_dirty_pages_)
+                {
+                    this->ensure_dirty_ring_harvested();
+                    if (this->dirty_ring_ == nullptr)
+                    {
+                        for (auto it = slot_start; it != slot_stop; ++it)
+                        {
+                            if ((it->second.flags & KVM_MEM_LOG_DIRTY_PAGES) != 0 && !this->queried_slots_.contains(it->first))
+                            {
+                                this->query_dirty_slot(it->first, it->second.id, it->second.size);
+                                this->queried_slots_.insert(it->first);
+                            }
+                        }
+                    }
+                }
+
+                for (auto it = slot_start; it != slot_stop;)
                 {
                     const auto entry = desired.find(it->first);
                     if (entry != desired.end() && entry->second.size == it->second.size && entry->second.host == it->second.host &&
@@ -1795,6 +3550,7 @@ namespace sogen::kvm
                     }
                     else
                     {
+                        this->queried_slots_.erase(it->first);
                         this->delete_memslot(it->second.id);
                         it = this->current_slots_.erase(it);
                     }
@@ -1805,6 +3561,84 @@ namespace sogen::kvm
                     const auto slot = this->allocate_slot_id();
                     this->set_memslot(slot, run_gpa, run.size, run.host, run.flags);
                     this->current_slots_[run_gpa] = installed_memslot{.id = slot, .size = run.size, .host = run.host, .flags = run.flags};
+                    this->slot_gpas_[static_cast<uint32_t>(slot)] = run_gpa;
+                    if (this->log_dirty_pages_ && (run.flags & KVM_MEM_LOG_DIRTY_PAGES) != 0)
+                    {
+                        if (this->dirty_ring_ == nullptr && this->manual_dirty_log_)
+                        {
+                            this->clear_dirty_slot(static_cast<uint32_t>(slot), run.size);
+                        }
+                    }
+                }
+            }
+
+            void synchronize_memslots()
+            {
+                const bool full_scan = this->full_memslot_sync_needed_ || this->dirty_memslot_ranges_.empty();
+                this->full_memslot_sync_needed_ = false;
+                auto dirty_ranges = std::move(this->dirty_memslot_ranges_);
+                this->dirty_memslot_ranges_.clear();
+
+                if (full_scan)
+                {
+                    this->synchronize_memslots_in_range(0, UINT64_MAX, true);
+                    return;
+                }
+
+                // Expand each dirty range to cover existing memslots that overlap it. Avoid coalescing
+                // merely abutting valid slots unless slot pressure is high, since deleting a valid memslot
+                // forces KVM's synchronize_srcu() (~0.3-1 ms) solely to merge adjacent slots.
+                const bool coalesce_abutting =
+                    this->max_memslots_ > 0 && this->current_slots_.size() > static_cast<size_t>(this->max_memslots_) / 2;
+                std::vector<std::pair<uint64_t, uint64_t>> expanded{};
+                expanded.reserve(dirty_ranges.size());
+                for (auto [lo, hi] : dirty_ranges)
+                {
+                    if (!this->current_slots_.empty())
+                    {
+                        auto before = this->current_slots_.upper_bound(lo);
+                        if (before != this->current_slots_.begin())
+                        {
+                            --before;
+                            const auto prev_end = before->first + before->second.size;
+                            if (coalesce_abutting ? (prev_end >= lo) : (prev_end > lo))
+                            {
+                                lo = (std::min)(lo, before->first);
+                                hi = (std::max)(hi, prev_end);
+                            }
+                        }
+
+                        auto at_end = this->current_slots_.upper_bound(hi);
+                        if (at_end != this->current_slots_.begin())
+                        {
+                            --at_end;
+                            const auto end_slot_end = at_end->first + at_end->second.size;
+                            if ((coalesce_abutting ? (at_end->first <= hi) : (at_end->first < hi)) && end_slot_end > hi)
+                            {
+                                hi = end_slot_end;
+                            }
+                        }
+                    }
+                    expanded.emplace_back(lo, hi);
+                }
+
+                std::ranges::sort(expanded);
+                std::vector<std::pair<uint64_t, uint64_t>> merged{};
+                for (const auto& [lo, hi] : expanded)
+                {
+                    if (!merged.empty() && lo <= merged.back().second)
+                    {
+                        merged.back().second = (std::max)(merged.back().second, hi);
+                    }
+                    else
+                    {
+                        merged.emplace_back(lo, hi);
+                    }
+                }
+
+                for (const auto& [lo, hi] : merged)
+                {
+                    this->synchronize_memslots_in_range(lo, hi, false);
                 }
             }
 
@@ -1849,10 +3683,11 @@ namespace sogen::kvm
                 region.slot = static_cast<uint32_t>(slot);
                 region.memory_size = 0;
                 check_ioctl_result(::ioctl(this->vm_fd_.get(), KVM_SET_USER_MEMORY_REGION, &region), "KVM_SET_USER_MEMORY_REGION");
+                this->slot_gpas_.erase(static_cast<uint32_t>(slot));
                 this->free_slot_ids_.push_back(slot);
             }
 
-            uint32_t to_kvm_map_flags(memory_permission permissions) const
+            uint32_t to_kvm_map_flags(memory_permission permissions, const uint64_t physical_page = 0) const
             {
                 if (permissions == memory_permission::none)
                 {
@@ -1860,12 +3695,144 @@ namespace sogen::kvm
                 }
 
                 uint32_t flags = 0;
-                if (this->readonly_mem_supported_ && (permissions & memory_permission::write) == memory_permission::none)
+                const bool writable = (permissions & memory_permission::write) != memory_permission::none;
+                const bool coverage_writable = physical_page != 0 && this->coverage_writable_gpas_.contains(physical_page);
+                if (!writable && !coverage_writable && this->readonly_mem_supported_)
                 {
                     flags |= KVM_MEM_READONLY;
                 }
+                else if (writable && this->log_dirty_pages_)
+                {
+                    flags |= KVM_MEM_LOG_DIRTY_PAGES;
+                }
 
                 return flags;
+            }
+
+            void mark_dirty_range(const uint64_t address, const size_t size)
+            {
+                if (!this->log_dirty_pages_ || size == 0)
+                {
+                    return;
+                }
+
+                const auto first = detail::align_down_to_page(address);
+                const auto last = detail::align_down_to_page(address + size - 1);
+                for (uint64_t page = first;; page += page_size)
+                {
+                    const auto it = this->mapped_pages_.find(page);
+                    if (it != this->mapped_pages_.end() && it->second && it->second->physical_page)
+                    {
+                        this->dirty_gpas_.insert(*it->second->physical_page);
+                    }
+                    if (page == last)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            std::map<uint64_t, installed_memslot>::const_iterator find_memslot(const uint64_t gpa) const
+            {
+                auto it = this->current_slots_.upper_bound(gpa);
+                if (it == this->current_slots_.begin())
+                {
+                    return this->current_slots_.end();
+                }
+
+                --it;
+                if (gpa >= it->first && gpa < it->first + it->second.size)
+                {
+                    return it;
+                }
+
+                return this->current_slots_.end();
+            }
+
+            void ensure_dirty_ring_harvested()
+            {
+                if (this->dirty_ring_ == nullptr || this->dirty_ring_harvested_)
+                {
+                    return;
+                }
+
+#if defined(KVM_CAP_DIRTY_LOG_RING) && defined(KVM_RESET_DIRTY_RINGS)
+                bool harvested = false;
+                while (true)
+                {
+                    auto& entry = this->dirty_ring_[this->dirty_ring_index_ % this->dirty_ring_size_];
+                    const auto flags = std::atomic_ref<uint32_t>(entry.flags).load(std::memory_order_acquire);
+                    if ((flags & KVM_DIRTY_GFN_F_DIRTY) == 0)
+                    {
+                        break;
+                    }
+
+                    if (const auto slot = this->slot_gpas_.find(entry.slot); slot != this->slot_gpas_.end())
+                    {
+                        this->dirty_gpas_.insert(slot->second + static_cast<uint64_t>(entry.offset) * page_size);
+                    }
+                    std::atomic_ref<uint32_t>(entry.flags).store(flags | KVM_DIRTY_GFN_F_RESET, std::memory_order_release);
+                    this->dirty_ring_index_ = (this->dirty_ring_index_ + 1) % this->dirty_ring_size_;
+                    harvested = true;
+                }
+
+                if (harvested)
+                {
+                    check_ioctl_result(::ioctl(this->vm_fd_.get(), KVM_RESET_DIRTY_RINGS, 0), "KVM_RESET_DIRTY_RINGS");
+                }
+#endif
+                this->dirty_ring_harvested_ = true;
+            }
+
+            void query_dirty_slot(const uint64_t slot_gpa, const int id, const size_t size)
+            {
+                const auto pages = (size + page_size - 1) / page_size;
+                auto& words = this->dirty_buffers_[slot_gpa];
+                words.assign((pages + 63) / 64, 0);
+
+                kvm_dirty_log log{};
+                log.slot = static_cast<uint32_t>(id);
+                log.dirty_bitmap = words.data();
+                if (::ioctl(this->vm_fd_.get(), KVM_GET_DIRTY_LOG, &log) < 0)
+                {
+                    throw_errno("KVM_GET_DIRTY_LOG");
+                }
+
+                for (size_t word_index = 0; word_index < words.size(); ++word_index)
+                {
+                    auto word = words[word_index];
+                    while (word != 0)
+                    {
+                        const auto bit = static_cast<size_t>(std::countr_zero(word));
+                        const auto page_index = word_index * 64 + bit;
+                        if (page_index < pages)
+                        {
+                            this->dirty_gpas_.insert(slot_gpa + page_index * page_size);
+                        }
+                        word &= word - 1;
+                    }
+                }
+            }
+
+            void clear_dirty_slot(const uint32_t id, const size_t size)
+            {
+#if defined(KVM_CLEAR_DIRTY_LOG)
+                const auto pages = static_cast<uint32_t>((size + page_size - 1) / page_size);
+                this->clear_dirty_buffer_.assign((pages + 63) / 64, ~uint64_t{0});
+
+                kvm_clear_dirty_log log{};
+                log.slot = id;
+                log.num_pages = pages;
+                log.first_page = 0;
+                log.dirty_bitmap = this->clear_dirty_buffer_.data();
+                if (::ioctl(this->vm_fd_.get(), KVM_CLEAR_DIRTY_LOG, &log) < 0)
+                {
+                    throw_errno("KVM_CLEAR_DIRTY_LOG");
+                }
+#else
+                (void)id;
+                (void)size;
+#endif
             }
 
             void refresh_mmio_pages()
@@ -2103,9 +4070,10 @@ namespace sogen::kvm
                     return true;
                 }
 
-                for (auto& [_, hook] : this->memory_violation_hooks_)
+                for (size_t i = this->memory_violation_hooks_.size(); i > 0; --i)
                 {
-                    const auto result = hook(*this, violation_address, mmio.len, operation, violation_type);
+                    const auto result =
+                        this->memory_violation_hooks_[i - 1].second(*this, violation_address, mmio.len, operation, violation_type);
                     if (result == memory_violation_continuation::restart && is_accessible())
                     {
                         this->complete_mmio_from_guest_memory(violation_address);
@@ -2131,11 +4099,19 @@ namespace sogen::kvm
                 if (exception == 14 && !this->memory_violation_hooks_.empty())
                 {
                     const auto fault_address = this->reg<uint64_t>(x86_register::cr2);
-                    const auto operation = (error_code & 0x2) ? memory_operation::write : memory_operation::read;
-                    const auto type = (error_code & 0x1) ? memory_violation_type::protection : memory_violation_type::unmapped;
-                    for (auto& [_, hook] : this->memory_violation_hooks_)
+                    memory_operation operation = memory_operation::read;
+                    if ((error_code & 0x10) != 0)
                     {
-                        const auto result = hook(*this, fault_address, 1, operation, type);
+                        operation = memory_operation::exec;
+                    }
+                    else if ((error_code & 0x2) != 0)
+                    {
+                        operation = memory_operation::write;
+                    }
+                    const auto type = (error_code & 0x1) ? memory_violation_type::protection : memory_violation_type::unmapped;
+                    for (size_t i = this->memory_violation_hooks_.size(); i > 0; --i)
+                    {
+                        const auto result = this->memory_violation_hooks_[i - 1].second(*this, fault_address, 1, operation, type);
                         if (result == memory_violation_continuation::resume || result == memory_violation_continuation::restart)
                         {
                             return true;
@@ -2171,6 +4147,133 @@ namespace sogen::kvm
                 detail::exception_frame frame{};
                 this->read_memory(frame_address, &frame, sizeof(frame));
 
+                // Recover from a page fault during fast CPL0 ret emulation (corrupted guest ESP/RSP) by
+                // redirecting back to .Lcoverage_restore so ring-3 takes the native #PF at the ret instruction.
+                if (vector == 14 && frame.cs == kernel_code_selector && this->coverage_handler_page_ != 0 &&
+                    (frame.rip == this->coverage_fast_ret32_load_rip_ || frame.rip == this->coverage_fast_ret64_load_rip_))
+                {
+                    frame.rip = this->coverage_restore_rip_;
+                    this->write_memory(frame_address, &frame, sizeof(frame));
+                    regs.rsp = frame_address;
+                    regs.rip = this->iretq_trampoline_ + 11;
+                    this->set_regs(regs);
+                    return true;
+                }
+
+                if ((vector == breakpoint_interrupt || vector == 1) && this->coverage_flush_requested_)
+                {
+                    this->coverage_flush_requested_ = false;
+                    if (this->static_coverage_active_)
+                    {
+                        if (vector == breakpoint_interrupt && frame.rip > 0)
+                        {
+                            frame.rip -= 1;
+                        }
+                        return this->resume_from_exception_frame(frame, frame_address, regs);
+                    }
+                    if (vector == breakpoint_interrupt && frame.rip > 0)
+                    {
+                        const auto bp_address = frame.rip - 1;
+                        frame.rip = bp_address;
+                        const auto patch = this->coverage_patches_.find(bp_address);
+                        if (patch != this->coverage_patches_.end() && patch->second.kind == coverage_patch_kind::frontier)
+                        {
+                            this->discover_reachable_coverage_blocks(bp_address, static_cast<uint16_t>(frame.cs));
+                            if (this->coverage_blocks_.contains(bp_address))
+                            {
+                                this->report_execution_coverage(bp_address);
+                            }
+                            else
+                            {
+                                this->retire_block_coverage_patch(bp_address);
+                            }
+                        }
+                    }
+                    else if (vector == 1)
+                    {
+                        this->mark_coverage_target_discovered(frame.rip);
+                    }
+                    return this->resume_from_exception_frame(frame, frame_address, regs);
+                }
+
+                if (vector == 1 && this->pending_writable_exec_page_replant_)
+                {
+                    if (this->handle_writable_exec_page_replant_debug(frame, frame_address, regs))
+                    {
+                        return true;
+                    }
+                }
+
+                if (vector == 14 && (error_code & 0x1B) == 0x3)
+                {
+                    const auto fault_address = this->reg<uint64_t>(x86_register::cr2);
+                    const auto page_va = detail::align_down_to_page(fault_address);
+                    if (const auto page_it = this->mapped_pages_.find(page_va);
+                        page_it != this->mapped_pages_.end() && page_it->second &&
+                        ((error_code & 0x4) == 0 || page_it->second->user_accessible) &&
+                        (page_it->second->permissions & memory_permission::write) != memory_permission::none)
+                    {
+                        const bool had_coverage = this->has_planted_coverage_patch_on_page(page_va);
+                        const bool had_exec_hook = this->has_planted_execution_hook_on_page(page_va);
+                        const bool was_rwx_protected = this->rwx_write_protected_pages_.contains(page_va);
+                        const auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_va);
+                        const bool pte_now_writable = pte != nullptr && (*pte & detail::page_table_entry_writable) != 0;
+                        if (had_coverage || had_exec_hook || was_rwx_protected || pte_now_writable)
+                        {
+                            if (had_coverage)
+                            {
+                                if (!this->coverage_patches_.empty() || !this->coverage_blocks_.empty())
+                                {
+                                    this->erase_coverage_range(page_va, page_size, true);
+                                    this->dynamic_coverage_retired_pages_.insert(page_va);
+                                }
+                                if (!this->static_coverage_blocks_.empty())
+                                {
+                                    this->retire_static_coverage_range(page_va, page_size);
+                                }
+                            }
+                            if (had_exec_hook)
+                            {
+                                this->unplant_execution_hook_range(page_va, page_size);
+                                this->pending_writable_exec_page_replant_ = page_va;
+                                this->pending_writable_exec_page_had_tf_ = (frame.rflags & (uint64_t{1} << 8)) != 0;
+                                frame.rflags |= (uint64_t{1} << 8);
+                            }
+                            else
+                            {
+                                this->sync_patched_page_write_protection(page_va);
+                            }
+                            return this->resume_from_exception_frame(frame, frame_address, regs);
+                        }
+                    }
+                }
+
+                if (vector == 1 && this->pending_execution_hook_rearm_)
+                {
+                    if (this->handle_execution_hook_rearm_debug(frame, frame_address, regs))
+                    {
+                        return true;
+                    }
+                }
+
+                if (vector == breakpoint_interrupt && frame.rip > 0)
+                {
+                    const auto bp_address = frame.rip - 1;
+                    if (const auto patch_it = this->execution_hook_patches_.find(bp_address);
+                        patch_it != this->execution_hook_patches_.end() && patch_it->second.planted)
+                    {
+                        return this->handle_execution_hook_breakpoint(bp_address, frame, frame_address, regs);
+                    }
+                }
+
+                const bool had_pending_rearm = this->pending_execution_hook_rearm_.has_value();
+                const auto pending_rearm_addr = this->pending_execution_hook_rearm_.value_or(0);
+                const bool pending_rearm_had_tf = this->pending_execution_hook_rearm_had_tf_;
+                if (had_pending_rearm && !pending_rearm_had_tf)
+                {
+                    frame.rflags &= ~(uint64_t{1} << 8);
+                }
+
                 this->set_regs(regs);
                 this->set_sregs(this->get_sregs());
                 // Compatibility selectors are exposed only through the cache while callbacks run.
@@ -2180,12 +4283,46 @@ namespace sogen::kvm
                 if (result.return_frame)
                 {
                     this->write_memory(frame_address, &*result.return_frame, sizeof(*result.return_frame));
+                    this->compat_entry_pending_ = false;
+                }
+
+                if (had_pending_rearm && this->pending_execution_hook_rearm_ == pending_rearm_addr)
+                {
+                    const auto resume_rip = result.return_frame ? result.return_frame->rip : this->regs_cache_.rip;
+                    if (resume_rip != pending_rearm_addr)
+                    {
+                        this->pending_execution_hook_rearm_.reset();
+                        this->pending_execution_hook_rearm_had_tf_ = false;
+                        if (this->execution_hook_patches_.contains(pending_rearm_addr))
+                        {
+                            this->plant_execution_hook_patch(pending_rearm_addr);
+                        }
+                    }
+                    else if (!this->stop_requested_)
+                    {
+                        if (result.return_frame)
+                        {
+                            auto updated_frame = *result.return_frame;
+                            updated_frame.rflags |= (uint64_t{1} << 8);
+                            this->write_memory(frame_address, &updated_frame, sizeof(updated_frame));
+                        }
+                        else
+                        {
+                            this->regs_cache_.rflags |= (uint64_t{1} << 8);
+                            this->regs_cache_dirty_ = true;
+                        }
+                    }
                 }
                 return result.handled;
             }
 
             void clear_pending_exception_state()
             {
+                if (!this->vcpu_events_may_be_dirty_)
+                {
+                    return;
+                }
+
                 // After the synthetic IDT has delivered an exception and we have rewound the vCPU to the
                 // faulting context, KVM may still hold a pending exception/interrupt event. On AMD (SVM)
                 // that stale event gets re-injected on the next entry, cascading into a triple fault;
@@ -2197,18 +4334,38 @@ namespace sogen::kvm
                     return;
                 }
 
+                // Linux KVM hides exception.injected/pending in KVM_GET_VCPU_EVENTS for software
+                // exceptions (#BP=3, #OF=4) and interrupt.injected for software interrupts (INT n),
+                // while leaving .nr populated. If the caller subsequently changes RIP (e.g. on a
+                // thread switch), that hidden event would be injected into the new thread at RIP+1.
+                // Check .nr and interrupt.shadow too, and zero them when clearing.
+                if (events.exception.injected == 0 && events.exception.pending == 0 && events.exception.nr == 0 &&
+                    events.exception.has_error_code == 0 && events.exception_has_payload == 0 && events.interrupt.injected == 0 &&
+                    events.interrupt.nr == 0 && events.interrupt.soft == 0 && events.interrupt.shadow == 0 && events.nmi.injected == 0 &&
+                    events.nmi.pending == 0)
+                {
+                    this->vcpu_events_may_be_dirty_ = false;
+                    return;
+                }
+
                 events.exception.injected = 0;
                 events.exception.pending = 0;
+                events.exception.nr = 0;
                 events.exception.has_error_code = 0;
                 events.exception.error_code = 0;
                 events.exception_has_payload = 0;
                 events.exception_payload = 0;
                 events.interrupt.injected = 0;
+                events.interrupt.nr = 0;
+                events.interrupt.soft = 0;
                 events.interrupt.shadow = 0;
                 events.nmi.injected = 0;
                 events.nmi.pending = 0;
 
-                (void)::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events);
+                if (::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events) == 0)
+                {
+                    this->vcpu_events_may_be_dirty_ = false;
+                }
             }
 
             bool handle_debug_exit()
@@ -2248,8 +4405,23 @@ namespace sogen::kvm
 
                 const auto post_syscall_rcx = regs.rcx;
                 const auto post_syscall_r10 = regs.r10;
-                const auto saved_rflags = regs.r11;
+                auto saved_rflags = regs.r11;
                 const auto pre_syscall_rip = post_syscall_rcx - syscall_instruction_size;
+
+                if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == pre_syscall_rip)
+                {
+                    if (!this->pending_execution_hook_rearm_had_tf_)
+                    {
+                        saved_rflags &= ~(uint64_t{1} << 8);
+                    }
+                    const auto rearm_address = *this->pending_execution_hook_rearm_;
+                    this->pending_execution_hook_rearm_.reset();
+                    this->pending_execution_hook_rearm_had_tf_ = false;
+                    if (this->execution_hook_patches_.contains(rearm_address))
+                    {
+                        this->plant_execution_hook_patch(rearm_address);
+                    }
+                }
 
                 regs.rip = pre_syscall_rip;
                 regs.rcx = post_syscall_r10;
@@ -2356,6 +4528,8 @@ namespace sogen::kvm
                 {
                     check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_SREGS, &this->sregs_cache_), "KVM_GET_SREGS");
                     this->sregs_cache_valid_ = true;
+                    this->kvm_live_cr4_ = this->sregs_cache_.cr4;
+                    this->kvm_live_cr4_valid_ = true;
                 }
                 return this->sregs_cache_;
             }
@@ -2367,35 +4541,185 @@ namespace sogen::kvm
                 this->sregs_cache_dirty_ = true;
             }
 
+            void flush_translation_cache()
+            {
+                if (!this->kvm_live_cr4_valid_)
+                {
+                    kvm_sregs live{};
+                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_SREGS, &live), "KVM_GET_SREGS");
+                    this->kvm_live_cr4_ = live.cr4;
+                    this->kvm_live_cr4_valid_ = true;
+                }
+
+                // Toggling CR4.PGE relative to KVM's currently loaded CR4 forces KVM_REQ_TLB_FLUSH_GUEST
+                // on both Intel VMX and AMD SVM even when CR3 is unchanged (Linux 6.x+/7.0 skip TLB flush
+                // on identical CR3). Sogen never sets PTE_GLOBAL, so leaving PGE flipped until the next
+                // flush avoids the extra KVM_SET_SREGS round-trip and rides on KVM_SYNC_X86_SREGS.
+                auto sregs = this->get_sregs();
+                if (((sregs.cr4 ^ this->kvm_live_cr4_) & (1ull << 7)) == 0)
+                {
+                    sregs.cr4 ^= (1ull << 7);
+                }
+                this->set_sregs(sregs);
+            }
+
             void flush_register_cache()
             {
                 if (this->regs_cache_dirty_)
                 {
-                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_REGS, &this->regs_cache_), "KVM_SET_REGS");
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_REGS)
+                    if (this->synchronized_registers_)
+                    {
+                        this->run_->s.regs.regs = this->regs_cache_;
+                        this->run_->kvm_dirty_regs |= KVM_SYNC_X86_REGS;
+                    }
+                    else
+#endif
+                    {
+                        check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_REGS, &this->regs_cache_), "KVM_SET_REGS");
+                    }
                     this->regs_cache_dirty_ = false;
                 }
                 if (this->sregs_cache_dirty_)
                 {
-                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_SREGS, &this->sregs_cache_), "KVM_SET_SREGS");
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_SREGS)
+                    if (this->synchronized_registers_)
+                    {
+                        this->run_->s.regs.sregs = this->sregs_cache_;
+                        this->run_->kvm_dirty_regs |= KVM_SYNC_X86_SREGS;
+                    }
+                    else
+#endif
+                    {
+                        check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_SREGS, &this->sregs_cache_), "KVM_SET_SREGS");
+                        this->kvm_live_cr4_ = this->sregs_cache_.cr4;
+                        this->kvm_live_cr4_valid_ = true;
+                    }
                     this->sregs_cache_dirty_ = false;
+                }
+                if (this->debugregs_cache_dirty_)
+                {
+                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_DEBUGREGS, &this->debugregs_cache_), "KVM_SET_DEBUGREGS");
+                    this->debugregs_cache_dirty_ = false;
                 }
             }
 
-            void invalidate_register_cache()
+            void invalidate_register_cache(const bool sync_from_run = false)
             {
-                this->regs_cache_valid_ = false;
-                this->sregs_cache_valid_ = false;
+                this->debugregs_cache_valid_ = false;
+#if defined(KVM_CAP_SYNC_REGS) && defined(KVM_SYNC_X86_REGS) && defined(KVM_SYNC_X86_SREGS)
+                if (this->synchronized_registers_)
+                {
+                    // If KVM_RUN returned early (e.g. -EINTR from immediate_exit or a pending signal
+                    // before sync_regs() consumed kvm_dirty_regs), reclaim any unconsumed register sets
+                    // back into the dirty cache so subsequent KVM_GET_REGS/KVM_GET_SREGS reads cannot
+                    // clobber them with stale kernel state from a previously scheduled thread.
+                    const auto unconsumed_dirty = this->run_->kvm_dirty_regs;
+                    if ((unconsumed_dirty & KVM_SYNC_X86_REGS) != 0)
+                    {
+                        this->regs_cache_ = this->run_->s.regs.regs;
+                        this->regs_cache_valid_ = true;
+                        this->regs_cache_dirty_ = true;
+                        this->run_->kvm_dirty_regs &= ~KVM_SYNC_X86_REGS;
+                    }
+                    if ((unconsumed_dirty & KVM_SYNC_X86_SREGS) != 0)
+                    {
+                        this->sregs_cache_ = this->run_->s.regs.sregs;
+                        this->sregs_cache_valid_ = true;
+                        this->sregs_cache_dirty_ = true;
+                        this->kvm_live_cr4_valid_ = false;
+                        this->run_->kvm_dirty_regs &= ~KVM_SYNC_X86_SREGS;
+                    }
+
+                    if (sync_from_run)
+                    {
+                        if (!this->regs_cache_dirty_)
+                        {
+                            if ((this->run_->kvm_valid_regs & KVM_SYNC_X86_REGS) != 0)
+                            {
+                                this->regs_cache_ = this->run_->s.regs.regs;
+                                this->regs_cache_valid_ = true;
+                            }
+                            else
+                            {
+                                this->regs_cache_valid_ = false;
+                            }
+                        }
+
+                        if (!this->sregs_cache_dirty_)
+                        {
+                            if ((this->run_->kvm_valid_regs & KVM_SYNC_X86_SREGS) != 0)
+                            {
+                                this->sregs_cache_ = this->run_->s.regs.sregs;
+                                this->sregs_cache_valid_ = true;
+                                this->kvm_live_cr4_ = this->sregs_cache_.cr4;
+                                this->kvm_live_cr4_valid_ = true;
+                            }
+                            else
+                            {
+                                this->sregs_cache_valid_ = false;
+                                this->kvm_live_cr4_valid_ = false;
+                            }
+                        }
+                        return;
+                    }
+                }
+#else
+                (void)sync_from_run;
+#endif
+                if (!this->regs_cache_dirty_)
+                {
+                    this->regs_cache_valid_ = false;
+                }
+                if (!this->sregs_cache_dirty_)
+                {
+                    this->sregs_cache_valid_ = false;
+                    this->kvm_live_cr4_valid_ = false;
+                }
             }
 
             kvm_fpu get_fpu() const
             {
                 kvm_fpu fpu{};
                 check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_FPU, &fpu), "KVM_GET_FPU");
+                if (this->xcr0_mask_ != 0)
+                {
+                    const auto xsave = this->get_xsave();
+                    const auto* raw = reinterpret_cast<const uint8_t*>(xsave.data());
+                    uint64_t xstate_bv{};
+                    std::memcpy(&xstate_bv, raw + 512, sizeof(xstate_bv));
+                    if ((xstate_bv & 0x2ull) != 0)
+                    {
+                        std::memcpy(&fpu.mxcsr, raw + 24, sizeof(fpu.mxcsr));
+                    }
+                }
                 return fpu;
             }
 
             void set_fpu(const kvm_fpu& fpu)
             {
+                if (this->xcr0_mask_ != 0)
+                {
+                    auto xsave = this->get_xsave();
+                    auto* raw = reinterpret_cast<uint8_t*>(xsave.data());
+                    std::memcpy(raw + 0, &fpu.fcw, sizeof(fpu.fcw));
+                    std::memcpy(raw + 2, &fpu.fsw, sizeof(fpu.fsw));
+                    raw[4] = fpu.ftwx;
+                    raw[5] = 0;
+                    std::memcpy(raw + 6, &fpu.last_opcode, sizeof(fpu.last_opcode));
+                    std::memcpy(raw + 8, &fpu.last_ip, sizeof(fpu.last_ip));
+                    std::memcpy(raw + 16, &fpu.last_dp, sizeof(fpu.last_dp));
+                    std::memcpy(raw + 24, &fpu.mxcsr, sizeof(fpu.mxcsr));
+                    std::memcpy(raw + 32, fpu.fpr, sizeof(fpu.fpr));
+                    std::memcpy(raw + 160, fpu.xmm, sizeof(fpu.xmm));
+                    uint64_t xstate_bv{};
+                    std::memcpy(&xstate_bv, raw + 512, sizeof(xstate_bv));
+                    xstate_bv |= 0x3ull;
+                    std::memcpy(raw + 512, &xstate_bv, sizeof(xstate_bv));
+                    this->set_xsave(xsave);
+                    return;
+                }
+
                 auto mutable_fpu = fpu;
                 check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_FPU, &mutable_fpu), "KVM_SET_FPU");
             }
@@ -2418,15 +4742,23 @@ namespace sogen::kvm
 
             kvm_debugregs get_debugregs() const
             {
-                kvm_debugregs debugregs{};
-                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_DEBUGREGS, &debugregs), "KVM_GET_DEBUGREGS");
-                return debugregs;
+                if (!this->debugregs_cache_valid_)
+                {
+                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_DEBUGREGS, &this->debugregs_cache_), "KVM_GET_DEBUGREGS");
+                    this->debugregs_cache_valid_ = true;
+                }
+                return this->debugregs_cache_;
             }
 
             void set_debugregs(const kvm_debugregs& debugregs)
             {
-                auto mutable_debugregs = debugregs;
-                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_DEBUGREGS, &mutable_debugregs), "KVM_SET_DEBUGREGS");
+                if (this->debugregs_cache_valid_ && std::memcmp(&this->debugregs_cache_, &debugregs, sizeof(debugregs)) == 0)
+                {
+                    return;
+                }
+                this->debugregs_cache_ = debugregs;
+                this->debugregs_cache_valid_ = true;
+                this->debugregs_cache_dirty_ = true;
             }
 
             static __u64* get_gp_register_pointer(kvm_regs& regs, register_name name)
@@ -2495,6 +4827,10 @@ namespace sogen::kvm
                     return sregs.fs;
                 case register_name::gs:
                     return sregs.gs;
+                case register_name::ldtr:
+                    return sregs.ldt;
+                case register_name::tr:
+                    return sregs.tr;
                 default:
                     throw std::runtime_error("Unsupported KVM segment register");
                 }
@@ -2555,6 +4891,2638 @@ namespace sogen::kvm
                 return get_xmm_register_pointer(const_cast<kvm_fpu&>(fpu), name);
             }
 
+            uint16_t code_selector() const
+            {
+                return static_cast<uint16_t>(this->get_sregs().cs.selector);
+            }
+
+            void write_idt_gate(const uint32_t vector, const uint64_t handler, const uint8_t gate_type,
+                                const uint8_t ist_index = exception_ist_index)
+            {
+                auto* idt = static_cast<uint8_t*>(this->mapped_pages_.at(this->exception_idt_page_)->host_page);
+                const uint64_t low = (handler & 0xFFFF) | (static_cast<uint64_t>(kernel_code_selector) << 16) |
+                                     (static_cast<uint64_t>(ist_index & 0x7) << 32) | (static_cast<uint64_t>(gate_type) << 40) |
+                                     (((handler >> 16) & 0xFFFF) << 48);
+                const uint64_t high = (handler >> 32) & 0xFFFFFFFF;
+                std::memcpy(idt + vector * 16, &low, sizeof(low));
+                std::memcpy(idt + vector * 16 + 8, &high, sizeof(high));
+            }
+
+            bool is_inside_coverage_handler(const uint64_t rip) const
+            {
+                if (this->coverage_handler_page_ != 0)
+                {
+                    const auto handler_size = static_cast<uint64_t>(sogen_kvm_coverage_handler_end - sogen_kvm_coverage_handler_start);
+                    if (rip >= this->coverage_handler_page_ && rip < this->coverage_handler_page_ + handler_size)
+                    {
+                        return true;
+                    }
+                }
+                if (this->static_coverage_handler_page_ != 0)
+                {
+                    const auto static_size =
+                        static_cast<uint64_t>(sogen_kvm_static_coverage_handler_end - sogen_kvm_static_coverage_handler_start);
+                    if (rip >= this->static_coverage_handler_page_ && rip < this->static_coverage_handler_page_ + static_size)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            static_coverage_table_entry* static_coverage_table()
+            {
+                if (!this->static_coverage_table_backing_)
+                {
+                    return nullptr;
+                }
+                return reinterpret_cast<static_coverage_table_entry*>(this->static_coverage_table_backing_.get());
+            }
+
+            std::vector<static_coverage_block>::iterator lower_bound_static_coverage_block(const uint64_t address)
+            {
+                return std::ranges::lower_bound(this->static_coverage_blocks_, address, {}, &static_coverage_block::address);
+            }
+
+            std::vector<static_coverage_block>::const_iterator lower_bound_static_coverage_block(const uint64_t address) const
+            {
+                return std::ranges::lower_bound(this->static_coverage_blocks_, address, {}, &static_coverage_block::address);
+            }
+
+            static_coverage_block* find_static_coverage_block(const uint64_t address)
+            {
+                const auto it = this->lower_bound_static_coverage_block(address);
+                if (it != this->static_coverage_blocks_.end() && it->address == address)
+                {
+                    return &*it;
+                }
+                return nullptr;
+            }
+
+            const static_coverage_block* find_static_coverage_block(const uint64_t address) const
+            {
+                const auto it = this->lower_bound_static_coverage_block(address);
+                if (it != this->static_coverage_blocks_.end() && it->address == address)
+                {
+                    return &*it;
+                }
+                return nullptr;
+            }
+
+            bool has_active_static_coverage_patch(const uint64_t address) const
+            {
+                if (!this->static_coverage_active_)
+                {
+                    return false;
+                }
+                const auto* block = this->find_static_coverage_block(address);
+                return block != nullptr && !block->fired && !block->detached && !this->execution_hook_patches_.contains(address);
+            }
+
+            struct mapped_internal_region
+            {
+                std::shared_ptr<uint8_t> backing{};
+                uint64_t va_start = 0;
+                uint64_t gpa_start = 0;
+                size_t size = 0;
+            };
+
+            mapped_internal_region allocate_internal_region(const size_t size)
+            {
+                mapped_internal_region region{};
+                region.backing = allocate_backing_memory(size);
+                region.va_start = this->next_internal_virtual_address_;
+                region.gpa_start = this->next_internal_gpa_;
+                region.size = size;
+                // Reserve the full VA and GPA spans up front so page-table pages allocated inside
+                // ensure_virtual_mapping() cannot interleave into [gpa_start, gpa_start + size).
+                this->next_internal_virtual_address_ += size;
+                this->next_internal_gpa_ += size;
+
+                auto* const raw = region.backing.get();
+                for (uint64_t offset = 0; offset < size; offset += page_size)
+                {
+                    const auto page_gpa = region.gpa_start + offset;
+                    const auto page_va = region.va_start + offset;
+
+                    auto page = std::make_unique<mapped_page>();
+                    page->owned_page = region.backing;
+                    page->host_page = raw + offset;
+                    page->permissions = memory_permission::read_write;
+                    page->user_accessible = false;
+                    page->physical_page = page_gpa;
+
+                    auto* const stored = page.get();
+                    this->mapped_pages_[page_va] = std::move(page);
+                    if (!this->gpa_pages_.emplace(page_gpa, stored).second)
+                    {
+                        throw std::logic_error("Duplicate KVM guest physical page");
+                    }
+                    this->ensure_virtual_mapping(page_va, page_gpa, false);
+                }
+
+                this->rebuild_mappings_range(region.gpa_start, region.gpa_start + size);
+                return region;
+            }
+
+            void unmap_internal_region(mapped_internal_region& region)
+            {
+                if (!region.backing || region.size == 0)
+                {
+                    region = {};
+                    return;
+                }
+
+                for (uint64_t offset = 0; offset < region.size; offset += page_size)
+                {
+                    const auto page_va = region.va_start + offset;
+                    const auto page_gpa = region.gpa_start + offset;
+                    if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_va);
+                        pte != nullptr && (*pte & detail::page_table_entry_present) != 0)
+                    {
+                        *pte = 0;
+                        this->tlb_flush_needed_ = true;
+                    }
+                    this->gpa_pages_.erase(page_gpa);
+                    this->mapped_pages_.erase(page_va);
+                }
+                this->rebuild_mappings_range(region.gpa_start, region.gpa_start + region.size);
+                region = {};
+            }
+
+            uint32_t insert_static_coverage_table_entry(const uint64_t address, const std::byte original, const bool active)
+            {
+                auto* const table = this->static_coverage_table();
+                const auto mask = this->static_coverage_table_entries_ - 1;
+                auto index = ((address >> 4) ^ address) & mask;
+                for (uint64_t probes = 0; probes < this->static_coverage_table_entries_; ++probes)
+                {
+                    auto& entry = table[index];
+                    if (entry.address == 0 || entry.address == address)
+                    {
+                        entry.address = address;
+                        entry.original = original;
+                        entry.active = active ? 1 : 0;
+                        return static_cast<uint32_t>(index);
+                    }
+                    index = (index + 1) & mask;
+                }
+                throw std::runtime_error("Static KVM coverage table is full");
+            }
+
+            void ensure_static_coverage_initialized(const size_t expected_blocks)
+            {
+                if (this->static_coverage_handler_page_ == 0)
+                {
+                    const auto handler_size =
+                        static_cast<size_t>(sogen_kvm_static_coverage_handler_end - sogen_kvm_static_coverage_handler_start);
+                    if (handler_size > page_size)
+                    {
+                        throw std::runtime_error("KVM static coverage handler exceeds one page");
+                    }
+
+                    this->static_coverage_handler_page_ = this->allocate_internal_page(true);
+                    this->static_coverage_state_region_ = this->allocate_internal_region(static_coverage_state_size);
+                    this->static_coverage_state_backing_ = this->static_coverage_state_region_.backing;
+
+                    auto* const handler = static_cast<uint8_t*>(this->mapped_pages_.at(this->static_coverage_handler_page_)->host_page);
+                    std::memcpy(handler, sogen_kvm_static_coverage_handler_start, handler_size);
+
+                    const auto patch_pointer = [&](const uint8_t* symbol, const uint64_t value) {
+                        const auto offset = static_cast<size_t>(symbol - sogen_kvm_static_coverage_handler_start);
+                        std::memcpy(handler + offset, &value, sizeof(value));
+                    };
+                    patch_pointer(sogen_kvm_static_coverage_state_pointer, this->static_coverage_state_region_.va_start);
+                    patch_pointer(sogen_kvm_static_coverage_breakpoint_fallback, this->exception_stub_page_ + 3 * exception_stub_stride);
+                    this->rebuild_mappings();
+                }
+
+                const auto needed_entries = std::bit_ceil(std::max<size_t>(1024, expected_blocks + (expected_blocks / 8) + 64));
+                if (this->static_coverage_table_entries_ < needed_entries)
+                {
+                    this->unmap_internal_region(this->static_coverage_table_region_);
+                    const auto table_bytes = needed_entries * sizeof(static_coverage_table_entry);
+                    this->static_coverage_table_region_ = this->allocate_internal_region(table_bytes);
+                    this->static_coverage_table_backing_ = this->static_coverage_table_region_.backing;
+                    this->static_coverage_table_entries_ = needed_entries;
+
+                    auto* const handler = static_cast<uint8_t*>(this->mapped_pages_.at(this->static_coverage_handler_page_)->host_page);
+                    const auto table_off =
+                        static_cast<size_t>(sogen_kvm_static_coverage_table_pointer - sogen_kvm_static_coverage_handler_start);
+                    const auto mask_off =
+                        static_cast<size_t>(sogen_kvm_static_coverage_table_mask - sogen_kvm_static_coverage_handler_start);
+                    const uint64_t table_va = this->static_coverage_table_region_.va_start;
+                    const uint64_t table_mask = needed_entries - 1;
+                    std::memcpy(handler + table_off, &table_va, sizeof(table_va));
+                    std::memcpy(handler + mask_off, &table_mask, sizeof(table_mask));
+
+                    for (auto& block : this->static_coverage_blocks_)
+                    {
+                        const bool active = !block.fired && !block.detached && !this->execution_hook_patches_.contains(block.address);
+                        block.table_slot = this->insert_static_coverage_table_entry(block.address, block.original, active);
+                    }
+                }
+
+                if (!this->static_coverage_active_)
+                {
+                    const auto bp_offset =
+                        static_cast<uint64_t>(sogen_kvm_static_coverage_breakpoint_handler - sogen_kvm_static_coverage_handler_start);
+                    this->write_idt_gate(3, this->static_coverage_handler_page_ + bp_offset, 0xEF, coverage_ist_index);
+                    this->static_coverage_active_ = true;
+                }
+            }
+
+            void install_static_coverage_blocks(const uint64_t range_start, const uint64_t range_size,
+                                                const std::span<const uint64_t> block_addresses)
+            {
+                bool already_sorted_unique = true;
+                size_t valid_count = 0;
+                uint64_t prev_addr = 0;
+                for (const auto addr : block_addresses)
+                {
+                    if (addr >= internal_virtual_memory_base || addr < range_start || addr - range_start >= range_size)
+                    {
+                        already_sorted_unique = false;
+                        continue;
+                    }
+                    if (valid_count > 0 && addr <= prev_addr)
+                    {
+                        already_sorted_unique = false;
+                    }
+                    prev_addr = addr;
+                    ++valid_count;
+                }
+
+                std::vector<uint64_t> owned_candidates{};
+                std::span<const uint64_t> candidates = block_addresses;
+                if (!already_sorted_unique)
+                {
+                    owned_candidates.reserve(valid_count);
+                    for (const auto addr : block_addresses)
+                    {
+                        if (addr < internal_virtual_memory_base && addr >= range_start && addr - range_start < range_size)
+                        {
+                            owned_candidates.push_back(addr);
+                        }
+                    }
+                    std::ranges::sort(owned_candidates);
+                    const auto duplicates = std::ranges::unique(owned_candidates);
+                    owned_candidates.erase(duplicates.begin(), duplicates.end());
+                    candidates = owned_candidates;
+                }
+
+                this->ensure_static_coverage_initialized(this->static_coverage_blocks_.size() + candidates.size());
+                if (candidates.empty())
+                {
+                    return;
+                }
+
+                const size_t existing_count = this->static_coverage_blocks_.size();
+                const bool had_existing = existing_count > 0;
+                this->static_coverage_blocks_.reserve(existing_count + candidates.size());
+                auto* const table = this->static_coverage_table();
+
+                uint64_t last_page_va = UINT64_MAX;
+                mapped_page* last_page = nullptr;
+                for (const auto addr : candidates)
+                {
+                    static_coverage_block* existing_block = nullptr;
+                    if (had_existing)
+                    {
+                        const auto existing_end = this->static_coverage_blocks_.begin() + static_cast<std::ptrdiff_t>(existing_count);
+                        const auto it = std::lower_bound(
+                            this->static_coverage_blocks_.begin(), existing_end, addr,
+                            [](const static_coverage_block& block, const uint64_t target) { return block.address < target; });
+                        if (it != existing_end && it->address == addr)
+                        {
+                            if (!it->detached)
+                            {
+                                continue;
+                            }
+                            existing_block = &*it;
+                        }
+                    }
+
+                    const auto page_va = detail::align_down_to_page(addr);
+                    if (page_va != last_page_va)
+                    {
+                        last_page_va = page_va;
+                        last_page = nullptr;
+                        if (const auto page_it = this->mapped_pages_.find(page_va);
+                            page_it != this->mapped_pages_.end() && page_it->second && page_it->second->host_page != nullptr &&
+                            page_it->second->user_accessible &&
+                            (page_it->second->permissions & memory_permission::exec) != memory_permission::none)
+                        {
+                            last_page = page_it->second.get();
+                            this->prepare_guest_coverage_page(page_va);
+                        }
+                    }
+
+                    if (last_page == nullptr)
+                    {
+                        continue;
+                    }
+
+                    const auto page_offset = static_cast<size_t>(addr - page_va);
+                    auto* const host_byte = static_cast<std::byte*>(last_page->host_page) + page_offset;
+
+                    std::byte original{};
+                    bool has_exec_hook = false;
+                    if (const auto exec_it = this->execution_hook_patches_.find(addr); exec_it != this->execution_hook_patches_.end())
+                    {
+                        has_exec_hook = true;
+                        original = exec_it->second.planted ? exec_it->second.original : *host_byte;
+                    }
+                    else
+                    {
+                        original = *host_byte;
+                    }
+
+                    if (original == int3_opcode)
+                    {
+                        continue;
+                    }
+
+                    if (existing_block != nullptr)
+                    {
+                        existing_block->original = original;
+                        existing_block->detached = false;
+                        const bool arm = !existing_block->fired && !has_exec_hook;
+                        if (table != nullptr)
+                        {
+                            table[existing_block->table_slot].original = original;
+                            table[existing_block->table_slot].active = arm ? 1 : 0;
+                        }
+                        if (arm)
+                        {
+                            *host_byte = int3_opcode;
+                        }
+                        continue;
+                    }
+
+                    const auto slot = this->insert_static_coverage_table_entry(addr, original, !has_exec_hook);
+                    if (!has_exec_hook)
+                    {
+                        *host_byte = int3_opcode;
+                    }
+
+                    this->static_coverage_blocks_.push_back(static_coverage_block{
+                        .address = addr,
+                        .table_slot = slot,
+                        .original = original,
+                        .fired = false,
+                        .detached = false,
+                    });
+                }
+
+                if (had_existing && this->static_coverage_blocks_.size() > existing_count)
+                {
+                    std::ranges::sort(this->static_coverage_blocks_,
+                                      [](const static_coverage_block& a, const static_coverage_block& b) { return a.address < b.address; });
+                }
+            }
+
+            void report_static_execution_coverage(const uint64_t address)
+            {
+                if (auto* const block = this->find_static_coverage_block(address); block != nullptr)
+                {
+                    block->fired = true;
+                    if (auto* const table = this->static_coverage_table(); table != nullptr)
+                    {
+                        table[block->table_slot].active = 0;
+                    }
+                    if (!this->rwx_write_protected_pages_.empty())
+                    {
+                        if (const auto page_va = detail::align_down_to_page(address); this->rwx_write_protected_pages_.contains(page_va))
+                        {
+                            this->sync_patched_page_write_protection(page_va);
+                        }
+                    }
+                }
+
+                std::vector<execution_coverage_callback> callbacks{};
+                for (const auto& [_, hook] : this->execution_coverage_hooks_)
+                {
+                    if (address >= hook.address && address - hook.address < hook.size)
+                    {
+                        callbacks.push_back(hook.callback);
+                    }
+                }
+                for (auto& callback : callbacks)
+                {
+                    callback(address);
+                }
+            }
+
+            void collect_static_execution_coverage()
+            {
+                if (!this->static_coverage_state_backing_ || this->execution_coverage_hooks_.empty())
+                {
+                    return;
+                }
+
+                std::array<uint64_t, 2> header{};
+                std::memcpy(header.data(), this->static_coverage_state_backing_.get(), sizeof(header));
+                uint64_t count = header[0];
+                const uint64_t flags = header[1];
+                if ((flags & 1u) != 0)
+                {
+                    this->coverage_flush_requested_ = true;
+                }
+                if (count == 0)
+                {
+                    if ((flags & 1u) != 0)
+                    {
+                        std::memset(this->static_coverage_state_backing_.get(), 0, sizeof(header));
+                    }
+                    return;
+                }
+
+                count = (std::min)(count, static_coverage_record_capacity);
+                std::vector<uint64_t> records(static_cast<size_t>(count));
+                std::memcpy(records.data(), this->static_coverage_state_backing_.get() + sizeof(header), records.size() * sizeof(uint64_t));
+                std::memset(this->static_coverage_state_backing_.get(), 0, sizeof(header));
+
+                for (const auto address : records)
+                {
+                    this->report_static_execution_coverage(address);
+                }
+            }
+
+            void erase_static_coverage_range(const uint64_t address, const size_t size, const bool restore_bytes)
+            {
+                if (this->static_coverage_blocks_.empty() || size == 0)
+                {
+                    return;
+                }
+
+                auto* const table = this->static_coverage_table();
+                for (auto it = this->lower_bound_static_coverage_block(address);
+                     it != this->static_coverage_blocks_.end() && it->address - address < size; ++it)
+                {
+                    if (!it->detached)
+                    {
+                        if (!it->fired && restore_bytes && !this->execution_hook_patches_.contains(it->address))
+                        {
+                            auto original = it->original;
+                            (void)detail::access_memory(this->mapped_pages_, it->address, &original, 1, true);
+                        }
+                        it->detached = true;
+                        if (table != nullptr)
+                        {
+                            table[it->table_slot].active = 0;
+                        }
+                    }
+                }
+            }
+
+            void teardown_static_coverage()
+            {
+                auto* const table = this->static_coverage_table();
+                for (const auto& block : this->static_coverage_blocks_)
+                {
+                    if (!block.fired && !block.detached && !this->execution_hook_patches_.contains(block.address))
+                    {
+                        auto original = block.original;
+                        (void)detail::access_memory(this->mapped_pages_, block.address, &original, 1, true);
+                        this->mark_dirty_range(block.address, 1);
+                    }
+                    if (table != nullptr)
+                    {
+                        table[block.table_slot].active = 0;
+                    }
+                }
+                this->static_coverage_blocks_.clear();
+                this->coverage_flush_requested_ = false;
+                if (this->static_coverage_state_backing_)
+                {
+                    std::memset(this->static_coverage_state_backing_.get(), 0, sizeof(uint64_t) * 2);
+                }
+                if (this->static_coverage_table_backing_ && this->static_coverage_table_entries_ > 0)
+                {
+                    std::memset(this->static_coverage_table_backing_.get(), 0,
+                                this->static_coverage_table_entries_ * sizeof(static_coverage_table_entry));
+                }
+                if (this->static_coverage_active_)
+                {
+                    this->write_idt_gate(3, this->exception_stub_page_ + 3 * exception_stub_stride, 0xEE);
+                    this->static_coverage_active_ = false;
+                }
+                this->sync_rwx_write_protected_pages();
+            }
+
+            void teardown_dynamic_coverage()
+            {
+                for (const auto& [address, patch] : this->coverage_patches_)
+                {
+                    if (!this->execution_hook_patches_.contains(address))
+                    {
+                        auto original = patch.original;
+                        (void)detail::access_memory(this->mapped_pages_, address, &original, 1, true);
+                        this->mark_dirty_range(address, 1);
+                    }
+                }
+                this->coverage_patches_.clear();
+                this->coverage_blocks_.clear();
+                this->coverage_data_ranges_.clear();
+                this->dynamic_coverage_retired_pages_.clear();
+                this->retired_one_shot_transitions_.clear();
+                this->saturated_coverage_transitions_.clear();
+                this->active_transition_table_slots_.clear();
+                this->coverage_flush_requested_ = false;
+                this->coverage_target_discovered_ = false;
+                this->refresh_coverage_handler_ranges();
+
+                if (this->coverage_state_backing_)
+                {
+                    std::memset(this->coverage_state_backing_.get() + coverage_table_offset, 0,
+                                coverage_table_entries * coverage_table_entry_size + coverage_discovered_bitmap_size);
+                    this->reset_guest_coverage_state(true);
+                    this->coverage_table_slots_used_ = 0;
+                }
+
+                if (this->coverage_idt_installed_)
+                {
+                    this->write_idt_gate(3, this->exception_stub_page_ + 3 * exception_stub_stride, 0xEE);
+                    this->write_idt_gate(1, this->exception_stub_page_ + 1 * exception_stub_stride, 0xEE);
+                    this->coverage_idt_installed_ = false;
+                }
+                this->sync_rwx_write_protected_pages();
+            }
+
+            void ensure_coverage_initialized()
+            {
+                if (this->coverage_handler_page_ == 0)
+                {
+                    const auto handler_size = static_cast<size_t>(sogen_kvm_coverage_handler_end - sogen_kvm_coverage_handler_start);
+                    if (handler_size > page_size)
+                    {
+                        throw std::runtime_error("KVM guest coverage handler exceeds one page");
+                    }
+
+                    this->coverage_handler_page_ = this->allocate_internal_page(true);
+                    this->coverage_state_backing_ = allocate_backing_memory(coverage_state_size);
+                    auto* const raw_state = this->coverage_state_backing_.get();
+                    const auto state_gpa_start = this->next_internal_gpa_;
+                    this->coverage_state_address_ = this->next_internal_virtual_address_;
+                    this->next_internal_gpa_ += coverage_state_size;
+                    this->next_internal_virtual_address_ += coverage_state_size;
+                    for (uint64_t offset = 0; offset < coverage_state_size; offset += page_size)
+                    {
+                        const auto page_gpa = state_gpa_start + offset;
+                        const auto page_va = this->coverage_state_address_ + offset;
+
+                        auto page = std::make_unique<mapped_page>();
+                        page->owned_page = this->coverage_state_backing_;
+                        page->host_page = raw_state + offset;
+                        page->permissions = memory_permission::read_write;
+                        page->user_accessible = false;
+                        page->physical_page = page_gpa;
+
+                        auto* const stored = page.get();
+                        this->mapped_pages_[page_va] = std::move(page);
+                        if (!this->gpa_pages_.emplace(page_gpa, stored).second)
+                        {
+                            throw std::logic_error("Duplicate KVM guest physical page");
+                        }
+                        this->ensure_virtual_mapping(page_va, page_gpa, false);
+                    }
+
+                    auto* const handler = static_cast<uint8_t*>(this->mapped_pages_.at(this->coverage_handler_page_)->host_page);
+                    std::memcpy(handler, sogen_kvm_coverage_handler_start, handler_size);
+
+                    const auto patch_pointer = [&](const uint8_t* symbol, const uint64_t value) {
+                        const auto offset = static_cast<size_t>(symbol - sogen_kvm_coverage_handler_start);
+                        std::memcpy(handler + offset, &value, sizeof(value));
+                    };
+                    patch_pointer(sogen_kvm_coverage_state_pointer, this->coverage_state_address_);
+                    patch_pointer(sogen_kvm_coverage_table_pointer, this->coverage_state_address_ + coverage_table_offset);
+                    patch_pointer(sogen_kvm_coverage_discovered_bitmap_pointer,
+                                  this->coverage_state_address_ + coverage_discovered_bitmap_offset);
+                    patch_pointer(sogen_kvm_coverage_range_start, 0);
+                    patch_pointer(sogen_kvm_coverage_range_end, 0);
+                    patch_pointer(sogen_kvm_coverage_breakpoint_fallback, this->exception_stub_page_ + 3 * exception_stub_stride);
+                    patch_pointer(sogen_kvm_coverage_debug_fallback, this->exception_stub_page_ + 1 * exception_stub_stride);
+                    this->coverage_fast_ret32_load_rip_ =
+                        this->coverage_handler_page_ +
+                        static_cast<uint64_t>(sogen_kvm_coverage_fast_ret32_load - sogen_kvm_coverage_handler_start);
+                    this->coverage_fast_ret64_load_rip_ =
+                        this->coverage_handler_page_ +
+                        static_cast<uint64_t>(sogen_kvm_coverage_fast_ret64_load - sogen_kvm_coverage_handler_start);
+                    this->coverage_restore_rip_ = this->coverage_handler_page_ + static_cast<uint64_t>(sogen_kvm_coverage_restore_label -
+                                                                                                       sogen_kvm_coverage_handler_start);
+
+                    if (cs_open(CS_ARCH_X86, CS_MODE_64, &this->cs_handle_64_) != CS_ERR_OK ||
+                        cs_option(this->cs_handle_64_, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK)
+                    {
+                        throw std::runtime_error("Failed to initialize Capstone 64-bit disassembler for KVM coverage");
+                    }
+                    if (cs_open(CS_ARCH_X86, CS_MODE_32, &this->cs_handle_32_) != CS_ERR_OK ||
+                        cs_option(this->cs_handle_32_, CS_OPT_DETAIL, CS_OPT_ON) != CS_ERR_OK)
+                    {
+                        throw std::runtime_error("Failed to initialize Capstone 32-bit disassembler for KVM coverage");
+                    }
+                    this->cs_insn_ = cs_malloc(this->cs_handle_64_);
+                    if (this->cs_insn_ == nullptr)
+                    {
+                        throw std::runtime_error("Failed to allocate Capstone instruction buffer for KVM coverage");
+                    }
+
+                    this->rebuild_mappings();
+                }
+
+                if (!this->coverage_idt_installed_)
+                {
+                    const auto bp_offset = static_cast<uint64_t>(sogen_kvm_coverage_breakpoint_handler - sogen_kvm_coverage_handler_start);
+                    const auto db_offset = static_cast<uint64_t>(sogen_kvm_coverage_debug_handler - sogen_kvm_coverage_handler_start);
+                    this->write_idt_gate(3, this->coverage_handler_page_ + bp_offset, 0xEF, coverage_ist_index);
+                    this->write_idt_gate(1, this->coverage_handler_page_ + db_offset, 0xEF, coverage_ist_index);
+                    this->coverage_idt_installed_ = true;
+                }
+            }
+
+            bool has_execution_coverage_hook(const uint64_t address) const
+            {
+                return std::ranges::any_of(this->execution_coverage_hooks_, [address](const auto& entry) {
+                    return address >= entry.second.address && address - entry.second.address < entry.second.size;
+                });
+            }
+
+            bool is_coverage_data_address(const uint64_t address) const
+            {
+                auto it = this->coverage_data_ranges_.upper_bound(address);
+                if (it == this->coverage_data_ranges_.begin())
+                {
+                    return false;
+                }
+                --it;
+                return address < it->second;
+            }
+
+            void mark_coverage_data_range(const uint64_t start, const uint64_t end)
+            {
+                if (end <= start)
+                {
+                    return;
+                }
+
+                uint64_t merged_start = start;
+                uint64_t merged_end = end;
+                auto it = this->coverage_data_ranges_.lower_bound(start);
+                if (it != this->coverage_data_ranges_.begin())
+                {
+                    auto prev = std::prev(it);
+                    if (prev->second >= merged_start)
+                    {
+                        merged_start = prev->first;
+                        merged_end = (std::max)(merged_end, prev->second);
+                        it = this->coverage_data_ranges_.erase(prev);
+                    }
+                }
+                while (it != this->coverage_data_ranges_.end() && it->first <= merged_end)
+                {
+                    merged_end = (std::max)(merged_end, it->second);
+                    it = this->coverage_data_ranges_.erase(it);
+                }
+                this->coverage_data_ranges_.emplace(merged_start, merged_end);
+
+                // Heal any speculative coverage patches that were planted inside this data range.
+                for (auto patch = this->coverage_patches_.lower_bound(start); patch != this->coverage_patches_.end() && patch->first < end;)
+                {
+                    if (!this->execution_hook_patches_.contains(patch->first))
+                    {
+                        auto original = patch->second.original;
+                        (void)detail::access_memory(this->mapped_pages_, patch->first, &original, 1, true);
+                        this->mark_dirty_range(patch->first, 1);
+                    }
+                    this->saturated_coverage_transitions_.erase(patch->first);
+                    this->retire_guest_coverage_patch(patch->first);
+                    patch = this->coverage_patches_.erase(patch);
+                }
+                for (auto block = this->coverage_blocks_.lower_bound(start); block != this->coverage_blocks_.end() && block->first < end;)
+                {
+                    block = this->coverage_blocks_.erase(block);
+                }
+            }
+
+            bool should_discover_coverage_block(const uint64_t address) const
+            {
+                if (address >= internal_virtual_memory_base || this->is_coverage_data_address(address) ||
+                    this->dynamic_coverage_retired_pages_.contains(detail::align_down_to_page(address)))
+                {
+                    return false;
+                }
+                return this->has_execution_coverage_hook(address) || !this->coverage_target_discovered_;
+            }
+
+            void refresh_coverage_target_discovered()
+            {
+                this->coverage_target_discovered_ = std::ranges::any_of(
+                    this->coverage_blocks_, [this](const auto& block) { return this->has_execution_coverage_hook(block.first); });
+            }
+
+            guest_coverage_table_entry* guest_coverage_table()
+            {
+                return reinterpret_cast<guest_coverage_table_entry*>(this->coverage_state_backing_.get() + coverage_table_offset);
+            }
+
+            void reset_guest_coverage_state(const bool reset_pending)
+            {
+                if (!this->coverage_state_backing_)
+                {
+                    return;
+                }
+
+                uint64_t pending{};
+                uint64_t pending_entry{};
+                if (!reset_pending)
+                {
+                    std::memcpy(&pending, this->coverage_state_backing_.get() + 16, sizeof(pending));
+                    if (pending != 0)
+                    {
+                        std::memcpy(&pending_entry, this->coverage_state_backing_.get() + 24, sizeof(pending_entry));
+                    }
+                }
+                const std::array<uint64_t, 4> header{0, 0, pending, pending_entry};
+                std::memcpy(this->coverage_state_backing_.get(), header.data(), sizeof(header));
+            }
+
+            void refresh_coverage_handler_ranges()
+            {
+                if (this->coverage_handler_page_ == 0)
+                {
+                    return;
+                }
+
+                uint64_t range_start = 0;
+                uint64_t range_end = 0;
+                if (!this->execution_coverage_hooks_.empty())
+                {
+                    range_start = UINT64_MAX;
+                    for (const auto& [_, hook] : this->execution_coverage_hooks_)
+                    {
+                        range_start = (std::min)(range_start, hook.address);
+                        range_end = (std::max)(range_end, hook.address + hook.size);
+                    }
+                }
+
+                auto* const handler = static_cast<uint8_t*>(this->mapped_pages_.at(this->coverage_handler_page_)->host_page);
+                const auto start_off = static_cast<size_t>(sogen_kvm_coverage_range_start - sogen_kvm_coverage_handler_start);
+                const auto end_off = static_cast<size_t>(sogen_kvm_coverage_range_end - sogen_kvm_coverage_handler_start);
+                std::memcpy(handler + start_off, &range_start, sizeof(range_start));
+                std::memcpy(handler + end_off, &range_end, sizeof(range_end));
+            }
+
+            void mark_coverage_target_discovered(const uint64_t address)
+            {
+                if (!this->coverage_state_backing_)
+                {
+                    return;
+                }
+                const auto bit = ((address >> 4) ^ address) & (coverage_discovered_bitmap_bits - 1);
+                auto* const bitmap = this->coverage_state_backing_.get() + coverage_discovered_bitmap_offset;
+                bitmap[bit / 8] |= static_cast<uint8_t>(1u << (bit % 8));
+            }
+
+            void rebuild_coverage_discovered_bitmap()
+            {
+                if (!this->coverage_state_backing_)
+                {
+                    return;
+                }
+                std::memset(this->coverage_state_backing_.get() + coverage_discovered_bitmap_offset, 0, coverage_discovered_bitmap_size);
+                for (const auto& [address, _] : this->coverage_blocks_)
+                {
+                    this->mark_coverage_target_discovered(address);
+                }
+            }
+
+            bool is_executable_coverage_address(const uint64_t address) const
+            {
+                if (!this->has_execution_coverage_hook(address))
+                {
+                    return false;
+                }
+                const auto page = this->mapped_pages_.find(detail::align_down_to_page(address));
+                return page != this->mapped_pages_.end() && page->second && page->second->host_page != nullptr &&
+                       (page->second->permissions & memory_permission::exec) != memory_permission::none;
+            }
+
+            bool is_likely_compat_jump_table(const uint64_t address) const
+            {
+                if (this->is_coverage_data_address(address))
+                {
+                    return true;
+                }
+
+                uint64_t cursor = address;
+                const uint64_t aligned = (address + 3u) & ~uint64_t{3};
+                if (aligned > address)
+                {
+                    std::array<uint8_t, 3> pad{};
+                    const auto pad_len = static_cast<size_t>(aligned - address);
+                    if (this->try_read_memory(address, pad.data(), pad_len))
+                    {
+                        bool all_pad = true;
+                        for (size_t i = 0; i < pad_len; ++i)
+                        {
+                            if (pad[i] != 0x90 && pad[i] != 0xCC)
+                            {
+                                all_pad = false;
+                                break;
+                            }
+                        }
+                        if (all_pad)
+                        {
+                            cursor = aligned;
+                        }
+                    }
+                }
+
+                if (this->is_coverage_data_address(cursor))
+                {
+                    return true;
+                }
+
+                std::array<uint32_t, 2> entries{};
+                if (!this->try_read_memory(cursor, entries.data(), sizeof(entries)))
+                {
+                    return false;
+                }
+                return this->is_executable_coverage_address(entries[0]) && this->is_executable_coverage_address(entries[1]);
+            }
+
+            void rehash_guest_coverage_table()
+            {
+                std::memset(this->coverage_state_backing_.get() + coverage_table_offset, 0,
+                            coverage_table_entries * coverage_table_entry_size);
+                this->coverage_table_slots_used_ = 0;
+                this->active_transition_table_slots_.clear();
+                for (const auto& [address, patch] : this->coverage_patches_)
+                {
+                    (void)this->set_guest_coverage_patch(address, patch.original, patch.kind, patch.code_selector, false);
+                }
+            }
+
+            guest_coverage_table_entry* find_guest_coverage_table_entry(const uint64_t address, bool& used_fresh_slot)
+            {
+                used_fresh_slot = false;
+                auto* const table = this->guest_coverage_table();
+                auto index = ((address >> 4) ^ address) & (coverage_table_entries - 1);
+                guest_coverage_table_entry* retired = nullptr;
+                for (uint64_t probes = 0; probes < coverage_table_entries; ++probes)
+                {
+                    auto* const entry = &table[index];
+                    if (entry->address == address)
+                    {
+                        return entry;
+                    }
+                    if (entry->address == 0)
+                    {
+                        if (retired != nullptr)
+                        {
+                            return retired;
+                        }
+                        used_fresh_slot = true;
+                        return entry;
+                    }
+                    if (entry->address == retired_coverage_table_address && retired == nullptr)
+                    {
+                        retired = entry;
+                    }
+                    index = (index + 1) & (coverage_table_entries - 1);
+                }
+                return retired;
+            }
+
+            guest_coverage_table_entry* lookup_guest_coverage_table_entry(const uint64_t address)
+            {
+                if (!this->coverage_state_backing_)
+                {
+                    return nullptr;
+                }
+                auto* const table = this->guest_coverage_table();
+                auto index = ((address >> 4) ^ address) & (coverage_table_entries - 1);
+                for (uint64_t probes = 0; probes < coverage_table_entries; ++probes)
+                {
+                    auto* const entry = &table[index];
+                    if (entry->address == address)
+                    {
+                        return entry;
+                    }
+                    if (entry->address == 0)
+                    {
+                        return nullptr;
+                    }
+                    index = (index + 1) & (coverage_table_entries - 1);
+                }
+                return nullptr;
+            }
+
+            void prepare_guest_coverage_page(const uint64_t address)
+            {
+                const auto page = this->mapped_pages_.find(detail::align_down_to_page(address));
+                if (page == this->mapped_pages_.end() || !page->second || !page->second->physical_page)
+                {
+                    return;
+                }
+
+                if ((page->second->permissions & memory_permission::write) != memory_permission::none)
+                {
+                    // Keep already-writable (RWX) code pages write-protected at the guest PTE while
+                    // INT3 coverage patches are active so native guest writes trap and retire stale patches.
+                    if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page->first);
+                        pte != nullptr)
+                    {
+                        if ((*pte & detail::page_table_entry_writable) != 0)
+                        {
+                            *pte &= ~detail::page_table_entry_writable;
+                            this->tlb_flush_needed_ = true;
+                        }
+                        this->rwx_write_protected_pages_.insert(page->first);
+                    }
+                    return;
+                }
+
+                const auto target_gpa = *page->second->physical_page;
+                if (this->coverage_writable_gpas_.contains(target_gpa))
+                {
+                    return;
+                }
+
+                // Promote the entire containing read-only memslot together so patching scattered code pages does
+                // not split a module's text section into hundreds of tiny memslots.
+                uint64_t range_begin = target_gpa;
+                uint64_t range_end = target_gpa + page_size;
+                if (const auto slot = this->find_memslot(target_gpa); slot != this->current_slots_.cend())
+                {
+                    range_begin = slot->first;
+                    range_end = slot->first + slot->second.size;
+                }
+
+                bool any_inserted = false;
+                bool any_pte_changed = false;
+                for (auto it = this->gpa_pages_.lower_bound(range_begin); it != this->gpa_pages_.end() && it->first < range_end; ++it)
+                {
+                    const auto* mapped = it->second;
+                    if (mapped == nullptr || !mapped->active_guest_mapping ||
+                        (mapped->permissions & memory_permission::write) != memory_permission::none)
+                    {
+                        continue;
+                    }
+
+                    if (auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, mapped->guest_address);
+                        pte != nullptr)
+                    {
+                        if ((*pte & detail::page_table_entry_writable) != 0)
+                        {
+                            *pte &= ~detail::page_table_entry_writable;
+                            any_pte_changed = true;
+                        }
+                    }
+
+                    if (this->coverage_writable_gpas_.insert(it->first).second)
+                    {
+                        any_inserted = true;
+                    }
+                }
+
+                if (any_inserted)
+                {
+                    this->rebuild_mappings_range(range_begin, range_end);
+                }
+                if (any_pte_changed)
+                {
+                    this->tlb_flush_needed_ = true;
+                }
+            }
+
+            std::pair<uint8_t, uint64_t> decode_fast_transition(const uint64_t address, const std::byte original,
+                                                                const coverage_patch_kind kind, const uint16_t selector) const
+            {
+                if ((selector != 0x33 && selector != 0x23) ||
+                    (kind != coverage_patch_kind::transition && kind != coverage_patch_kind::block_transition))
+                {
+                    return {0xFF, 0};
+                }
+
+                const auto first = std::to_integer<uint8_t>(original);
+                if (first == 0xC3)
+                {
+                    return {16, 0};
+                }
+                if (first == 0xF3)
+                {
+                    uint8_t next = 0;
+                    if (this->try_read_memory(address + 1, &next, sizeof(next)) && next == 0xC3)
+                    {
+                        return {16, 0};
+                    }
+                }
+                if (first == 0xC2)
+                {
+                    uint16_t imm16 = 0;
+                    if (!this->try_read_memory(address + 1, &imm16, sizeof(imm16)))
+                    {
+                        return {0xFF, 0};
+                    }
+                    return {16, imm16};
+                }
+
+                std::array<uint8_t, 2> tail{};
+                if (!this->try_read_memory(address + 1, tail.data(), tail.size()))
+                {
+                    return {0xFF, 0};
+                }
+
+                uint8_t rex{};
+                uint8_t modrm{};
+                if (first == 0xFF)
+                {
+                    modrm = tail[0];
+                }
+                else if (selector == 0x33 && first >= 0x40 && first <= 0x4F && (first & 0x06) == 0 && tail[0] == 0xFF)
+                {
+                    rex = first;
+                    modrm = tail[1];
+                }
+                else
+                {
+                    return {0xFF, 0};
+                }
+
+                if ((modrm & 0xF8) != 0xE0)
+                {
+                    return {0xFF, 0};
+                }
+
+                return {static_cast<uint8_t>((modrm & 0x07) | ((rex & 0x01) << 3)), 0};
+            }
+
+            bool set_guest_coverage_patch(const uint64_t address, const std::byte original, const coverage_patch_kind kind,
+                                          const uint16_t selector, const bool allow_rehash = true)
+            {
+                if (this->execution_hook_patches_.contains(address))
+                {
+                    this->retire_guest_coverage_patch(address);
+                    return true;
+                }
+
+                // Only rehash when tombstones account for at least 12.5% of the table so a genuinely large
+                // live patch set cannot trigger an O(N^2) rehash on every subsequent patch.
+                if (allow_rehash && this->coverage_table_slots_used_ >= (coverage_table_entries * 3) / 4 &&
+                    this->coverage_table_slots_used_ > this->coverage_patches_.size() + (coverage_table_entries / 8))
+                {
+                    this->rehash_guest_coverage_table();
+                }
+
+                bool fresh_slot = false;
+                auto* entry = this->find_guest_coverage_table_entry(address, fresh_slot);
+                if (entry == nullptr)
+                {
+                    if (!allow_rehash)
+                    {
+                        return false;
+                    }
+                    this->rehash_guest_coverage_table();
+                    entry = this->find_guest_coverage_table_entry(address, fresh_slot);
+                    if (entry == nullptr)
+                    {
+                        return false;
+                    }
+                }
+
+                if (fresh_slot)
+                {
+                    ++this->coverage_table_slots_used_;
+                }
+                const bool was_transition = entry->address == address && coverage_kind_has_transition(entry->kind);
+                if (entry->address != address)
+                {
+                    entry->last_target = UINT64_MAX;
+                }
+                entry->address = address;
+                entry->original = original;
+                entry->kind = kind;
+                const auto [fast_mode, fast_imm] = this->decode_fast_transition(address, original, kind, selector);
+                entry->transition_register = fast_mode;
+                entry->transition_imm = fast_imm;
+                entry->same_target_hits = 0;
+                entry->total_hits = 0;
+                if (coverage_kind_has_transition(kind) && !was_transition)
+                {
+                    const auto slot_index = static_cast<uint32_t>(entry - this->guest_coverage_table());
+                    this->active_transition_table_slots_.push_back(slot_index);
+                }
+                if (kind != coverage_patch_kind::none)
+                {
+                    this->prepare_guest_coverage_page(address);
+                }
+                return true;
+            }
+
+            void retire_guest_coverage_patch(const uint64_t address)
+            {
+                auto* const entry = this->lookup_guest_coverage_table_entry(address);
+                if (entry == nullptr)
+                {
+                    return;
+                }
+                entry->original = {};
+                entry->kind = coverage_patch_kind::none;
+                entry->transition_register = 0xFF;
+                entry->transition_imm = 0;
+                entry->last_target = UINT64_MAX;
+                entry->address = retired_coverage_table_address;
+            }
+
+            bool patch_coverage_address(const uint64_t address, coverage_patch_kind kind, const uint16_t selector)
+            {
+                if (kind == coverage_patch_kind::none || address >= internal_virtual_memory_base || this->is_coverage_data_address(address))
+                {
+                    return false;
+                }
+
+                bool newly_inserted = false;
+                auto patch = this->coverage_patches_.find(address);
+                if (patch == this->coverage_patches_.end())
+                {
+                    const auto page = this->mapped_pages_.find(detail::align_down_to_page(address));
+                    if (page == this->mapped_pages_.end() || !page->second || page->second->host_page == nullptr ||
+                        !page->second->user_accessible || (page->second->permissions & memory_permission::exec) == memory_permission::none)
+                    {
+                        return false;
+                    }
+
+                    std::byte original{};
+                    if (!this->try_read_memory(address, &original, 1) || original == int3_opcode)
+                    {
+                        return false;
+                    }
+                    patch = this->coverage_patches_
+                                .emplace(address, coverage_patch{.original = original, .kind = kind, .code_selector = selector})
+                                .first;
+                    newly_inserted = true;
+                }
+                else
+                {
+                    const auto old_kind = patch->second.kind;
+                    if (kind == coverage_patch_kind::frontier && old_kind != coverage_patch_kind::frontier)
+                    {
+                        return true;
+                    }
+                    if (old_kind == coverage_patch_kind::frontier)
+                    {
+                        patch->second.kind = kind;
+                        patch->second.code_selector = selector;
+                    }
+                    else
+                    {
+                        if ((coverage_kind_has_block(old_kind) || coverage_kind_has_block(kind)) &&
+                            (coverage_kind_has_transition(old_kind) || coverage_kind_has_transition(kind)))
+                        {
+                            kind = (coverage_kind_is_one_shot_transition(old_kind) || coverage_kind_is_one_shot_transition(kind))
+                                       ? coverage_patch_kind::block_one_shot_transition
+                                       : coverage_patch_kind::block_transition;
+                        }
+                        else if (coverage_kind_has_transition(old_kind) && !coverage_kind_has_transition(kind))
+                        {
+                            kind = old_kind;
+                        }
+                        patch->second.kind = kind;
+                        patch->second.code_selector = selector;
+                    }
+                }
+
+                if (this->execution_hook_patches_.contains(address))
+                {
+                    return true;
+                }
+
+                this->saturated_coverage_transitions_.erase(address);
+                if (!this->set_guest_coverage_patch(address, patch->second.original, patch->second.kind, selector))
+                {
+                    if (newly_inserted)
+                    {
+                        this->coverage_patches_.erase(patch);
+                    }
+                    return false;
+                }
+                auto opcode = int3_opcode;
+                if (!detail::access_memory(this->mapped_pages_, address, &opcode, 1, true))
+                {
+                    return false;
+                }
+                this->mark_dirty_range(address, 1);
+                return true;
+            }
+
+            std::vector<uint64_t> decode_coverage_block_successors(const uint64_t address, const uint16_t selector,
+                                                                   coverage_block_info& info)
+            {
+                std::array<uint8_t, max_coverage_block_bytes> code{};
+                const auto page_offset = static_cast<size_t>(address & (page_size - 1));
+                size_t available = (std::min)(code.size(), static_cast<size_t>(page_size) - page_offset);
+                if (!this->try_read_memory(address, code.data(), available))
+                {
+                    return {};
+                }
+                if (available < code.size())
+                {
+                    const auto next_page_addr = detail::align_down_to_page(address) + page_size;
+                    const auto next_page = this->mapped_pages_.find(next_page_addr);
+                    if (next_page != this->mapped_pages_.end() && next_page->second && next_page->second->host_page != nullptr &&
+                        (next_page->second->permissions & memory_permission::exec) != memory_permission::none)
+                    {
+                        const auto extra = code.size() - available;
+                        if (this->try_read_memory(next_page_addr, code.data() + available, extra))
+                        {
+                            available += extra;
+                        }
+                    }
+                }
+
+                const csh handle = selector == 0x23 ? this->cs_handle_32_ : this->cs_handle_64_;
+                const uint8_t* code_ptr = code.data();
+                size_t remaining = available;
+                uint64_t pc = address;
+
+                std::vector<uint64_t> successors{};
+                size_t size = 0;
+                bool decoded_any = false;
+                bool ended_with_terminator = false;
+                while (remaining > 0 && !this->is_coverage_data_address(pc) &&
+                       cs_disasm_iter(handle, &code_ptr, &remaining, &pc, this->cs_insn_))
+                {
+                    decoded_any = true;
+                    const auto& insn = *this->cs_insn_;
+                    size += insn.size;
+                    info.size = size;
+
+                    const bool is_jump = instruction_has_group(insn, CS_GRP_JUMP);
+                    const bool is_call = instruction_has_group(insn, CS_GRP_CALL);
+                    const bool return_opcode = insn.bytes[0] == 0xC2 || insn.bytes[0] == 0xC3;
+                    const bool is_far_ret = insn.id == X86_INS_RETF || insn.id == X86_INS_RETFQ;
+                    const bool is_ret =
+                        !is_far_ret && (return_opcode || insn.id == X86_INS_RET || instruction_has_group(insn, CS_GRP_RET) ||
+                                        instruction_has_group(insn, CS_GRP_IRET));
+                    const bool is_int = instruction_has_group(insn, CS_GRP_INT);
+                    const bool is_syscall = insn.id == X86_INS_SYSCALL || insn.id == X86_INS_SYSENTER;
+                    const bool is_terminal = is_ret || is_far_ret || insn.id == X86_INS_HLT || insn.id == X86_INS_UD2;
+                    const bool unconditional = insn.id == X86_INS_JMP || insn.id == X86_INS_LJMP || is_terminal;
+                    const bool has_direct_target =
+                        insn.detail != nullptr && insn.detail->x86.op_count > 0 && insn.detail->x86.operands[0].type == X86_OP_IMM;
+
+                    if ((is_jump || is_call) && has_direct_target)
+                    {
+                        const auto target = static_cast<uint64_t>(insn.detail->x86.operands[0].imm);
+                        successors.push_back(target);
+                        const auto fallthrough = insn.address + insn.size;
+                        if (is_jump && !unconditional)
+                        {
+                            successors.push_back(fallthrough);
+                        }
+                        else if (is_call && (selector != 0x23 || !this->is_likely_compat_jump_table(fallthrough)))
+                        {
+                            successors.push_back(fallthrough);
+                        }
+                        ended_with_terminator = true;
+                        break;
+                    }
+
+                    // Protect 32-bit .text-embedded switch jump tables (jmp dword ptr [index*4 + table]) from being
+                    // patched as code and eagerly add their validated target cases as successors.
+                    if (is_jump && selector == 0x23 && insn.detail != nullptr && insn.detail->x86.op_count == 1 &&
+                        insn.detail->x86.operands[0].type == X86_OP_MEM)
+                    {
+                        const auto& mem = insn.detail->x86.operands[0].mem;
+                        if (mem.base == X86_REG_INVALID && mem.index != X86_REG_INVALID && mem.scale == 4 && mem.segment == X86_REG_INVALID)
+                        {
+                            const uint64_t table_base = static_cast<uint32_t>(mem.disp);
+                            if (this->has_execution_coverage_hook(table_base))
+                            {
+                                constexpr size_t max_jump_table_entries = 512;
+                                size_t entry_count = 0;
+                                while (entry_count < max_jump_table_entries)
+                                {
+                                    const auto slot_addr = table_base + entry_count * sizeof(uint32_t);
+                                    uint32_t target32 = 0;
+                                    if (!this->try_read_memory(slot_addr, &target32, sizeof(target32)) ||
+                                        !this->is_executable_coverage_address(target32))
+                                    {
+                                        break;
+                                    }
+                                    successors.push_back(target32);
+                                    ++entry_count;
+                                }
+                                if (entry_count > 0)
+                                {
+                                    this->mark_coverage_data_range(table_base, table_base + entry_count * sizeof(uint32_t));
+                                }
+                            }
+                        }
+                    }
+
+                    // Resolve static read-only IAT memory-indirect calls/jumps (call/jmp [disp32] in 32-bit
+                    // or call/jmp [rip+disp32] in 64-bit), avoiding permanent traps on immutable imports while
+                    // keeping writable function pointers and delay-load slots instrumented as dynamic transitions.
+                    if ((is_jump || is_call) && insn.detail != nullptr && insn.detail->x86.op_count == 1 &&
+                        insn.detail->x86.operands[0].type == X86_OP_MEM)
+                    {
+                        const auto& mem = insn.detail->x86.operands[0].mem;
+                        std::optional<uint64_t> ptr_address{};
+                        if (selector == 0x23 && mem.base == X86_REG_INVALID && mem.index == X86_REG_INVALID &&
+                            mem.segment == X86_REG_INVALID)
+                        {
+                            ptr_address = static_cast<uint32_t>(mem.disp);
+                        }
+                        else if (selector == 0x33 && mem.base == X86_REG_RIP && mem.index == X86_REG_INVALID &&
+                                 mem.segment == X86_REG_INVALID)
+                        {
+                            ptr_address = insn.address + insn.size + static_cast<uint64_t>(mem.disp);
+                        }
+
+                        if (ptr_address)
+                        {
+                            uint64_t resolved = 0;
+                            const bool read_ok = selector == 0x23 ? this->try_read_memory(*ptr_address, &resolved, sizeof(uint32_t))
+                                                                  : this->try_read_memory(*ptr_address, &resolved, sizeof(uint64_t));
+                            if (read_ok && resolved != 0)
+                            {
+                                const auto ptr_page = this->mapped_pages_.find(detail::align_down_to_page(*ptr_address));
+                                const bool ptr_readonly =
+                                    ptr_page != this->mapped_pages_.end() && ptr_page->second &&
+                                    (ptr_page->second->permissions & memory_permission::write) == memory_permission::none;
+                                if (ptr_readonly)
+                                {
+                                    successors.push_back(resolved);
+                                    const auto fallthrough = insn.address + insn.size;
+                                    if (is_jump && !unconditional)
+                                    {
+                                        successors.push_back(fallthrough);
+                                    }
+                                    else if (is_call && (selector != 0x23 || !this->is_likely_compat_jump_table(fallthrough)))
+                                    {
+                                        successors.push_back(fallthrough);
+                                    }
+                                    ended_with_terminator = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+
+                    if (is_jump || is_call || is_ret)
+                    {
+                        info.dynamic_transition = insn.address;
+                        info.dynamic_transition_is_return = is_ret;
+                        if (is_call)
+                        {
+                            const auto fallthrough = insn.address + insn.size;
+                            if (selector != 0x23 || !this->is_likely_compat_jump_table(fallthrough))
+                            {
+                                successors.push_back(fallthrough);
+                            }
+                        }
+                        ended_with_terminator = true;
+                        break;
+                    }
+
+                    if (is_terminal || is_int || is_syscall)
+                    {
+                        if (is_syscall)
+                        {
+                            successors.push_back(insn.address + insn.size);
+                        }
+                        ended_with_terminator = true;
+                        break;
+                    }
+                }
+
+                if (!decoded_any)
+                {
+                    info.size = 1;
+                }
+                else if (!ended_with_terminator && !this->is_coverage_data_address(pc))
+                {
+                    successors.push_back(pc);
+                }
+
+                return successors;
+            }
+
+            std::vector<uint64_t> discover_coverage_block(const uint64_t address, const uint16_t selector)
+            {
+                if (this->coverage_blocks_.contains(address))
+                {
+                    return {};
+                }
+
+                coverage_block_info info{.code_selector = selector};
+                auto successors = this->decode_coverage_block_successors(address, selector, info);
+                if (!this->patch_coverage_address(address, coverage_patch_kind::block, selector))
+                {
+                    return {};
+                }
+
+                this->coverage_blocks_.emplace(address, info);
+                this->mark_coverage_target_discovered(address);
+                if (this->has_execution_coverage_hook(address))
+                {
+                    this->coverage_target_discovered_ = true;
+                }
+
+                for (const auto successor : successors)
+                {
+                    if (this->should_discover_coverage_block(successor))
+                    {
+                        const auto block = this->coverage_blocks_.find(successor);
+                        if (block == this->coverage_blocks_.end())
+                        {
+                            (void)this->patch_coverage_address(successor, coverage_patch_kind::frontier, selector);
+                        }
+                        else if (!block->second.fired)
+                        {
+                            (void)this->patch_coverage_address(successor, coverage_patch_kind::block, selector);
+                        }
+                    }
+                }
+
+                if (info.dynamic_transition)
+                {
+                    (void)this->patch_coverage_address(*info.dynamic_transition, coverage_patch_kind::transition, selector);
+                }
+
+                return successors;
+            }
+
+            void discover_reachable_coverage_blocks(const uint64_t start, const uint16_t selector)
+            {
+                static constexpr size_t discovery_limit = 4096;
+                std::vector<uint64_t> pending{start};
+                std::unordered_set<uint64_t> visited{};
+                size_t discovered = 0;
+
+                while (!pending.empty() && discovered < discovery_limit)
+                {
+                    const auto address = pending.back();
+                    pending.pop_back();
+                    if (!visited.insert(address).second || !this->should_discover_coverage_block(address))
+                    {
+                        continue;
+                    }
+
+                    const auto successors = this->discover_coverage_block(address, selector);
+                    ++discovered;
+                    pending.insert(pending.end(), successors.begin(), successors.end());
+                }
+            }
+
+            void retire_block_coverage_patch(const uint64_t address)
+            {
+                if (const auto patch = this->coverage_patches_.find(address); patch != this->coverage_patches_.end())
+                {
+                    const auto remaining_kind = [&] {
+                        switch (patch->second.kind)
+                        {
+                        case coverage_patch_kind::block:
+                        case coverage_patch_kind::frontier:
+                            return coverage_patch_kind::none;
+                        case coverage_patch_kind::block_transition:
+                            return coverage_patch_kind::transition;
+                        case coverage_patch_kind::block_one_shot_transition:
+                            return coverage_patch_kind::one_shot_transition;
+                        default:
+                            return patch->second.kind;
+                        }
+                    }();
+                    if (remaining_kind != patch->second.kind)
+                    {
+                        patch->second.kind = remaining_kind;
+                        if (remaining_kind == coverage_patch_kind::none)
+                        {
+                            if (!this->execution_hook_patches_.contains(address))
+                            {
+                                std::byte current{};
+                                if (detail::access_memory(this->mapped_pages_, address, &current, 1, false) && current == int3_opcode)
+                                {
+                                    auto original = patch->second.original;
+                                    (void)detail::access_memory(this->mapped_pages_, address, &original, 1, true);
+                                    this->mark_dirty_range(address, 1);
+                                }
+                            }
+                            this->retire_guest_coverage_patch(address);
+                            this->coverage_patches_.erase(patch);
+                            if (const auto page_va = detail::align_down_to_page(address);
+                                this->rwx_write_protected_pages_.contains(page_va))
+                            {
+                                this->sync_patched_page_write_protection(page_va);
+                            }
+                        }
+                        else
+                        {
+                            (void)this->set_guest_coverage_patch(address, patch->second.original, remaining_kind,
+                                                                 patch->second.code_selector);
+                        }
+                    }
+                }
+            }
+
+            void report_execution_coverage(const uint64_t address)
+            {
+                if (const auto block = this->coverage_blocks_.find(address); block != this->coverage_blocks_.end())
+                {
+                    block->second.fired = true;
+                }
+
+                this->retire_block_coverage_patch(address);
+
+                std::vector<execution_coverage_callback> callbacks{};
+                for (const auto& [_, hook] : this->execution_coverage_hooks_)
+                {
+                    if (address >= hook.address && address - hook.address < hook.size)
+                    {
+                        callbacks.push_back(hook.callback);
+                    }
+                }
+                for (auto& callback : callbacks)
+                {
+                    callback(address);
+                }
+            }
+
+            void collect_execution_coverage()
+            {
+                if (this->static_coverage_active_)
+                {
+                    this->collect_static_execution_coverage();
+                    return;
+                }
+
+                if (!this->coverage_state_backing_ || this->execution_coverage_hooks_.empty())
+                {
+                    return;
+                }
+
+                std::array<uint64_t, 2> header{};
+                std::memcpy(header.data(), this->coverage_state_backing_.get(), sizeof(header));
+                uint64_t count = header[0];
+                const uint64_t flags = header[1];
+                if ((flags & 1u) != 0)
+                {
+                    this->coverage_flush_requested_ = true;
+                }
+                if (count == 0)
+                {
+                    if ((flags & 1u) != 0)
+                    {
+                        this->reset_guest_coverage_state(false);
+                    }
+                    return;
+                }
+
+                count = (std::min)(count, coverage_record_capacity);
+                std::vector<guest_coverage_record> records(static_cast<size_t>(count));
+                std::memcpy(records.data(), this->coverage_state_backing_.get() + 32, records.size() * sizeof(guest_coverage_record));
+                this->reset_guest_coverage_state(false);
+
+                for (const auto& record : records)
+                {
+                    const auto selector = static_cast<uint16_t>(record.encoded_target >> 48);
+                    if (selector == coverage_saturation_selector)
+                    {
+                        this->saturated_coverage_transitions_.insert(record.address);
+                        continue;
+                    }
+
+                    auto target = record.encoded_target & coverage_target_address_mask;
+                    if ((target & coverage_target_sign_bit) != 0)
+                    {
+                        target |= ~coverage_target_address_mask;
+                    }
+
+                    if (target != 0)
+                    {
+                        if (const auto patch = this->coverage_patches_.find(record.address);
+                            patch != this->coverage_patches_.end() &&
+                            (patch->second.kind == coverage_patch_kind::one_shot_transition ||
+                             patch->second.kind == coverage_patch_kind::block_one_shot_transition))
+                        {
+                            if (!this->execution_hook_patches_.contains(record.address))
+                            {
+                                std::byte current{};
+                                if (detail::access_memory(this->mapped_pages_, record.address, &current, 1, false) &&
+                                    current == int3_opcode)
+                                {
+                                    auto original = patch->second.original;
+                                    (void)detail::access_memory(this->mapped_pages_, record.address, &original, 1, true);
+                                    this->mark_dirty_range(record.address, 1);
+                                }
+                            }
+                            this->retired_one_shot_transitions_.insert(record.address);
+                            this->retire_guest_coverage_patch(record.address);
+                            this->coverage_patches_.erase(patch);
+                            if (const auto page_va = detail::align_down_to_page(record.address);
+                                this->rwx_write_protected_pages_.contains(page_va))
+                            {
+                                this->sync_patched_page_write_protection(page_va);
+                            }
+                        }
+                        if (!this->coverage_blocks_.contains(target) && this->should_discover_coverage_block(target))
+                        {
+                            this->discover_reachable_coverage_blocks(target, selector);
+                            if (this->coverage_blocks_.contains(target))
+                            {
+                                this->report_execution_coverage(target);
+                            }
+                        }
+                        this->mark_coverage_target_discovered(target);
+                        continue;
+                    }
+
+                    if (!this->coverage_blocks_.contains(record.address) && this->should_discover_coverage_block(record.address))
+                    {
+                        this->discover_reachable_coverage_blocks(record.address, selector);
+                    }
+                    this->report_execution_coverage(record.address);
+                }
+            }
+
+            void erase_coverage_range(const uint64_t address, const size_t size, const bool restore_bytes = false)
+            {
+                for (auto it = this->coverage_patches_.lower_bound(address);
+                     it != this->coverage_patches_.end() && it->first - address < size;)
+                {
+                    if (restore_bytes && !this->execution_hook_patches_.contains(it->first))
+                    {
+                        auto original = it->second.original;
+                        (void)detail::access_memory(this->mapped_pages_, it->first, &original, 1, true);
+                    }
+                    this->saturated_coverage_transitions_.erase(it->first);
+                    this->retire_guest_coverage_patch(it->first);
+                    it = this->coverage_patches_.erase(it);
+                }
+                bool erased_block = false;
+                for (auto it = this->coverage_blocks_.lower_bound(address);
+                     it != this->coverage_blocks_.end() && it->first - address < size;)
+                {
+                    it = this->coverage_blocks_.erase(it);
+                    erased_block = true;
+                }
+                if (erased_block)
+                {
+                    this->rebuild_coverage_discovered_bitmap();
+                }
+                for (auto it = this->retired_one_shot_transitions_.begin(); it != this->retired_one_shot_transitions_.end();)
+                {
+                    if (*it >= address && *it - address < size)
+                    {
+                        it = this->retired_one_shot_transitions_.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+                for (auto it = this->coverage_data_ranges_.begin(); it != this->coverage_data_ranges_.end();)
+                {
+                    if (it->second > address && it->first < address + size)
+                    {
+                        it = this->coverage_data_ranges_.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+                this->refresh_coverage_target_discovered();
+            }
+
+            void prune_unowned_coverage_patches()
+            {
+                if (this->static_coverage_active_)
+                {
+                    auto* const table = this->static_coverage_table();
+                    for (auto& block : this->static_coverage_blocks_)
+                    {
+                        if (!block.detached && !this->has_execution_coverage_hook(block.address))
+                        {
+                            if (!block.fired && !this->execution_hook_patches_.contains(block.address))
+                            {
+                                auto original = block.original;
+                                (void)detail::access_memory(this->mapped_pages_, block.address, &original, 1, true);
+                                this->mark_dirty_range(block.address, 1);
+                            }
+                            block.detached = true;
+                            if (table != nullptr)
+                            {
+                                table[block.table_slot].active = 0;
+                            }
+                        }
+                    }
+                    this->sync_rwx_write_protected_pages();
+                    return;
+                }
+
+                for (auto it = this->coverage_patches_.begin(); it != this->coverage_patches_.end();)
+                {
+                    if (!this->has_execution_coverage_hook(it->first))
+                    {
+                        if (!this->execution_hook_patches_.contains(it->first))
+                        {
+                            auto original = it->second.original;
+                            (void)detail::access_memory(this->mapped_pages_, it->first, &original, 1, true);
+                            this->mark_dirty_range(it->first, 1);
+                        }
+                        this->saturated_coverage_transitions_.erase(it->first);
+                        this->retire_guest_coverage_patch(it->first);
+                        it = this->coverage_patches_.erase(it);
+                    }
+                    else
+                    {
+                        ++it;
+                    }
+                }
+                this->sync_rwx_write_protected_pages();
+            }
+
+            void retire_static_coverage_range(const uint64_t address, const size_t size)
+            {
+                auto* const table = this->static_coverage_table();
+                for (auto& block : this->static_coverage_blocks_)
+                {
+                    if (!block.detached && block.address >= address && block.address - address < size)
+                    {
+                        if (!block.fired && !this->execution_hook_patches_.contains(block.address))
+                        {
+                            auto original = block.original;
+                            (void)detail::access_memory(this->mapped_pages_, block.address, &original, 1, true);
+                            this->mark_dirty_range(block.address, 1);
+                        }
+                        block.detached = true;
+                        if (table != nullptr)
+                        {
+                            table[block.table_slot].active = 0;
+                        }
+                    }
+                }
+            }
+
+            bool has_planted_coverage_patch_on_page(const uint64_t page_va) const
+            {
+                if (!this->coverage_patches_.empty())
+                {
+                    const auto it = this->coverage_patches_.lower_bound(page_va);
+                    if (it != this->coverage_patches_.end() && it->first - page_va < page_size)
+                    {
+                        return true;
+                    }
+                }
+                if (this->static_coverage_active_)
+                {
+                    for (auto it = this->lower_bound_static_coverage_block(page_va);
+                         it != this->static_coverage_blocks_.end() && it->address - page_va < page_size; ++it)
+                    {
+                        if (!it->fired && !it->detached)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                return false;
+            }
+
+            bool has_planted_execution_hook_on_page(const uint64_t page_va) const
+            {
+                for (auto it = this->execution_hook_patches_.lower_bound(page_va);
+                     it != this->execution_hook_patches_.end() && it->first - page_va < page_size; ++it)
+                {
+                    if (it->second.planted)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            void sync_patched_page_write_protection(const uint64_t page_va)
+            {
+                const auto page_it = this->mapped_pages_.find(page_va);
+                if (page_it == this->mapped_pages_.end() || !page_it->second || !page_it->second->physical_page)
+                {
+                    return;
+                }
+
+                auto* const pte = detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, page_va);
+                if (pte == nullptr)
+                {
+                    return;
+                }
+
+                const auto physical_page = *page_it->second->physical_page;
+                const bool page_writable = (page_it->second->permissions & memory_permission::write) != memory_permission::none;
+                const bool has_patches =
+                    this->has_planted_execution_hook_on_page(page_va) || this->has_planted_coverage_patch_on_page(page_va);
+                const bool want_pte_writable = page_writable ? !has_patches : !this->coverage_writable_gpas_.contains(physical_page);
+                const bool is_pte_writable = (*pte & detail::page_table_entry_writable) != 0;
+                if (want_pte_writable != is_pte_writable)
+                {
+                    if (want_pte_writable)
+                    {
+                        *pte |= detail::page_table_entry_writable;
+                    }
+                    else
+                    {
+                        *pte &= ~detail::page_table_entry_writable;
+                    }
+                    this->tlb_flush_needed_ = true;
+                }
+                if (page_writable && !want_pte_writable)
+                {
+                    this->rwx_write_protected_pages_.insert(page_va);
+                }
+                else
+                {
+                    this->rwx_write_protected_pages_.erase(page_va);
+                }
+            }
+
+            void sync_rwx_write_protected_pages()
+            {
+                if (this->rwx_write_protected_pages_.empty())
+                {
+                    return;
+                }
+                std::vector<uint64_t> pages(this->rwx_write_protected_pages_.begin(), this->rwx_write_protected_pages_.end());
+                for (const auto page_va : pages)
+                {
+                    this->sync_patched_page_write_protection(page_va);
+                }
+            }
+
+            void replant_execution_hooks_on_page(const uint64_t page_va)
+            {
+                for (auto it = this->execution_hook_patches_.lower_bound(page_va);
+                     it != this->execution_hook_patches_.end() && it->first - page_va < page_size; ++it)
+                {
+                    if (it->second.planted)
+                    {
+                        continue;
+                    }
+                    if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == it->first)
+                    {
+                        continue;
+                    }
+                    this->plant_execution_hook_patch(it->first);
+                }
+                this->sync_patched_page_write_protection(page_va);
+            }
+
+            bool handle_writable_exec_page_replant_debug(detail::exception_frame& frame, const uint64_t frame_address, kvm_regs& trap_regs)
+            {
+                const auto page_va = *this->pending_writable_exec_page_replant_;
+                const bool had_tf = this->pending_writable_exec_page_had_tf_;
+                this->pending_writable_exec_page_replant_.reset();
+                this->pending_writable_exec_page_had_tf_ = false;
+
+                this->replant_execution_hooks_on_page(page_va);
+
+                if (had_tf)
+                {
+                    return false;
+                }
+
+                frame.rflags &= ~(uint64_t{1} << 8);
+                return this->resume_from_exception_frame(frame, frame_address, trap_regs);
+            }
+
+            void teardown_coverage()
+            {
+                if (this->static_coverage_active_ || !this->static_coverage_blocks_.empty())
+                {
+                    this->teardown_static_coverage();
+                }
+                if (this->coverage_idt_installed_ || !this->coverage_patches_.empty() || !this->coverage_blocks_.empty())
+                {
+                    this->teardown_dynamic_coverage();
+                }
+
+                if (!this->coverage_writable_gpas_.empty())
+                {
+                    for (const auto gpa : this->coverage_writable_gpas_)
+                    {
+                        const auto gpa_it = this->gpa_pages_.find(gpa);
+                        if (gpa_it != this->gpa_pages_.end() && gpa_it->second != nullptr && gpa_it->second->active_guest_mapping)
+                        {
+                            if (auto* const pte =
+                                    detail::find_page_table_entry(this->page_table_views_, this->pml4_gpa_, gpa_it->second->guest_address);
+                                pte != nullptr)
+                            {
+                                *pte |= detail::page_table_entry_writable;
+                                this->tlb_flush_needed_ = true;
+                            }
+                        }
+                    }
+                    this->coverage_writable_gpas_.clear();
+                    this->rebuild_mappings();
+                }
+
+                this->sync_rwx_write_protected_pages();
+            }
+
+            bool has_single_address_execution_hook(const uint64_t address) const
+            {
+                for (const auto& [_, hook] : this->memory_execution_hooks_)
+                {
+                    if (hook.address && hook.size == 1 && *hook.address == address)
+                    {
+                        return true;
+                    }
+                }
+                return false;
+            }
+
+            bool is_execution_hook_planted(const uint64_t address) const
+            {
+                const auto it = this->execution_hook_patches_.find(address);
+                return it != this->execution_hook_patches_.end() && it->second.planted;
+            }
+
+            void ensure_execution_hook_patch(const uint64_t address)
+            {
+                this->execution_hook_patches_.try_emplace(address);
+                if (!this->pending_execution_hook_rearm_ || *this->pending_execution_hook_rearm_ != address)
+                {
+                    this->plant_execution_hook_patch(address);
+                }
+            }
+
+            void plant_execution_hook_patch(const uint64_t address)
+            {
+                const auto it = this->execution_hook_patches_.find(address);
+                if (it == this->execution_hook_patches_.end() || it->second.planted)
+                {
+                    return;
+                }
+
+                const auto page_va = detail::align_down_to_page(address);
+                if (this->pending_writable_exec_page_replant_ && *this->pending_writable_exec_page_replant_ == page_va)
+                {
+                    return;
+                }
+
+                const auto page = this->mapped_pages_.find(page_va);
+                if (page == this->mapped_pages_.end() || !page->second || page->second->host_page == nullptr)
+                {
+                    return;
+                }
+
+                const bool page_writable = (page->second->permissions & memory_permission::write) != memory_permission::none;
+                const bool page_executable = (page->second->permissions & memory_permission::exec) != memory_permission::none;
+                if (page_writable && !page_executable)
+                {
+                    return;
+                }
+
+                std::byte original{};
+                if (const auto cov_it = this->coverage_patches_.find(address); cov_it != this->coverage_patches_.end())
+                {
+                    original = cov_it->second.original;
+                }
+                else if (const auto* static_block = this->find_static_coverage_block(address);
+                         static_block != nullptr && !static_block->fired && !static_block->detached)
+                {
+                    original = static_block->original;
+                }
+                else if (!detail::access_memory(this->mapped_pages_, address, &original, 1, false))
+                {
+                    return;
+                }
+
+                if (this->coverage_state_backing_)
+                {
+                    this->retire_guest_coverage_patch(address);
+                }
+                if (auto* const static_block = this->find_static_coverage_block(address); static_block != nullptr)
+                {
+                    if (auto* const table = this->static_coverage_table(); table != nullptr)
+                    {
+                        table[static_block->table_slot].active = 0;
+                    }
+                }
+
+                auto opcode = int3_opcode;
+                if (!detail::access_memory(this->mapped_pages_, address, &opcode, 1, true))
+                {
+                    return;
+                }
+
+                it->second.original = original;
+                it->second.planted = true;
+                this->sync_patched_page_write_protection(page_va);
+            }
+
+            void ensure_execution_hook_patches_planted()
+            {
+                for (const auto& [address, patch] : this->execution_hook_patches_)
+                {
+                    if (patch.planted)
+                    {
+                        continue;
+                    }
+                    if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == address)
+                    {
+                        continue;
+                    }
+                    this->plant_execution_hook_patch(address);
+                }
+            }
+
+            void remove_execution_hook_patch(const uint64_t address)
+            {
+                if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == address)
+                {
+                    this->pending_execution_hook_rearm_.reset();
+                    this->pending_execution_hook_rearm_had_tf_ = false;
+                }
+
+                const auto it = this->execution_hook_patches_.find(address);
+                if (it == this->execution_hook_patches_.end())
+                {
+                    return;
+                }
+
+                const auto original = it->second.original;
+                const bool was_planted = it->second.planted;
+                this->execution_hook_patches_.erase(it);
+
+                if (const auto cov_it = this->coverage_patches_.find(address); cov_it != this->coverage_patches_.end())
+                {
+                    if (was_planted)
+                    {
+                        cov_it->second.original = original;
+                    }
+                    if (this->set_guest_coverage_patch(address, cov_it->second.original, cov_it->second.kind, cov_it->second.code_selector))
+                    {
+                        auto opcode = int3_opcode;
+                        (void)detail::access_memory(this->mapped_pages_, address, &opcode, 1, true);
+                        this->mark_dirty_range(address, 1);
+                    }
+                    else
+                    {
+                        auto restored = cov_it->second.original;
+                        (void)detail::access_memory(this->mapped_pages_, address, &restored, 1, true);
+                        this->coverage_patches_.erase(cov_it);
+                    }
+                }
+                else if (auto* const static_block = this->find_static_coverage_block(address);
+                         static_block != nullptr && !static_block->fired && !static_block->detached)
+                {
+                    if (was_planted)
+                    {
+                        static_block->original = original;
+                    }
+                    if (auto* const table = this->static_coverage_table(); table != nullptr)
+                    {
+                        table[static_block->table_slot].original = static_block->original;
+                        table[static_block->table_slot].active = 1;
+                    }
+                    auto opcode = int3_opcode;
+                    (void)detail::access_memory(this->mapped_pages_, address, &opcode, 1, true);
+                    this->mark_dirty_range(address, 1);
+                }
+                else if (was_planted)
+                {
+                    auto restored = original;
+                    (void)detail::access_memory(this->mapped_pages_, address, &restored, 1, true);
+                    this->sync_patched_page_write_protection(detail::align_down_to_page(address));
+                }
+            }
+
+            void unplant_execution_hook_range(const uint64_t address, const size_t size)
+            {
+                std::set<uint64_t> affected_pages{};
+                for (auto it = this->execution_hook_patches_.lower_bound(address);
+                     it != this->execution_hook_patches_.end() && it->first - address < size; ++it)
+                {
+                    if (it->second.planted)
+                    {
+                        auto restored = it->second.original;
+                        (void)detail::access_memory(this->mapped_pages_, it->first, &restored, 1, true);
+                        it->second.planted = false;
+                        affected_pages.insert(detail::align_down_to_page(it->first));
+                    }
+                }
+                for (const auto page_va : affected_pages)
+                {
+                    this->sync_patched_page_write_protection(page_va);
+                }
+                if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ >= address &&
+                    *this->pending_execution_hook_rearm_ - address < size)
+                {
+                    this->pending_execution_hook_rearm_.reset();
+                    this->pending_execution_hook_rearm_had_tf_ = false;
+                }
+                if (this->pending_writable_exec_page_replant_ && *this->pending_writable_exec_page_replant_ >= address &&
+                    *this->pending_writable_exec_page_replant_ - address < size)
+                {
+                    this->pending_writable_exec_page_replant_.reset();
+                    this->pending_writable_exec_page_had_tf_ = false;
+                }
+            }
+
+            void prepare_compat_entry_trampoline()
+            {
+                if (this->iretq_trampoline_ == 0 || this->exception_stack_page_ == 0)
+                {
+                    return;
+                }
+
+                auto sregs = this->get_sregs();
+                if (sregs.gdt.base == 0 || !is_compat_code_selector(sregs.cs.selector))
+                {
+                    return;
+                }
+
+                auto regs = this->get_regs();
+                const auto frame_address = this->exception_stack_page_ + page_size - sizeof(detail::exception_frame);
+                const detail::exception_frame frame{
+                    .rip = regs.rip,
+                    .cs = sregs.cs.selector,
+                    .rflags = regs.rflags,
+                    .rsp = regs.rsp,
+                    .ss = sregs.ss.selector,
+                };
+                this->write_memory(frame_address, &frame, sizeof(frame));
+
+                sregs.cs = make_kernel_code_segment();
+                sregs.ss = detail::make_segment(0, false, false);
+                regs.rsp = frame_address;
+                regs.rip = this->iretq_trampoline_;
+                regs.rflags &= ~(uint64_t{1} << 8);
+                this->set_regs(regs);
+                this->set_sregs(sregs);
+            }
+
+            void settle_internal_trampolines_on_stop()
+            {
+                constexpr uint64_t iretq_trampoline_size = 13;
+
+                const auto is_at_internal_iretq = [&](const uint64_t rip) {
+                    if (!this->is_inside_coverage_handler(rip))
+                    {
+                        return false;
+                    }
+                    std::array<uint8_t, 2> opcodes{};
+                    return this->try_read_memory(rip, opcodes.data(), opcodes.size()) && opcodes[0] == 0x48 && opcodes[1] == 0xCF;
+                };
+
+                const auto unwind_exception_frame = [&](kvm_regs& regs, const uint64_t frame_address, const bool reload_data_segments) {
+                    detail::exception_frame frame{};
+                    if (!this->try_read_memory(frame_address, &frame, sizeof(frame)))
+                    {
+                        return false;
+                    }
+                    auto sregs = this->get_sregs();
+                    regs.rip = frame.rip;
+                    regs.rsp = frame.rsp;
+                    regs.rflags = frame.rflags;
+                    const auto frame_cs = static_cast<uint16_t>(frame.cs);
+                    const auto frame_ss = static_cast<uint16_t>(frame.ss);
+                    sregs.cs = frame_cs == kernel_code_selector ? make_kernel_code_segment()
+                                                                : detail::make_segment(frame_cs, true, (frame_cs & 3u) == 3u);
+                    sregs.ss = detail::make_segment(frame_ss, false, (frame_ss & 3u) == 3u);
+                    if (reload_data_segments)
+                    {
+                        sregs.ds = detail::make_segment(0x2B, false, true);
+                        sregs.es = detail::make_segment(0x2B, false, true);
+                    }
+                    this->set_regs(regs);
+                    this->set_sregs(sregs);
+                    this->compat_entry_pending_ = is_compat_code_selector(sregs.cs.selector);
+                    return true;
+                };
+
+                // Unwind the compat/exception iretq trampoline directly in software without KVM_RUN.
+                // Stepping a CPL0->CPL3 iretq under KVM_GUESTDBG_SINGLESTEP clears GUEST_RFLAGS.TF=0
+                // and lets ring-3 code execute past iretq (e.g. into syscall_hook_page_ + 1) while
+                // the settle loop ignores non-debug exits.
+                auto current_rip = this->read_instruction_pointer();
+                if (this->iretq_trampoline_ != 0 && current_rip >= this->iretq_trampoline_ &&
+                    current_rip < this->iretq_trampoline_ + iretq_trampoline_size)
+                {
+                    const auto offset = current_rip - this->iretq_trampoline_;
+                    auto regs = this->get_regs();
+                    auto frame_address = regs.rsp;
+                    // Offsets 1..10 lie between `push rax` (0) and `pop rax` (10), so saved rax sits on top.
+                    if (offset >= 1 && offset <= 10)
+                    {
+                        uint64_t saved_rax = 0;
+                        if (this->try_read_memory(frame_address, &saved_rax, sizeof(saved_rax)))
+                        {
+                            regs.rax = saved_rax;
+                            frame_address += sizeof(uint64_t);
+                        }
+                    }
+                    if (unwind_exception_frame(regs, frame_address, true))
+                    {
+                        this->clear_pending_exception_state();
+                    }
+                    current_rip = this->read_instruction_pointer();
+                }
+
+                // Step any interrupted CPL0 coverage handler up to its `iretq` (never executing `iretq`
+                // under KVM_GUESTDBG_SINGLESTEP, and never stepping user-mode pending exceptions which
+                // would push KVM's injected TF=1 onto the IST frame).
+                if (this->is_inside_coverage_handler(current_rip) && !is_at_internal_iretq(current_rip))
+                {
+                    {
+                        const scoped_guest_debug step_guard(this->vcpu_fd_.get(), true);
+                        for (size_t steps = 0; steps < 65536; ++steps)
+                        {
+                            const auto rip = this->read_instruction_pointer();
+                            if (!this->is_inside_coverage_handler(rip) || is_at_internal_iretq(rip))
+                            {
+                                break;
+                            }
+                            this->run_->immediate_exit = 0;
+                            const bool flushing_tlb = this->tlb_flush_needed_;
+                            if (flushing_tlb)
+                            {
+                                this->tlb_flush_needed_ = false;
+                                this->flush_translation_cache();
+                            }
+                            this->flush_register_cache();
+                            this->vcpu_events_may_be_dirty_ = true;
+                            const auto rc = ::ioctl(this->vcpu_fd_.get(), KVM_RUN, 0);
+                            this->dirty_ring_harvested_ = false;
+                            this->invalidate_register_cache(rc == 0);
+                            if (rc < 0)
+                            {
+                                if (flushing_tlb)
+                                {
+                                    this->tlb_flush_needed_ = true;
+                                }
+                                if (errno == EINTR)
+                                {
+                                    continue;
+                                }
+                                break;
+                            }
+#if defined(KVM_EXIT_DIRTY_RING_FULL)
+                            if (this->run_->exit_reason == KVM_EXIT_DIRTY_RING_FULL)
+                            {
+                                this->ensure_dirty_ring_harvested();
+                                continue;
+                            }
+#endif
+                            if (this->run_->exit_reason == KVM_EXIT_HLT && this->coverage_handler_page_ != 0 &&
+                                this->exception_stub_page_ != 0)
+                            {
+                                const auto hlt_rip = this->read_instruction_pointer();
+                                const auto pf_stub_end = this->exception_stub_page_ + 14 * exception_stub_stride + 1;
+                                if (hlt_rip == pf_stub_end)
+                                {
+                                    auto regs = this->get_regs();
+                                    const auto frame_address = regs.rsp + sizeof(uint64_t);
+                                    detail::exception_frame frame{};
+                                    if (this->try_read_memory(frame_address, &frame, sizeof(frame)) && frame.cs == kernel_code_selector &&
+                                        (frame.rip == this->coverage_fast_ret32_load_rip_ ||
+                                         frame.rip == this->coverage_fast_ret64_load_rip_))
+                                    {
+                                        regs.rip = this->coverage_restore_rip_;
+                                        regs.rsp = frame.rsp;
+                                        regs.rflags = frame.rflags & ~(uint64_t{1} << 8);
+                                        this->set_regs(regs);
+                                        continue;
+                                    }
+                                }
+                            }
+                            if (this->run_->exit_reason != KVM_EXIT_DEBUG && this->run_->exit_reason != KVM_EXIT_INTR)
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    this->invalidate_register_cache(false);
+                    current_rip = this->read_instruction_pointer();
+                }
+
+                if (is_at_internal_iretq(current_rip))
+                {
+                    auto regs = this->get_regs();
+                    if (unwind_exception_frame(regs, regs.rsp, false))
+                    {
+                        this->clear_pending_exception_state();
+                    }
+                    current_rip = this->read_instruction_pointer();
+                }
+
+                // If preemption arrived after syscall entered LSTAR (before or right after its HLT),
+                // rewind to the user syscall instruction so the thread cleanly re-executes it on resume.
+                if (this->syscall_hook_page_ != 0 &&
+                    (current_rip == this->syscall_hook_page_ || current_rip == this->syscall_hook_page_ + 1))
+                {
+                    auto regs = this->get_regs();
+                    auto sregs = this->get_sregs();
+                    regs.rip = regs.rcx - syscall_instruction_size;
+                    regs.rcx = regs.r10;
+                    regs.rflags = regs.r11;
+                    sregs.cs = make_segment(0x33, true, true);
+                    sregs.ss = make_segment(0x2B, false, true);
+                    this->set_regs(regs);
+                    this->set_sregs(sregs);
+                    this->compat_entry_pending_ = false;
+                    this->clear_pending_exception_state();
+                    current_rip = this->read_instruction_pointer();
+                }
+
+                // If stepping out of a coverage handler landed at an exception HLT stub (fallback path),
+                // unwind the IST1 exception frame back to the faulting user instruction so the thread can
+                // resume cleanly without leaking CPL0 state.
+                const auto stub_end = this->exception_stub_page_ + exception_vector_count * exception_stub_stride;
+                if (this->exception_stub_page_ != 0 && current_rip >= this->exception_stub_page_ && current_rip < stub_end)
+                {
+                    const auto vector = static_cast<uint32_t>((current_rip - this->exception_stub_page_) / exception_stub_stride);
+                    auto regs = this->get_regs();
+                    auto frame_address = regs.rsp + (exception_has_error_code(vector) ? sizeof(uint64_t) : 0);
+                    detail::exception_frame frame{};
+                    if (this->try_read_memory(frame_address, &frame, sizeof(frame)))
+                    {
+                        auto sregs = this->get_sregs();
+                        regs.rip = frame.rip - (vector == breakpoint_interrupt ? 1 : 0);
+                        regs.rsp = frame.rsp;
+                        regs.rflags = frame.rflags;
+                        sregs.cs = detail::make_segment(static_cast<uint16_t>(frame.cs), true, (frame.cs & 3u) == 3u);
+                        sregs.ss = detail::make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3u) == 3u);
+                        this->set_regs(regs);
+                        this->set_sregs(sregs);
+                        this->compat_entry_pending_ = is_compat_code_selector(sregs.cs.selector);
+                        this->clear_pending_exception_state();
+                    }
+                }
+
+                // If a thread preemption or timeout arrived while a guest coverage transition single-step
+                // (RFLAGS.TF=1 + pending_transition!=0) was in flight, settle it now so neither TF=1 nor
+                // the global pending_transition leaks across a thread switch.
+                if (this->coverage_state_backing_)
+                {
+                    uint64_t pending{};
+                    std::memcpy(&pending, this->coverage_state_backing_.get() + 16, sizeof(pending));
+                    if (pending != 0)
+                    {
+                        const bool is_one_shot = (pending & (uint64_t{1} << 63)) != 0;
+                        const auto pending_address = pending & ~(uint64_t{1} << 63);
+                        const auto user_rip = this->read_instruction_pointer();
+
+                        if (pending_address != 0)
+                        {
+                            if (!is_one_shot || user_rip == pending_address)
+                            {
+                                if (this->coverage_patches_.contains(pending_address) &&
+                                    !this->execution_hook_patches_.contains(pending_address))
+                                {
+                                    auto opcode = int3_opcode;
+                                    (void)detail::access_memory(this->mapped_pages_, pending_address, &opcode, 1, true);
+                                    this->mark_dirty_range(pending_address, 1);
+                                }
+                            }
+                            else
+                            {
+                                this->retired_one_shot_transitions_.insert(pending_address);
+                                this->retire_guest_coverage_patch(pending_address);
+                                this->coverage_patches_.erase(pending_address);
+                            }
+                        }
+
+                        std::memset(this->coverage_state_backing_.get() + 16, 0, sizeof(uint64_t) * 2);
+                        auto regs = this->get_regs();
+                        regs.rflags &= ~(uint64_t{1} << 8);
+                        this->set_regs(regs);
+                        this->compat_entry_pending_ = is_compat_code_selector(this->get_sregs().cs.selector);
+                        this->clear_pending_exception_state();
+                    }
+                }
+
+                if (this->pending_writable_exec_page_replant_)
+                {
+                    const auto page_va = *this->pending_writable_exec_page_replant_;
+                    const bool had_tf = this->pending_writable_exec_page_had_tf_;
+                    this->pending_writable_exec_page_replant_.reset();
+                    this->pending_writable_exec_page_had_tf_ = false;
+                    this->replant_execution_hooks_on_page(page_va);
+                    if (!had_tf)
+                    {
+                        auto regs = this->get_regs();
+                        if ((regs.rflags & (uint64_t{1} << 8)) != 0)
+                        {
+                            regs.rflags &= ~(uint64_t{1} << 8);
+                            this->set_regs(regs);
+                        }
+                    }
+                }
+
+                this->clear_pending_exception_state();
+            }
+
+            bool handle_execution_hook_breakpoint(const uint64_t bp_address, const detail::exception_frame& frame,
+                                                  const uint64_t frame_address, const kvm_regs& trap_regs)
+            {
+                auto& patch = this->execution_hook_patches_.at(bp_address);
+                auto original = patch.original;
+                (void)detail::access_memory(this->mapped_pages_, bp_address, &original, 1, true);
+                patch.planted = false;
+
+                const auto entry_sregs = this->get_sregs();
+                const auto entry_cs = entry_sregs.cs;
+                const auto entry_ss = entry_sregs.ss;
+                const auto frame_cs = static_cast<uint16_t>(frame.cs);
+                const bool entry_compat = is_compat_code_selector(frame_cs);
+
+                auto user_regs = trap_regs;
+                user_regs.rip = bp_address;
+                user_regs.rsp = frame.rsp;
+                user_regs.rflags = frame.rflags;
+
+                auto user_sregs = entry_sregs;
+                user_sregs.cs = frame_cs == kernel_code_selector ? make_kernel_code_segment()
+                                                                 : detail::make_segment(frame_cs, true, (frame_cs & 3u) == 3u);
+                user_sregs.ss = detail::make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3u) == 3u);
+                if (user_sregs.ds.selector & ~3u)
+                {
+                    user_sregs.ds = detail::make_segment(user_sregs.ds.selector, false, (user_sregs.ds.selector & 3u) == 3u);
+                }
+                if (user_sregs.es.selector & ~3u)
+                {
+                    user_sregs.es = detail::make_segment(user_sregs.es.selector, false, (user_sregs.es.selector & 3u) == 3u);
+                }
+                this->set_regs(user_regs);
+                this->set_sregs(user_sregs);
+
+                if (!this->execution_coverage_hooks_.empty())
+                {
+                    if (this->static_coverage_active_)
+                    {
+                        if (const auto* block = this->find_static_coverage_block(bp_address);
+                            block != nullptr && !block->fired && !block->detached)
+                        {
+                            this->report_static_execution_coverage(bp_address);
+                        }
+                    }
+                    else
+                    {
+                        if (this->should_discover_coverage_block(bp_address) && !this->coverage_blocks_.contains(bp_address))
+                        {
+                            this->discover_reachable_coverage_blocks(bp_address, frame_cs);
+                        }
+                        if (const auto block = this->coverage_blocks_.find(bp_address);
+                            block != this->coverage_blocks_.end() && !block->second.fired)
+                        {
+                            this->report_execution_coverage(bp_address);
+                        }
+                    }
+                }
+
+                this->run_memory_execution_hooks(bp_address);
+
+                const auto after_regs = this->get_regs();
+                const auto after_sregs = this->get_sregs();
+                const bool still_hooked = this->execution_hook_patches_.contains(bp_address);
+                const bool rip_unchanged = after_regs.rip == bp_address;
+                const bool target_compat = entry_compat || is_compat_code_selector(after_sregs.cs.selector);
+
+                if (still_hooked)
+                {
+                    if (rip_unchanged)
+                    {
+                        this->pending_execution_hook_rearm_ = bp_address;
+                        this->pending_execution_hook_rearm_had_tf_ = (after_regs.rflags & (uint64_t{1} << 8)) != 0;
+                        this->sync_patched_page_write_protection(detail::align_down_to_page(bp_address));
+                    }
+                    else
+                    {
+                        this->plant_execution_hook_patch(bp_address);
+                    }
+                }
+                else
+                {
+                    this->sync_patched_page_write_protection(detail::align_down_to_page(bp_address));
+                }
+
+                if (this->stop_requested_)
+                {
+                    this->compat_entry_pending_ = target_compat;
+                    return true;
+                }
+
+                auto resume_regs = after_regs;
+                if (this->pending_execution_hook_rearm_ && *this->pending_execution_hook_rearm_ == bp_address)
+                {
+                    resume_regs.rflags |= (uint64_t{1} << 8);
+                }
+
+                if (target_compat)
+                {
+                    const detail::exception_frame return_frame{
+                        .rip = resume_regs.rip,
+                        .cs = after_sregs.cs.selector,
+                        .rflags = resume_regs.rflags,
+                        .rsp = resume_regs.rsp,
+                        .ss = after_sregs.ss.selector,
+                    };
+                    this->write_memory(frame_address, &return_frame, sizeof(return_frame));
+                    auto kernel_sregs = after_sregs;
+                    kernel_sregs.cs = entry_cs;
+                    kernel_sregs.ss = entry_ss;
+                    resume_regs.rsp = frame_address;
+                    resume_regs.rip = this->iretq_trampoline_;
+                    resume_regs.rflags &= ~(uint64_t{1} << 8);
+                    this->set_regs(resume_regs);
+                    this->set_sregs(kernel_sregs);
+                    this->compat_entry_pending_ = false;
+                }
+                else
+                {
+                    this->set_regs(resume_regs);
+                }
+
+                return true;
+            }
+
+            bool handle_execution_hook_rearm_debug(detail::exception_frame& frame, const uint64_t frame_address, kvm_regs& trap_regs)
+            {
+                const auto rearm_address = *this->pending_execution_hook_rearm_;
+                const bool had_tf = this->pending_execution_hook_rearm_had_tf_;
+                this->pending_execution_hook_rearm_.reset();
+                this->pending_execution_hook_rearm_had_tf_ = false;
+
+                if (this->execution_hook_patches_.contains(rearm_address))
+                {
+                    this->plant_execution_hook_patch(rearm_address);
+                }
+
+                if (had_tf)
+                {
+                    return false;
+                }
+
+                frame.rflags &= ~(uint64_t{1} << 8);
+                return this->resume_from_exception_frame(frame, frame_address, trap_regs);
+            }
+
+            bool resume_from_exception_frame(const detail::exception_frame& frame, const uint64_t frame_address, kvm_regs& trap_regs)
+            {
+                const auto frame_cs = static_cast<uint16_t>(frame.cs);
+                const bool compat_mode = is_compat_code_selector(frame_cs);
+                auto sregs = this->get_sregs();
+
+                if (this->stop_requested_)
+                {
+                    trap_regs.rip = frame.rip;
+                    trap_regs.rsp = frame.rsp;
+                    trap_regs.rflags = frame.rflags;
+                    sregs.cs = frame_cs == kernel_code_selector ? make_kernel_code_segment()
+                                                                : detail::make_segment(frame_cs, true, (frame_cs & 3u) == 3u);
+                    sregs.ss = detail::make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3u) == 3u);
+                    this->set_regs(trap_regs);
+                    this->set_sregs(sregs);
+                    this->compat_entry_pending_ = compat_mode;
+                    return true;
+                }
+
+                if (compat_mode)
+                {
+                    this->write_memory(frame_address, &frame, sizeof(frame));
+                    trap_regs.rsp = frame_address;
+                    trap_regs.rip = this->iretq_trampoline_;
+                    trap_regs.rflags &= ~(uint64_t{1} << 8);
+                    this->set_regs(trap_regs);
+                    this->set_sregs(sregs);
+                    this->compat_entry_pending_ = false;
+                }
+                else
+                {
+                    trap_regs.rip = frame.rip;
+                    trap_regs.rsp = frame.rsp;
+                    trap_regs.rflags = frame.rflags;
+                    sregs.cs = frame_cs == kernel_code_selector ? make_kernel_code_segment()
+                                                                : detail::make_segment(frame_cs, true, (frame_cs & 3u) == 3u);
+                    sregs.ss = detail::make_segment(static_cast<uint16_t>(frame.ss), false, (frame.ss & 3u) == 3u);
+                    if (sregs.ds.selector & ~3u)
+                    {
+                        sregs.ds = detail::make_segment(sregs.ds.selector, false, (sregs.ds.selector & 3u) == 3u);
+                    }
+                    if (sregs.es.selector & ~3u)
+                    {
+                        sregs.es = detail::make_segment(sregs.es.selector, false, (sregs.es.selector & 3u) == 3u);
+                    }
+                    this->set_regs(trap_regs);
+                    this->set_sregs(sregs);
+                }
+
+                return true;
+            }
+
             file_descriptor kvm_fd_{};
             file_descriptor vm_fd_{};
             file_descriptor vcpu_fd_{};
@@ -2564,24 +7532,50 @@ namespace sogen::kvm
 
             mutable kvm_regs regs_cache_{};
             mutable kvm_sregs sregs_cache_{};
+            mutable kvm_debugregs debugregs_cache_{};
             mutable bool regs_cache_valid_ = false;
             mutable bool sregs_cache_valid_ = false;
+            mutable bool debugregs_cache_valid_ = false;
             bool regs_cache_dirty_ = false;
             bool sregs_cache_dirty_ = false;
-
-            struct installed_memslot
-            {
-                int id = -1;
-                size_t size = 0;
-                void* host = nullptr;
-                uint32_t flags = 0;
-            };
+            bool debugregs_cache_dirty_ = false;
+            mutable bool syscall_msrs_cached_ = false;
+            mutable uint64_t cached_star_ = 0;
+            mutable uint64_t cached_lstar_ = 0;
+            mutable uint64_t cached_sfmask_ = 0;
+            bool synchronized_registers_ = false;
+            bool tlb_flush_needed_ = false;
+            mutable uint64_t kvm_live_cr4_ = 0;
+            mutable bool kvm_live_cr4_valid_ = false;
+            bool vcpu_events_may_be_dirty_ = true;
+            bool manual_dirty_log_ = false;
+            bool log_dirty_pages_ = false;
+            bool dirty_ring_harvested_ = false;
+#if defined(KVM_CAP_DIRTY_LOG_RING) && defined(KVM_RESET_DIRTY_RINGS)
+            kvm_dirty_gfn* dirty_ring_ = nullptr;
+#else
+            void* dirty_ring_ = nullptr;
+#endif
+            size_t dirty_ring_size_ = 0;
+            size_t dirty_ring_index_ = 0;
+            std::unordered_map<uint32_t, uint64_t> slot_gpas_{};
+            std::unordered_set<uint64_t> dirty_gpas_{};
+            std::unordered_set<uint64_t> permanent_dirty_{};
+            std::unordered_set<uint64_t> queried_slots_{};
+            std::vector<uint64_t> clear_dirty_buffer_{};
+            std::unordered_map<uint64_t, std::vector<uint64_t>> dirty_buffers_{};
+            std::map<uint64_t, uint64_t> free_guest_physical_ranges_{};
+            std::vector<std::unique_ptr<mapped_page>> retained_rw_pages_{};
+            std::vector<std::unique_ptr<mapped_page>> retained_ro_pages_{};
+            std::map<uint64_t, std::unique_ptr<mapped_page>> kept_pages_{};
 
             int max_memslots_ = 0;
             bool readonly_mem_supported_ = false;
             int next_slot_id_ = 0;
             std::map<uint64_t, installed_memslot> current_slots_{};
             bool mappings_dirty_ = false;
+            bool full_memslot_sync_needed_ = false;
+            std::vector<std::pair<uint64_t, uint64_t>> dirty_memslot_ranges_{};
             std::vector<int> free_slot_ids_{};
             std::map<uint64_t, std::unique_ptr<mapped_page>> mapped_pages_{};
             std::map<uint64_t, std::unique_ptr<mapped_page>> internal_pages_{};
@@ -2595,6 +7589,7 @@ namespace sogen::kvm
             uint64_t next_internal_virtual_address_ = internal_virtual_memory_base;
             std::atomic_bool stop_requested_ = false;
             std::atomic_bool run_active_ = false;
+            std::atomic_bool kick_sent_ = false;
             std::atomic<pthread_t> vcpu_thread_{};
             int kick_signal_ = 0;
             uint64_t syscall_hook_page_ = 0;
@@ -2603,13 +7598,50 @@ namespace sogen::kvm
             uint64_t exception_idt_page_ = 0;
             uint64_t exception_tss_page_ = 0;
             uint64_t exception_stack_page_ = 0;
+            uint64_t coverage_handler_page_ = 0;
+            uint64_t coverage_fast_ret32_load_rip_ = 0;
+            uint64_t coverage_fast_ret64_load_rip_ = 0;
+            uint64_t coverage_restore_rip_ = 0;
+            uint64_t coverage_state_address_ = 0;
+            std::shared_ptr<uint8_t> coverage_state_backing_{};
+            size_t coverage_table_slots_used_ = 0;
+            bool coverage_idt_installed_ = false;
+            uint64_t static_coverage_handler_page_ = 0;
+            mapped_internal_region static_coverage_state_region_{};
+            mapped_internal_region static_coverage_table_region_{};
+            std::shared_ptr<uint8_t> static_coverage_state_backing_{};
+            std::shared_ptr<uint8_t> static_coverage_table_backing_{};
+            size_t static_coverage_table_entries_ = 0;
+            bool static_coverage_active_ = false;
+            std::vector<static_coverage_block> static_coverage_blocks_{};
+            csh cs_handle_64_ = 0;
+            csh cs_handle_32_ = 0;
+            cs_insn* cs_insn_ = nullptr;
+            std::map<uint64_t, coverage_patch> coverage_patches_{};
+            std::unordered_set<uint64_t> saturated_coverage_transitions_{};
+            std::vector<uint32_t> active_transition_table_slots_{};
+            bool coverage_flush_requested_ = false;
+            std::map<uint64_t, execution_hook_patch> execution_hook_patches_{};
+            std::optional<uint64_t> pending_execution_hook_rearm_{};
+            bool pending_execution_hook_rearm_had_tf_ = false;
+            std::optional<uint64_t> pending_writable_exec_page_replant_{};
+            bool pending_writable_exec_page_had_tf_ = false;
+            bool compat_entry_pending_ = false;
+            std::map<uint64_t, coverage_block_info> coverage_blocks_{};
+            std::map<uint64_t, uint64_t> coverage_data_ranges_{};
+            std::unordered_set<uint64_t> retired_one_shot_transitions_{};
+            bool coverage_target_discovered_ = false;
+            std::unordered_set<uint64_t> coverage_writable_gpas_{};
+            std::unordered_set<uint64_t> rwx_write_protected_pages_{};
+            std::unordered_set<uint64_t> dynamic_coverage_retired_pages_{};
             size_t next_hook_id_ = 1;
 
             std::unordered_map<emulator_hook*, instruction_hook_entry> instruction_hooks_{};
             std::unordered_map<emulator_hook*, basic_block_hook_callback> basic_block_hooks_{};
             std::unordered_map<emulator_hook*, interrupt_hook_callback> interrupt_hooks_{};
-            std::unordered_map<emulator_hook*, memory_violation_hook_callback> memory_violation_hooks_{};
+            std::vector<std::pair<emulator_hook*, memory_violation_hook_callback>> memory_violation_hooks_{};
             std::unordered_map<emulator_hook*, execution_hook_entry> memory_execution_hooks_{};
+            std::unordered_map<emulator_hook*, execution_coverage_hook_entry> execution_coverage_hooks_{};
             std::unordered_map<emulator_hook*, memory_access_hook_entry> memory_read_hooks_{};
             std::unordered_map<emulator_hook*, memory_access_hook_entry> memory_write_hooks_{};
             std::map<uint64_t, mmio_region> mmio_regions_{};
@@ -2726,6 +7758,10 @@ namespace sogen::kvm
             case x86_register::gs:
             case x86_register::gs_base:
                 return {.name = register_name::gs, .kind = register_kind::segment, .logical_size = sizeof(uint16_t)};
+            case x86_register::ldtr:
+                return {.name = register_name::ldtr, .kind = register_kind::segment, .logical_size = sizeof(uint16_t)};
+            case x86_register::tr:
+                return {.name = register_name::tr, .kind = register_kind::segment, .logical_size = sizeof(uint16_t)};
             case x86_register::gdtr:
                 return {.name = register_name::gdtr, .kind = register_kind::table, .logical_size = sizeof(kvm_dtable)};
             case x86_register::idtr:
@@ -2754,6 +7790,14 @@ namespace sogen::kvm
             case x86_register::fpsw:
             case x86_register::fptag:
                 return {.name = register_name::fp_control_status, .kind = register_kind::fp_control, .logical_size = sizeof(uint16_t)};
+            case x86_register::fop:
+                return {.name = register_name::fp_control_status, .kind = register_kind::fp_metadata, .logical_size = sizeof(uint16_t)};
+            case x86_register::fip:
+            case x86_register::fdp:
+                return {.name = register_name::fp_control_status, .kind = register_kind::fp_metadata, .logical_size = sizeof(uint64_t)};
+            case x86_register::fcs:
+            case x86_register::fds:
+                return {.name = register_name::fp_control_status, .kind = register_kind::constant_zero, .logical_size = sizeof(uint16_t)};
             case x86_register::mxcsr:
                 return {.name = register_name::xmm_control_status, .kind = register_kind::xmm_control, .logical_size = sizeof(uint32_t)};
             case x86_register::msr:

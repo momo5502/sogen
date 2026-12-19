@@ -6,7 +6,9 @@
 #include <cstddef>
 #include <cassert>
 #include <functional>
+#include <span>
 #include <stdexcept>
+#include <vector>
 
 namespace sogen
 {
@@ -55,6 +57,7 @@ namespace sogen
 
     using memory_access_hook_callback = std::function<void(cpu_interface& cpu, uint64_t address, const void* data, size_t size)>;
     using memory_execution_hook_callback = std::function<void(cpu_interface& cpu, uint64_t address)>;
+    using execution_coverage_callback = std::function<void(uint64_t address)>;
 
     using memory_violation_hook_callback = std::function<memory_violation_continuation(
         cpu_interface& cpu, uint64_t address, size_t size, memory_operation operation, memory_violation_type type)>;
@@ -81,6 +84,41 @@ namespace sogen
         virtual bool supports_global_memory_execution_hooks() const
         {
             return true;
+        }
+
+        virtual bool supports_exit_free_execution_coverage() const
+        {
+            return false;
+        }
+
+        virtual emulator_hook* hook_execution_coverage(uint64_t address, uint64_t size, execution_coverage_callback callback)
+        {
+            return this->hook_memory_range_execution(address, size,
+                                                     [cb = std::move(callback)](cpu_interface&, const uint64_t rip) { cb(rip); });
+        }
+
+        virtual emulator_hook* hook_static_execution_coverage(uint64_t address, uint64_t size,
+                                                              std::span<const uint64_t> /*block_addresses*/,
+                                                              execution_coverage_callback callback)
+        {
+            return this->hook_execution_coverage(address, size, std::move(callback));
+        }
+
+        virtual void seed_execution_coverage(std::span<const uint64_t> /*addresses*/)
+        {
+        }
+
+        virtual void rearm_execution_coverage_blocks(std::span<const uint64_t> /*addresses*/)
+        {
+        }
+
+        virtual std::vector<uint64_t> begin_full_execution_coverage()
+        {
+            return {};
+        }
+
+        virtual void end_full_execution_coverage(std::span<const uint64_t> /*previously_fired*/)
+        {
         }
 
         virtual emulator_hook* hook_memory_execution(memory_execution_hook_callback callback) = 0;

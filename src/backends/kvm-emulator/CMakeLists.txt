@@ -1,6 +1,9 @@
+enable_language(ASM)
+
 file(GLOB_RECURSE SRC_FILES CONFIGURE_DEPENDS
   *.cpp
   *.hpp
+  *.S
   *.rc
 )
 
@@ -15,6 +18,6 @@ endif()
 target_include_directories(kvm-emulator INTERFACE "${CMAKE_CURRENT_LIST_DIR}")
 
 target_link_libraries(kvm-emulator PUBLIC emulator)
-target_link_libraries(kvm-emulator PRIVATE emulator-common)
+target_link_libraries(kvm-emulator PRIVATE emulator-common capstone)
 
 sogen_strip_target(kvm-emulator)
