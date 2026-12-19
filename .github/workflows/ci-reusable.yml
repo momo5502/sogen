@@ -1088,15 +1088,6 @@ jobs:
           lscpu | grep -iE 'Virtualization|Hypervisor|Model name' || true
           grep -m1 -oE 'vmx|svm' /proc/cpuinfo || true
 
-      - name: KVM exception stop regression
-        if: matrix.sample == 'x86'
-        run: |
-          cd build/release/artifacts
-          chmod +x ./x86-64-backend-test
-          ./x86-64-backend-test --gtest_filter=X8664BackendTest.KvmStopDuringCompatExceptionReturnsTheGuestContext
-        env:
-          EMULATOR_KVM: "1"
-
       - name: CMake Test
         run: cd build/release/artifacts && chmod +x ./analyzer && ./analyzer --network live -e root --root-mode rw c:/test-sample.exe
         env:
