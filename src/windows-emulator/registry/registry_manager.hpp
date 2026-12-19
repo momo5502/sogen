@@ -154,6 +154,10 @@ namespace sogen
         uint32_t get_max_sub_key_class_length(const registry_key& key);
 
         std::optional<std::u16string> read_u16string(const registry_key& key, size_t index);
+        using flush_callback = std::function<void(const registry_manager&)>;
+        void set_flush_callback(flush_callback callback);
+        void flush() const;
+
         void serialize_runtime_state(utils::buffer_serializer& buffer) const;
         void deserialize_runtime_state(utils::buffer_deserializer& buffer);
 
@@ -203,6 +207,7 @@ namespace sogen
         std::map<utils::path_key, utils::path_key> path_mapping_{};
         std::map<utils::path_key, overlay_bucket> overlay_values_{};
         std::map<utils::path_key, uint64_t> key_generations_{};
+        flush_callback flush_callback_{};
 
         static bool walk_values(const overlay_bucket* bucket, const std::optional<exposed_hive_key>& backing_key, bool skip_hive_values,
                                 const value_visitor& visit);

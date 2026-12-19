@@ -737,6 +737,27 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
+        NTSTATUS handle_NtFlushKey(const syscall_context& c, const handle key_handle)
+        {
+            const auto* key = c.proc.registry_keys.get(key_handle);
+            if (const auto status = validate_key(c, key); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            try
+            {
+                c.win_emu.registry.flush();
+            }
+            catch (const std::exception& e)
+            {
+                c.win_emu.log.error("Failed to flush registry state: %s\n", e.what());
+                return STATUS_UNSUCCESSFUL;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
         namespace
         {
             NTSTATUS notify_change_keys(const syscall_context& c, const handle key_handle, const ULONG subordinate_count,

@@ -1001,7 +1001,10 @@ namespace sogen
             if (registry_state)
             {
                 registry_state->load(win_emu->registry);
+                win_emu->registry.set_flush_callback(
+                    [&state = *registry_state](const registry_manager& registry) { state.save(registry); });
             }
+            const auto registry_flush_guard = utils::finally([&] { win_emu->registry.set_flush_callback({}); });
             apply_registry_files(*win_emu, options);
 #ifndef OS_EMSCRIPTEN
             std::unique_ptr<emulator_process_target> managed_target{};

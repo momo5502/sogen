@@ -1,6 +1,7 @@
 #include "std_include.hpp"
 
 #include <registry/registry_file.hpp>
+#include <registry/registry_state_file.hpp>
 
 namespace sogen::syscalls
 {
@@ -25,6 +26,7 @@ namespace sogen::syscalls
     NTSTATUS handle_NtDeleteValueKey(const syscall_context& c, handle key_handle,
                                      emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> value_name);
     NTSTATUS handle_NtDeleteKey(const syscall_context& c, handle key_handle);
+    NTSTATUS handle_NtFlushKey(const syscall_context& c, handle key_handle);
     NTSTATUS handle_NtEnumerateKey(const syscall_context& c, handle key_handle, ULONG index, KEY_INFORMATION_CLASS key_information_class,
                                    uint64_t key_information, ULONG length, emulator_object<ULONG> result_length);
     NTSTATUS handle_NtEnumerateValueKey(const syscall_context& c, handle key_handle, ULONG index,
@@ -1509,5 +1511,35 @@ namespace sogen::test
         EXPECT_EQ(full_class_offset, result_length);
         EXPECT_EQ(0xFFFFFFFFu, read_header<KEY_FULL_INFORMATION>(output).ClassOffset);
         EXPECT_EQ(0u, read_header<KEY_FULL_INFORMATION>(output).ClassLength);
+    }
+
+    TEST_F(RegistrySyscallTest, FlushKeyValidatesHandleAndPersistsOverlayState)
+    {
+        EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtFlushKey(this->context(), handle{.bits = 0x1234}));
+
+        const auto state_path = this->directory() / "flush-state.bin";
+        registry_state_file state_file{state_path};
+        this->emu->registry.set_flush_callback([&](const registry_manager& registry) { state_file.save(registry); });
+        const auto clear_callback = utils::finally([&] { this->emu->registry.set_flush_callback({}); });
+
+        constexpr std::u16string_view path = uR"(\Registry\Machine\Software\Vendor\Flushed)";
+        handle first{};
+        ULONG disposition{};
+        ASSERT_EQ(STATUS_SUCCESS, this->create_key(path, first, disposition));
+        ASSERT_EQ(STATUS_SUCCESS, this->set_value(first, u"Marker"));
+
+        handle second{};
+        ASSERT_EQ(STATUS_SUCCESS, this->open_key(path, second));
+
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtFlushKey(this->context(), first));
+
+        registry_manager reloaded{this->directory()};
+        state_file.load(reloaded);
+        const auto reloaded_key = reloaded.get_key({path});
+        ASSERT_TRUE(reloaded_key.has_value());
+        EXPECT_TRUE(reloaded.get_value(*reloaded_key, "Marker").has_value());
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDeleteKey(this->context(), first));
+        EXPECT_EQ(STATUS_KEY_DELETED, syscalls::handle_NtFlushKey(this->context(), second));
     }
 } // namespace sogen::test
