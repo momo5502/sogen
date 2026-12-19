@@ -129,6 +129,17 @@ namespace sogen
 
                 return STATUS_SUCCESS;
             }
+
+            std::u16string_view get_value_name_u16(const registry_value& value, std::u16string& storage)
+            {
+                if (!value.name_u16.empty() || value.name.empty())
+                {
+                    return value.name_u16;
+                }
+
+                storage = u8_to_u16(value.name);
+                return storage;
+            }
         }
 
         NTSTATUS handle_NtOpenKey(const syscall_context& c, const emulator_object<handle> key_handle, const ACCESS_MASK /*desired_access*/,
@@ -153,12 +164,17 @@ namespace sogen
                 }
 
                 relative_key = std::move(key);
-                auto full_path = (parent_handle->hive.get() / parent_handle->path.get() / relative_key).u16string();
-                std::ranges::replace(full_path, u'/', u'\\');
-                key = std::move(full_path);
+                if (c.win_emu.callbacks.on_generic_access)
+                {
+                    auto full_path = (parent_handle->hive.get() / parent_handle->path.get() / relative_key).u16string();
+                    std::ranges::replace(full_path, u'/', u'\\');
+                    c.win_emu.callbacks.on_generic_access("Registry key", full_path);
+                }
             }
-
-            c.win_emu.callbacks.on_generic_access("Registry key", key);
+            else if (c.win_emu.callbacks.on_generic_access)
+            {
+                c.win_emu.callbacks.on_generic_access("Registry key", key);
+            }
 
             auto entry = parent_handle ? c.win_emu.registry.get_sub_key(*parent_handle, relative_key) : c.win_emu.registry.get_key({key});
             if (!entry.has_value())
@@ -220,9 +236,10 @@ namespace sogen
                             std::max(max_sub_key_name_length, static_cast<ULONG>(u8_to_u16(*name).size() * sizeof(char16_t)));
                     }
                 }
+                std::u16string value_name_storage{};
                 c.win_emu.registry.for_each_value(*key, [&](const registry_value& value) {
-                    max_value_name_length =
-                        std::max(max_value_name_length, static_cast<ULONG>(u8_to_u16(value.name).size() * sizeof(char16_t)));
+                    const auto value_name_u16 = get_value_name_u16(value, value_name_storage);
+                    max_value_name_length = std::max(max_value_name_length, static_cast<ULONG>(value_name_u16.size() * sizeof(char16_t)));
                     max_value_data_length = std::max(max_value_data_length, static_cast<ULONG>(value.data.size()));
                     return true;
                 });
@@ -412,10 +429,10 @@ namespace sogen
                 return STATUS_OBJECT_NAME_NOT_FOUND;
             }
 
-            const auto original_name = u8_to_u16(value->name);
-
             if (key_value_information_class == KeyValueBasicInformation)
             {
+                std::u16string name_storage{};
+                const auto original_name = get_value_name_u16(*value, name_storage);
                 constexpr auto base_size = offsetof(KEY_VALUE_BASIC_INFORMATION, Name);
                 const auto required_size = base_size + (original_name.size() * 2) - 1;
                 result_length.write(static_cast<ULONG>(required_size));
@@ -468,6 +485,8 @@ namespace sogen
 
             if (key_value_information_class == KeyValueFullInformation)
             {
+                std::u16string name_storage{};
+                const auto original_name = get_value_name_u16(*value, name_storage);
                 constexpr auto base_size = offsetof(KEY_VALUE_FULL_INFORMATION, Name);
                 const auto name_size = original_name.size() * 2;
                 const auto value_size = value->data.size();
@@ -988,10 +1007,10 @@ namespace sogen
                 return STATUS_NO_MORE_ENTRIES;
             }
 
-            const auto value_name_u16 = u8_to_u16(value->name);
-
             if (key_value_information_class == KeyValueBasicInformation)
             {
+                std::u16string name_storage{};
+                const auto value_name_u16 = get_value_name_u16(*value, name_storage);
                 constexpr auto base_size = offsetof(KEY_VALUE_BASIC_INFORMATION, Name);
                 const auto name_size = value_name_u16.size() * 2;
                 const auto required_size = base_size + name_size;
@@ -1046,6 +1065,8 @@ namespace sogen
 
             if (key_value_information_class == KeyValueFullInformation)
             {
+                std::u16string name_storage{};
+                const auto value_name_u16 = get_value_name_u16(*value, name_storage);
                 constexpr auto base_size = offsetof(KEY_VALUE_FULL_INFORMATION, Name);
                 const auto name_size = value_name_u16.size() * 2;
                 const auto data_size = value->data.size();

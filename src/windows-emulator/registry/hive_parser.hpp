@@ -14,6 +14,7 @@ namespace sogen
     {
         uint32_t type{};
         std::string name{};
+        std::u16string name_u16{};
         std::vector<std::byte> data{};
     };
 

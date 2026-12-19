@@ -314,6 +314,7 @@ namespace sogen
             raw_hive_value raw_value{};
             raw_value.parsed = false;
             raw_value.type = value.value_type;
+            raw_value.name_u16 = u8_to_u16(value_name);
             raw_value.name = value_name;
             raw_value.data_length = static_cast<uint32_t>(value.size);
             raw_value.data_offset = value.offset + 4;

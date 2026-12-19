@@ -72,6 +72,7 @@ namespace sogen
         uint32_t type;
         std::string_view name;
         std::span<const std::byte> data;
+        std::u16string_view name_u16{};
 
         bool is_dword() const
         {
@@ -201,6 +202,8 @@ namespace sogen
         std::filesystem::path hive_path_{};
         hive_map hives_{};
         std::map<utils::path_key, utils::path_key> path_mapping_{};
+        mutable std::unordered_map<utils::path_key, utils::path_key> normalized_paths_{};
+        std::unordered_map<utils::path_key, std::pair<hive_parser*, hive_key*>> backing_keys_{};
         std::map<utils::path_key, overlay_bucket> overlay_values_{};
         std::map<utils::path_key, uint64_t> key_generations_{};
 
