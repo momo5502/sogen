@@ -1582,8 +1582,9 @@ namespace sogen
 
     bool emulator_thread::is_in_alertable_wait() const
     {
-        return this->apc_alertable && (this->await_time.has_value() || !this->await_objects.empty() || this->await_msg_mask.has_value() ||
-                                       this->await_io_completion.has_value() || this->await_debug_event.has_value());
+        return this->apc_alertable &&
+               (this->await_time.has_value() || !this->await_objects.empty() || this->await_msg_mask.has_value() ||
+                this->await_io_completion.has_value() || this->await_debug_event.has_value() || this->await_file_io.has_value());
     }
 
     bool emulator_thread::take_alert_ending_wait()

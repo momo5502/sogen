@@ -2,6 +2,8 @@
 
 namespace sogen::syscalls
 {
+    NTSTATUS handle_NtAlertThread(const syscall_context& c, handle thread_handle);
+    NTSTATUS handle_NtAlertResumeThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
     NTSTATUS handle_NtClose(const syscall_context& c, handle h);
     NTSTATUS handle_NtCreateKey(const syscall_context& c, emulator_object<handle> key_handle, ACCESS_MASK desired_access,
                                 emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes, ULONG title_index,
@@ -456,6 +458,27 @@ namespace sogen::test
         this->activate(this->other_thread);
         this->set_value(this->watched, u"A");
         expect_status(block, STATUS_PENDING);
+    }
+
+    TEST_F(RegistryChangeNotificationTest, SynchronousRequestEndsOnUserOrKernelAlert)
+    {
+        for (const bool resume : {false, true})
+        {
+            SCOPED_TRACE(resume);
+            this->activate(this->requester);
+            const auto block = this->status_block();
+            ASSERT_EQ(STATUS_PENDING, this->notify_synchronously(this->watched, block));
+            auto& thread = this->thread_object(this->requester);
+            ASSERT_FALSE(thread.is_thread_ready(*this->emu));
+
+            this->activate(this->other_thread);
+            const auto status = resume ? syscalls::handle_NtAlertResumeThread(this->context(), this->requester, {this->emu->memory})
+                                       : syscalls::handle_NtAlertThread(this->context(), this->requester);
+            ASSERT_EQ(STATUS_SUCCESS, status);
+            EXPECT_TRUE(thread.is_thread_ready(*this->emu));
+            EXPECT_EQ(thread.pending_status, std::optional{STATUS_ALERTED});
+            EXPECT_FALSE(thread.await_file_io.has_value());
+        }
     }
 
     TEST_F(RegistryChangeNotificationTest, SynchronousRequestWithAnInterruptedWaitLeavesALaterWaitOnItsStatusBlockAlone)
