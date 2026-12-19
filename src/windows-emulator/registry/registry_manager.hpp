@@ -112,7 +112,7 @@ namespace sogen
     struct exposed_hive_key
     {
         hive_key& key;
-        std::ifstream& file;
+        const hive_backing& file;
     };
 
     class registry_manager
