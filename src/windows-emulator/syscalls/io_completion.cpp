@@ -253,18 +253,18 @@ namespace sogen
             }
 
             // KeRemoveQueueEx: a thread the port already has (KTHREAD.Queue) takes what is queued before it tests for an alert;
-            // any other tests first, and only a call that gets past the test joins the port (KiSwitchQueue). A pending user-mode
+            // any other tests first, and only a call that gets past the test joins the port (KiSwitchQueue). A pending
             // alert ends the call with one entry, STATUS_ALERTED, whose count NtRemoveIoCompletionEx stores, and the packets stay
             // queued.
             const auto io_completion_reference = c.proc.io_completions.reference_of(io_completion_handle).value_or(object_reference{});
             if (auto* thread = c.vcpu.active_thread)
             {
-                if (alertable && thread->user_alerted)
+                if (alertable && thread->has_wait_alert())
                 {
                     io_completion_wait::materialize_signaled_wait_packets(c.win_emu, io_completion_reference);
                     if (thread->associated_io_completion != io_completion_reference || completion->queue.empty())
                     {
-                        thread->user_alerted = false;
+                        thread->consume_wait_alert();
                         const auto status =
                             io_completion_wait::write_status_entry_count(c.win_emu.memory, thread, num_entries_removed.value());
                         return status == STATUS_SUCCESS ? STATUS_ALERTED : status;

@@ -1731,9 +1731,9 @@ namespace sogen
         // An alertable wait takes a pending user-mode alert before it looks at anything else, a queued user APC included: one
         // that starts with the alert pending, or that starts over once its thread resumes from a suspension
         // (KeWaitForSingleObject, KeRemoveQueueEx; 19041 on the host). A user APC queued during the wait ended it first.
-        if (this->user_alerted && !this->user_apc_ended_wait && this->is_in_alertable_wait())
+        if (this->has_wait_alert() && !this->user_apc_ended_wait && this->is_in_alertable_wait())
         {
-            this->user_alerted = false;
+            this->consume_wait_alert();
             this->end_wait_with_alert();
             return true;
         }
@@ -2051,7 +2051,7 @@ namespace sogen
         // switch_to_thread runs a thread with an APC to deliver or a message hook to call, whatever it waits for, and
         // is_thread_ready ends an alertable wait whose alert is pending first.
         if (this->message_wait_return_register.has_value() || this->has_pending_alertable_apc() ||
-            (this->user_alerted && !this->user_apc_ended_wait && this->is_in_alertable_wait()))
+            (this->has_wait_alert() && !this->user_apc_ended_wait && this->is_in_alertable_wait()))
         {
             return false;
         }
