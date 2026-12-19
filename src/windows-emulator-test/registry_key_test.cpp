@@ -51,4 +51,32 @@ namespace sogen::test
         ASSERT_TRUE(control.has_value());
         EXPECT_FALSE(has_sub_key(registry, *control, "SogenKeyProbe"));
     }
+
+    TEST(RegistryKeyTest, CreateKeyUnderMappedWow64PrefixSucceeds)
+    {
+        auto emu = create_empty_emulator();
+        auto& registry = emu.registry;
+
+        const auto created = registry.create_key(u"\\Registry\\Machine\\Software\\WOW6432Node\\Policies\\SogenWow64Probe\\Nested");
+        ASSERT_TRUE(created.has_value());
+        EXPECT_TRUE(registry.key_exists(*created));
+
+        const auto mapped = registry.get_key({u"\\Registry\\Machine\\Software\\Policies\\SogenWow64Probe\\Nested"});
+        ASSERT_TRUE(mapped.has_value());
+        EXPECT_TRUE(registry.key_exists(*mapped));
+
+        const auto policies = registry.get_key({u"\\Registry\\Machine\\Software\\Policies"});
+        ASSERT_TRUE(policies.has_value());
+
+        bool found_exact_case = false;
+        for (size_t index = 0; index < registry.get_sub_key_count(*policies); ++index)
+        {
+            if (const auto sub_key = registry.get_sub_key_name(*policies, index); sub_key && *sub_key == "SogenWow64Probe")
+            {
+                found_exact_case = true;
+                break;
+            }
+        }
+        EXPECT_TRUE(found_exact_case);
+    }
 }

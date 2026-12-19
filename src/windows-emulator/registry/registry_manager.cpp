@@ -467,15 +467,7 @@ namespace sogen
             }
         }
 
-        const auto normalized_component_count = static_cast<size_t>(std::ranges::count_if(
-            normal_key.get(), [&](const auto& component) { return !component.empty() && component != normal_key.get().root_directory(); }));
-        if (display_components.size() != normalized_component_count)
-        {
-            throw std::logic_error("Registry path normalization changed the component count");
-        }
-
         const auto component_count = static_cast<size_t>(std::ranges::distance(reg_key.path.get()));
-        const auto display_offset = display_components.size() - component_count;
 
         auto current_path = reg_key.hive.get();
         size_t component_index = 0;
@@ -484,13 +476,23 @@ namespace sogen
             const auto parent_path = current_path;
             current_path /= component;
 
-            const auto display_component_index = display_offset + component_index;
-            const auto& display_component = display_components[display_component_index];
+            const auto suffix_index = component_count - 1 - component_index;
+            std::u16string display_name = component.u16string();
+            if (suffix_index < display_components.size())
+            {
+                const auto& candidate = display_components[display_components.size() - 1 - suffix_index];
+                const auto candidate_u16 = candidate.u16string();
+                if (utils::string::to_lower(candidate_u16) == display_name)
+                {
+                    display_name = candidate_u16;
+                }
+            }
+
             const utils::path_key current_key{current_path};
             if (!this->get_key(current_key))
             {
                 auto& parent_bucket = this->overlay_values_[utils::path_key{parent_path}];
-                parent_bucket.sub_keys.insert_or_assign(u16_to_u8(display_component.u16string()), true);
+                parent_bucket.sub_keys.insert_or_assign(u16_to_u8(display_name), true);
                 this->overlay_values_.try_emplace(current_key);
             }
             ++component_index;
