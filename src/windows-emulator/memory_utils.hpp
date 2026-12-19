@@ -34,7 +34,15 @@ namespace sogen
             return std::nullopt;
         }
 
-        memory_permission_ext ext = memory_permission_ext::none;
+        auto ext = memory_permission_ext::none;
+        if (cache == PAGE_NOCACHE)
+        {
+            ext = memory_permission_ext::no_cache;
+        }
+        else if (cache == PAGE_WRITECOMBINE)
+        {
+            ext = memory_permission_ext::write_combine;
+        }
         if (nt_protection & PAGE_GUARD)
         {
             // Unset the guard flag so the following switch statement will still work
@@ -42,8 +50,7 @@ namespace sogen
             ext = memory_permission_ext::guard;
         }
 
-        // Remove the highest nibble since we are not currently handling those memory protection constants
-        // and the PAGE_NOCACHE / PAGE_WRITECOMBINE caching hints, which do not change the access rights
+        // The high protection bits are not currently modeled.
         // https://github.com/winsiderss/phnt/blob/master/ntmmapi.h#L26
         nt_protection &= ~(0xF0000000 | cache_mask);
 
@@ -124,8 +131,20 @@ namespace sogen
 
     inline uint32_t map_emulator_to_nt_protection(const nt_memory_permission permission)
     {
-        const auto protection = map_emulator_to_nt_protection(permission.common);
-        return permission.is_guarded() ? protection | PAGE_GUARD : protection;
+        auto protection = map_emulator_to_nt_protection(permission.common);
+        if (permission.is_guarded())
+        {
+            protection |= PAGE_GUARD;
+        }
+        if ((permission.extended & memory_permission_ext::no_cache) != memory_permission_ext::none)
+        {
+            protection |= PAGE_NOCACHE;
+        }
+        if ((permission.extended & memory_permission_ext::write_combine) != memory_permission_ext::none)
+        {
+            protection |= PAGE_WRITECOMBINE;
+        }
+        return protection;
     }
 
 } // namespace sogen

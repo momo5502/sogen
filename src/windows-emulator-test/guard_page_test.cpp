@@ -436,12 +436,26 @@ namespace sogen::test
         }
     }
 
-    TEST_F(GuardPageTest, AcceptsValidCacheModifiers)
+    TEST_F(GuardPageTest, ReportsCacheModifiersInCurrentAllocationAndOldProtections)
     {
-        EXPECT_EQ(STATUS_SUCCESS, this->allocate(0, page_size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE).status);
-        const auto page = this->committed(page_size, PAGE_READWRITE | PAGE_NOCACHE);
-        EXPECT_EQ(STATUS_SUCCESS, this->protect(page, page_size, PAGE_EXECUTE_READWRITE | PAGE_NOCACHE).status);
-        EXPECT_EQ(static_cast<DWORD>(PAGE_EXECUTE_READWRITE), this->query(page).Protect);
+        constexpr DWORD write_combined = PAGE_READWRITE | PAGE_WRITECOMBINE;
+        constexpr DWORD uncached = PAGE_EXECUTE_READWRITE | PAGE_NOCACHE;
+        const auto page = this->committed(page_size, write_combined);
+        const auto allocated = this->query(page);
+        EXPECT_EQ(write_combined, allocated.Protect);
+        EXPECT_EQ(write_combined, allocated.AllocationProtect);
+
+        const auto changed = this->protect(page, page_size, uncached);
+        ASSERT_EQ(STATUS_SUCCESS, changed.status);
+        EXPECT_EQ(write_combined, changed.old_protection);
+        const auto queried = this->query(page);
+        EXPECT_EQ(uncached, queried.Protect);
+        EXPECT_EQ(write_combined, queried.AllocationProtect);
+
+        const auto restored = this->protect(page, page_size, PAGE_READWRITE);
+        ASSERT_EQ(STATUS_SUCCESS, restored.status);
+        EXPECT_EQ(uncached, restored.old_protection);
+        EXPECT_EQ(static_cast<DWORD>(PAGE_READWRITE), this->query(page).Protect);
     }
 
     TEST_F(GuardPageTest, QueriesReportTheGuardOfAllocatedAndProtectedPages)
