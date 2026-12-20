@@ -4,6 +4,7 @@
 #include <thread>
 
 #include <cpu_context.hpp>
+#include <exception_dispatch.hpp>
 
 namespace sogen::syscalls
 {
@@ -97,6 +98,38 @@ namespace sogen::test
         emu.memory.write_memory(continue_argument, KCONTINUE_ARGUMENT{});
         syscalls::handle_NtContinueEx(process.context(), buffer.value(), continue_argument);
         process.expect_native_control();
+    }
+
+    TEST(ContextControlTest, ContinueTargetFetchFaultReportsTheRestoredIp)
+    {
+        auto emu = create_sample_emulator();
+        if (!emu.uses_instruction_precision())
+        {
+            GTEST_SKIP() << "Requires instruction precision";
+        }
+
+        const sample_process process{emu};
+        auto& thread = emu.vcpu(0).thread();
+        const auto syscall_ip = process.cpu().read_instruction_pointer();
+        const auto previous_ip = process.storage + 0x900;
+        thread.previous_ip = previous_ip;
+        thread.current_ip = syscall_ip;
+        auto value = junk_control(cpu_context::user_code_selector);
+        value.Rip = process.storage;
+        value.Rsp = process.cpu().reg(x86_register::rsp);
+        const auto buffer = process.write_context(value);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtContinueEx(process.context(), buffer.value(), 0));
+
+        dispatch_access_violation(emu, emu.vcpu(0), value.Rip, memory_operation::exec);
+
+        const auto frame = process.cpu().reg(x86_register::rsp);
+        EXPECT_EQ(value.Rip, emu.memory.read_memory<CONTEXT64>(frame).Rip);
+        constexpr uint64_t exception_record_frame_offset = 0x4F0;
+        const auto record = emu.memory.read_memory<EMU_EXCEPTION_RECORD<EmulatorTraits<Emu64>>>(frame + exception_record_frame_offset);
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, static_cast<NTSTATUS>(record.ExceptionCode));
+        EXPECT_EQ(value.Rip, record.ExceptionAddress);
+        EXPECT_EQ(syscall_ip, thread.current_ip);
+        EXPECT_EQ(previous_ip, thread.previous_ip);
     }
 
     TEST(ContextControlTest, ContextsWithoutInterruptsEnabledRunWithThem)

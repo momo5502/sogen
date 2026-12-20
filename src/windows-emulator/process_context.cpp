@@ -812,7 +812,7 @@ namespace sogen
     }
 
     emulator_pointer process_context::allocate_user_class(memory_manager& memory, const std::u16string_view class_name,
-                                                          const uint32_t class_extra)
+                                                          const uint32_t class_extra) const
     {
         // The zeroed extra bytes start at user_class_extra_offset, inside USER_CLASS's padding for small ones; the ANSI name
         // comes after both.

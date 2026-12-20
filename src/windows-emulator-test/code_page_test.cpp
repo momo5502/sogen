@@ -9,6 +9,7 @@
 #include <vector>
 
 #if defined(OS_WINDOWS) && defined(_WIN64)
+#include <bit>
 #include <platform/platform.hpp>
 #include <utils/io.hpp>
 #endif
@@ -250,11 +251,11 @@ namespace sogen::test
     {
         const auto module = GetModuleHandleW(L"ntdll.dll");
         ASSERT_NE(module, nullptr);
-        const auto initialize = reinterpret_cast<void(NTAPI*)(const void*, CPTABLEINFO*)>(GetProcAddress(module, "RtlInitCodePageTable"));
-        const auto decode = reinterpret_cast<NTSTATUS(NTAPI*)(const CPTABLEINFO*, void*, ULONG, ULONG*, const void*, ULONG)>(
-            GetProcAddress(module, "RtlCustomCPToUnicodeN"));
-        const auto encode = reinterpret_cast<NTSTATUS(NTAPI*)(const CPTABLEINFO*, void*, ULONG, ULONG*, const void*, ULONG)>(
-            GetProcAddress(module, "RtlUnicodeToCustomCPN"));
+        using init_code_page = void(NTAPI*)(const void*, CPTABLEINFO*);
+        using convert_code_page = NTSTATUS(NTAPI*)(const CPTABLEINFO*, void*, ULONG, ULONG*, const void*, ULONG);
+        const auto initialize = std::bit_cast<init_code_page>(GetProcAddress(module, "RtlInitCodePageTable"));
+        const auto decode = std::bit_cast<convert_code_page>(GetProcAddress(module, "RtlCustomCPToUnicodeN"));
+        const auto encode = std::bit_cast<convert_code_page>(GetProcAddress(module, "RtlUnicodeToCustomCPN"));
         ASSERT_NE(initialize, nullptr);
         ASSERT_NE(decode, nullptr);
         ASSERT_NE(encode, nullptr);
