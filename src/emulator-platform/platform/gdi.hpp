@@ -58,6 +58,13 @@ namespace sogen
         int abcC;
     };
 
+    struct ABCFLOAT
+    {
+        float abcfA;
+        float abcfB;
+        float abcfC;
+    };
+
     struct RGNDATAHEADER
     {
         DWORD dwSize;
