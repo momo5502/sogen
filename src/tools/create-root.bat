@@ -337,9 +337,7 @@ CALL :collect_wbem wmisvc.dll
 
 CALL :collect locale.nls
 CALL :collect l_intl.nls
-CALL :collect c_1252.nls
-CALL :collect c_437.nls
-CALL :collect c_850.nls
+CALL :collect_matching c_*.nls
 CALL :collect normidna.nls
 CALL :collect normnfc.nls
 CALL :collect normnfd.nls
