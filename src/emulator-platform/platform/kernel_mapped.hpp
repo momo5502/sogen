@@ -1340,9 +1340,17 @@ namespace sogen
         ULONGLONG LastSleepCounter; // Win11
         ULONG SpinCallCount;
         ULONGLONG ExtendedFeatureDisableMask;
+        std::uint32_t SchedulerSharedDataSlot; // 24H2
+        std::uint32_t HeapWalkContext;
+        EMU_GROUP_AFFINITY32 PrimaryGroupAffinity;
+        ARRAY_CONTAINER<ULONG, 2> Rcu;
     } TEB32, *PTEB32;
 
-    static_assert(sizeof(TEB32) == 4120, "sizeof(TEB32) is incorrect");
+    static_assert(offsetof(TEB32, SchedulerSharedDataSlot) == 0x1018);
+    static_assert(offsetof(TEB32, HeapWalkContext) == 0x101C);
+    static_assert(offsetof(TEB32, PrimaryGroupAffinity) == 0x1020);
+    static_assert(offsetof(TEB32, Rcu) == 0x102C);
+    static_assert(sizeof(TEB32) == 0x1038, "sizeof(TEB32) is incorrect");
 
 #pragma pack(push, 4)
 
@@ -1726,11 +1734,24 @@ namespace sogen
         LARGE_INTEGER UserTime;
     } KERNEL_USER_TIMES, *PKERNEL_USER_TIMES;
 
+    typedef struct _PROCESS_CYCLE_TIME_INFORMATION
+    {
+        ULONGLONG AccumulatedCycles;
+        ULONGLONG CurrentCycleCount;
+    } PROCESS_CYCLE_TIME_INFORMATION, *PPROCESS_CYCLE_TIME_INFORMATION;
+
     typedef struct _THREAD_CYCLE_TIME_INFORMATION
     {
         ULONGLONG AccumulatedCycles;
         ULONGLONG CurrentCycleCount;
     } THREAD_CYCLE_TIME_INFORMATION, *PTHREAD_CYCLE_TIME_INFORMATION;
+
+    typedef struct _SYSTEM_HANDLECOUNT_INFORMATION
+    {
+        ULONG ProcessCount;
+        ULONG ThreadCount;
+        ULONG HandleCount;
+    } SYSTEM_HANDLECOUNT_INFORMATION, *PSYSTEM_HANDLECOUNT_INFORMATION;
 
     typedef struct _GROUP_AFFINITY
     {
@@ -2045,6 +2066,30 @@ namespace sogen
     } PROCESS_MITIGATION_POLICY_RAW_DATA, *PPROCESS_MITIGATION_POLICY_RAW_DATA;
 
     static_assert(sizeof(PROCESS_MITIGATION_POLICY_RAW_DATA) == 0x8);
+
+    union PROCESS_MITIGATION_CHILD_PROCESS_POLICY
+    {
+        ULONG Flags;
+
+        struct
+        {
+            ULONG NoChildProcessCreation : 1;
+            ULONG AuditNoChildProcessCreation : 1;
+            ULONG AllowSecureProcessCreation : 1;
+            ULONG ReservedFlags : 29;
+        };
+    };
+
+    static_assert(sizeof(PROCESS_MITIGATION_CHILD_PROCESS_POLICY) == 0x4);
+
+    struct PROCESS_CHILD_PROCESS_INFORMATION
+    {
+        BOOLEAN ProhibitChildProcesses;
+        BOOLEAN AlwaysAllowSecureChildProcess;
+        BOOLEAN AuditProhibitChildProcesses;
+    };
+
+    static_assert(sizeof(PROCESS_CHILD_PROCESS_INFORMATION) == 0x3);
 
     typedef struct _WOW64_CPURESERVED
     {

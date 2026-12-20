@@ -39,7 +39,8 @@ namespace sogen
             code_page_layout result{};
             result.id = read_word(data, 2);
             result.maximum_character_size = read_word(data, 4);
-            if (result.id == 0 || result.id == 65001 || (result.maximum_character_size != 1 && result.maximum_character_size != 2) ||
+            if (result.id <= 3 || result.id == 65000 || result.id == 65001 ||
+                (result.maximum_character_size != 1 && result.maximum_character_size != 2) ||
                 (result.id == 1252 && result.maximum_character_size != 1))
             {
                 return std::nullopt;
@@ -123,38 +124,59 @@ namespace sogen
             return result;
         }
 
-        struct single_byte_code_page
+        struct byte_code_page
         {
+            uint16_t id{};
+            uint16_t maximum_character_size{};
+            uint16_t default_character{};
             std::array<uint16_t, 256> to_unicode{};
             std::span<const std::byte> from_unicode{};
+
+            uint8_t encode(const uint16_t character) const
+            {
+                const auto encoded = this->maximum_character_size == 1
+                                         ? std::to_integer<uint16_t>(this->from_unicode[character])
+                                         : read_word(this->from_unicode, static_cast<size_t>(character) * sizeof(uint16_t));
+                // USER32 的旧 A 接口逐字节查表，不能把双字节编码截成一个字节。
+                return static_cast<uint8_t>(encoded <= 0xFF ? encoded : this->default_character);
+            }
         };
 
-        std::optional<single_byte_code_page> read_single_byte_code_page(const std::span<const std::byte> data)
+        std::optional<byte_code_page> read_byte_code_page(const std::span<const std::byte> data)
         {
             const auto layout = read_code_page_layout(data);
-            if (!layout || layout->maximum_character_size != 1)
+            if (!layout)
             {
                 return std::nullopt;
             }
 
-            single_byte_code_page result{};
+            byte_code_page result{};
+            result.id = layout->id;
+            result.maximum_character_size = layout->maximum_character_size;
+            const auto default_character = read_word(data, 6);
+            result.default_character = default_character <= 0xFF ? default_character : '?';
             for (size_t i = 0; i < result.to_unicode.size(); ++i)
             {
                 result.to_unicode[i] = read_word(data, layout->multibyte_offset + i * sizeof(uint16_t));
             }
-            result.from_unicode = data.subspan(layout->unicode_offset, 0x10000);
+            result.from_unicode = data.subspan(layout->unicode_offset, size_t{0x10000} * layout->maximum_character_size);
             return result;
         }
 
         std::optional<uint32_t> get_code_page(registry_manager& registry, const std::string_view name, const uint32_t fallback)
         {
-            const auto value =
-                registry_utils::read_registry_string(registry, R"(\Registry\Machine\System\CurrentControlSet\Control\Nls\CodePage)", name);
+            const auto key = registry.get_key(utils::path_key{R"(\Registry\Machine\System\CurrentControlSet\Control\Nls\CodePage)"});
+            const auto value = key ? registry.get_value(*key, name) : std::nullopt;
             if (!value)
             {
                 return fallback;
             }
-            const auto text = u16_to_u8(*value);
+            const auto decoded = registry_utils::decode_registry_string(*value);
+            if (!decoded)
+            {
+                return std::nullopt;
+            }
+            const auto text = u16_to_u8(*decoded);
             uint32_t result{};
             const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), result);
             if (error != std::errc{} || end != text.data() + text.size())
@@ -164,8 +186,35 @@ namespace sogen
             return result;
         }
 
+        void validate_code_page_id(const uint32_t id)
+        {
+            if (id <= 3 || id > std::numeric_limits<uint16_t>::max())
+            {
+                throw std::invalid_argument("Invalid code-page identifier " + std::to_string(id));
+            }
+            if (id == 65000 || id == 65001)
+            {
+                throw std::invalid_argument("Unsupported ANSI/OEM code page " + std::to_string(id));
+            }
+        }
+
+        std::pair<uint32_t, uint32_t> resolve_code_page_ids(registry_manager& registry, const std::optional<uint32_t> ansi_override = {},
+                                                            const std::optional<uint32_t> oem_override = {})
+        {
+            const auto ansi = ansi_override ? ansi_override : get_code_page(registry, "ACP", 1252);
+            const auto oem = oem_override ? oem_override : get_code_page(registry, "OEMCP", 437);
+            if (!ansi || !oem)
+            {
+                throw std::invalid_argument("Invalid ANSI/OEM code-page configuration");
+            }
+            validate_code_page_id(*ansi);
+            validate_code_page_id(*oem);
+            return {*ansi, *oem};
+        }
+
         code_page load_code_page(windows_emulator& win_emu, const uint32_t id)
         {
+            validate_code_page_id(id);
             const auto path = win_emu.version.get_system_root() / "System32" / ("c_" + std::to_string(id) + ".nls");
             auto data = win_emu.file_sys.read_file(path);
             if (data.empty())
@@ -213,8 +262,9 @@ namespace sogen
 
     std::u16string code_page::decode(const std::string_view text) const
     {
-        if (this->id_ == 1252)
+        if (this->data_.empty())
         {
+            // No NLS data loaded: only the compiled CP1252 fallback is available.
             return cp1252_to_u16(text);
         }
 
@@ -243,7 +293,7 @@ namespace sogen
 
     uint16_t code_page::encode_character(const char16_t character) const
     {
-        if (this->id_ == 1252)
+        if (this->data_.empty())
         {
             return static_cast<uint8_t>(u16_to_cp1252_char(character));
         }
@@ -308,8 +358,8 @@ namespace sogen
 
     std::optional<ansi_oem_tables> build_ansi_oem_tables(const std::span<const std::byte> ansi, const std::span<const std::byte> oem)
     {
-        const auto ansi_page = read_single_byte_code_page(ansi);
-        const auto oem_page = read_single_byte_code_page(oem);
+        const auto ansi_page = read_byte_code_page(ansi);
+        const auto oem_page = read_byte_code_page(oem);
         if (!ansi_page || !oem_page)
         {
             return std::nullopt;
@@ -318,8 +368,16 @@ namespace sogen
         ansi_oem_tables result{};
         for (size_t i = 0; i < result.ansi_to_oem.size(); ++i)
         {
-            result.ansi_to_oem[i] = std::to_integer<uint8_t>(oem_page->from_unicode[ansi_page->to_unicode[i]]);
-            result.oem_to_ansi[i] = std::to_integer<uint8_t>(ansi_page->from_unicode[oem_page->to_unicode[i]]);
+            if (ansi_page->id == oem_page->id)
+            {
+                result.ansi_to_oem[i] = static_cast<uint8_t>(i);
+                result.oem_to_ansi[i] = static_cast<uint8_t>(i);
+            }
+            else
+            {
+                result.ansi_to_oem[i] = oem_page->encode(ansi_page->to_unicode[i]);
+                result.oem_to_ansi[i] = ansi_page->encode(oem_page->to_unicode[i]);
+            }
         }
         return result;
     }
@@ -342,28 +400,26 @@ namespace sogen
         return address;
     }
 
-    void configure_process_code_pages(registry_manager& registry, const uint32_t ansi_id, const uint32_t oem_id)
+    void configure_process_code_pages(registry_manager& registry, const std::optional<uint32_t> ansi_id,
+                                      const std::optional<uint32_t> oem_id)
     {
-        for (const auto id : {ansi_id, oem_id})
+        if (!ansi_id && !oem_id)
         {
-            if (id <= 3 || id > std::numeric_limits<uint16_t>::max())
-            {
-                throw std::invalid_argument("Invalid code-page identifier " + std::to_string(id));
-            }
-            if (id == 65000 || id == 65001)
-            {
-                throw std::invalid_argument("Unsupported ANSI/OEM code page " + std::to_string(id));
-            }
+            return;
         }
+        (void)resolve_code_page_ids(registry, ansi_id, oem_id);
 
         const auto key = registry.create_key(R"(\Registry\Machine\System\CurrentControlSet\Control\Nls\CodePage)");
         if (!key)
         {
             throw std::runtime_error("Cannot configure ANSI/OEM code pages without the SYSTEM registry hive");
         }
-        const auto write_code_page = [&](const std::string_view name, const uint32_t id) {
-            const auto text = u8_to_u16(std::to_string(id));
-            registry.set_value(*key, std::string{name}, REG_SZ, std::as_bytes(std::span{text.c_str(), text.size() + 1}));
+        const auto write_code_page = [&](const std::string_view name, const std::optional<uint32_t> id) {
+            if (id)
+            {
+                const auto text = u8_to_u16(std::to_string(*id));
+                registry.set_value(*key, std::string{name}, REG_SZ, std::as_bytes(std::span{text.c_str(), text.size() + 1}));
+            }
         };
         write_code_page("ACP", ansi_id);
         write_code_page("OEMCP", oem_id);
@@ -371,14 +427,9 @@ namespace sogen
 
     void initialize_process_code_pages(windows_emulator& win_emu)
     {
-        const auto ansi_id = get_code_page(win_emu.registry, "ACP", 1252);
-        const auto oem_id = get_code_page(win_emu.registry, "OEMCP", 437);
-        if (!ansi_id || !oem_id)
-        {
-            throw std::runtime_error("Invalid ANSI/OEM code-page configuration");
-        }
-        auto ansi = load_code_page(win_emu, *ansi_id);
-        auto oem = *oem_id == *ansi_id ? ansi : load_code_page(win_emu, *oem_id);
+        const auto [ansi_id, oem_id] = resolve_code_page_ids(win_emu.registry);
+        auto ansi = load_code_page(win_emu, ansi_id);
+        auto oem = oem_id == ansi_id ? ansi : load_code_page(win_emu, oem_id);
         win_emu.process.ansi_code_page = std::move(ansi);
         win_emu.process.oem_code_page = std::move(oem);
     }
@@ -391,24 +442,7 @@ namespace sogen
         {
             return;
         }
-        std::optional<ansi_oem_tables> tables{};
-        if (ansi.maximum_character_size() == 2 || oem->maximum_character_size() == 2)
-        {
-            if (ansi.id() != oem->id())
-            {
-                throw std::runtime_error("USER byte tables do not support different ANSI/OEM multibyte code pages");
-            }
-            tables.emplace();
-            for (size_t i = 0; i < tables->ansi_to_oem.size(); ++i)
-            {
-                tables->ansi_to_oem[i] = static_cast<uint8_t>(i);
-                tables->oem_to_ansi[i] = static_cast<uint8_t>(i);
-            }
-        }
-        else
-        {
-            tables = build_ansi_oem_tables(ansi.data(), oem->data());
-        }
+        const auto tables = build_ansi_oem_tables(ansi.data(), oem->data());
         if (!tables)
         {
             throw std::runtime_error("Cannot initialize ANSI/OEM character tables");

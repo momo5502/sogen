@@ -2,7 +2,10 @@
 
 #include <map>
 #include <memory>
+#include <optional>
+#include <string>
 #include <string_view>
+#include <vector>
 #include <arch_emulator.hpp>
 #include <serialization.hpp>
 
@@ -20,7 +23,10 @@ namespace sogen
     struct io_device_context
     {
         handle source_handle{};
-        handle event{};
+        object_reference event{};
+        // The low bit of the OVERLAPPED event value tells the I/O manager not to queue a completion packet. It is a
+        // property of the value the guest passed, not of the event object, so it is kept separately.
+        bool event_low_bit{};
         emulator_pointer /*PIO_APC_ROUTINE*/ apc_routine{};
         emulator_pointer apc_context{};
         emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block;
@@ -30,7 +36,7 @@ namespace sogen
         ULONG input_buffer_length{};
         emulator_pointer output_buffer{};
         ULONG output_buffer_length{};
-        handle completion_port{};
+        object_reference completion_port{};
         uint64_t completion_key{};
         ULONG completion_notification_flags{};
         ACCESS_MASK granted_access{};
@@ -53,7 +59,7 @@ namespace sogen
         // uv__process_pipe_read_req.
         bool suppresses_completion_packet() const
         {
-            return !this->apc_context || (this->event.bits & 1) != 0;
+            return !this->apc_context || this->event_low_bit;
         }
 
         io_device_context(memory_interface& emu)
@@ -71,6 +77,7 @@ namespace sogen
         {
             buffer.write(source_handle);
             buffer.write(event);
+            buffer.write(event_low_bit);
             buffer.write(apc_routine);
             buffer.write(apc_context);
             buffer.write(io_status_block);
@@ -91,6 +98,7 @@ namespace sogen
         {
             buffer.read(source_handle);
             buffer.read(event);
+            buffer.read(event_low_bit);
             buffer.read(apc_routine);
             buffer.read(apc_context);
             buffer.read(io_status_block);
@@ -162,7 +170,8 @@ namespace sogen
             return context;
         }
 
-        static void queue_io_completion(windows_emulator& win_emu, const io_device_context& context);
+        static void queue_io_completion(windows_emulator& win_emu, const io_device_context& context,
+                                        std::optional<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status = std::nullopt);
 
         virtual void release_references(process_context& process)
         {
@@ -177,6 +186,12 @@ namespace sogen
             return false;
         }
 
+        virtual void cleanup(windows_emulator& win_emu, const object_reference& self)
+        {
+            (void)self;
+            this->cancel_io(win_emu, 0);
+        }
+
         virtual bool has_pending_io(uint32_t issuing_thread_id) const
         {
             (void)issuing_thread_id;
@@ -187,6 +202,12 @@ namespace sogen
         {
             (void)win_emu;
             (void)data;
+        }
+
+        // Before a restore unmaps the guest's memory, while the guest still maps what the device mapped into it.
+        virtual void prepare_for_state_restore(windows_emulator& win_emu)
+        {
+            (void)win_emu;
         }
 
         virtual void restore_after_state_restore(windows_emulator& win_emu)
@@ -216,6 +237,13 @@ namespace sogen
             return false;
         }
 
+        // A device that overrides work() has to return true: the scheduler calls work() only on those. It is read once,
+        // when the device is created or restored, so it can't follow whether work is pending.
+        virtual bool does_work() const
+        {
+            return false;
+        }
+
         virtual void work(windows_emulator& win_emu)
         {
             (void)win_emu;
@@ -241,30 +269,64 @@ namespace sogen
 
     bool needs_32_bit_devices(const windows_emulator& win_emu);
 
-    // Everything a device factory needs to construct its device. Only the WoW64 flag for now; grows as
-    // more construction-time context is required, without touching every factory signature again.
     struct device_creation_context
     {
         bool is_32_bit{};
+        std::shared_ptr<void> provider{};
     };
 
     using device_factory = std::unique_ptr<io_device> (*)(const device_creation_context& context);
 
-    std::unique_ptr<io_device> create_device(std::u16string_view device, const device_creation_context& context);
-
-    // Single source of truth for the emulator's IO devices: NT device name -> factory. Several names may
-    // map to the same factory (e.g. the transport stub serves Tcp/Tcp6/Udp/RawIp). create_device() looks a
-    // name up here, and consumers that need every device type (e.g. the handler fuzzer) enumerate it and
-    // dedupe by factory, so a newly added device is visible everywhere without a second list to update.
-    // Ordered so the fuzzer's enumeration is deterministic across runs.
+    // Ordered built-in factories; aliases share a factory so the handler fuzzer can deduplicate them.
     const std::map<std::u16string_view, device_factory>& get_device_registry();
 
-    bool is_device_supported(std::u16string_view device);
+    using device_open_validator = NTSTATUS (*)(const device_creation_context& context);
+
+    struct device_registration
+    {
+        std::u16string name{};
+        device_factory factory{};
+        bool dos_alias{};
+        device_open_validator validate_open{};
+        std::shared_ptr<void> lifetime{};
+    };
+
+    class device_registry
+    {
+      public:
+        struct entry
+        {
+            device_factory factory{};
+            bool dos_alias{};
+            device_open_validator validate_open{};
+            std::shared_ptr<void> lifetime{};
+            bool external{};
+        };
+
+        explicit device_registry(std::vector<device_registration> registrations = {});
+        const entry* find(std::u16string_view name) const;
+        bool is_dos_alias(std::u16string_view name) const;
+
+      private:
+        std::map<std::u16string, entry, std::less<>> entries_{};
+    };
 
     struct device_completion_association
     {
-        handle completion_port{};
+        object_reference completion_port{};
         uint64_t key{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->completion_port);
+            buffer.write(this->key);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->completion_port);
+            buffer.read(this->key);
+        }
     };
 
     NTSTATUS associate_completion_port(process_context& process, const emulator_thread* active_thread,
@@ -278,13 +340,7 @@ namespace sogen
       public:
         io_device_container() = default;
 
-        io_device_container(std::u16string device, windows_emulator& win_emu, const io_device_creation_data& data)
-            : is_32_bit_(needs_32_bit_devices(win_emu)),
-              device_name_(std::move(device))
-        {
-            this->setup();
-            this->file_->device->create(win_emu, data);
-        }
+        io_device_container(std::u16string device, windows_emulator& win_emu, const io_device_creation_data& data);
 
         ACCESS_MASK granted_access{GENERIC_ALL};
 
@@ -295,7 +351,19 @@ namespace sogen
             return this->file_.use_count() == 1;
         }
 
-        void work(windows_emulator& win_emu) override;
+        bool does_work() const final
+        {
+            this->assert_validity();
+            return this->file_->does_work;
+        }
+
+        void work(windows_emulator& win_emu) final
+        {
+            this->assert_validity();
+            this->file_->device->work(win_emu);
+        }
+
+        void prepare_for_state_restore(windows_emulator& win_emu) override;
         void restore_after_state_restore(windows_emulator& win_emu) override;
         bool supports_serialization() const override;
         void prepare_serialization(windows_emulator& win_emu) override;
@@ -303,6 +371,7 @@ namespace sogen
         NTSTATUS io_control(windows_emulator& win_emu, const io_device_context& context) override;
         io_device_context prepare_io_context(const io_device_context& context) const override;
         bool cancel_io(windows_emulator& win_emu, uint64_t io_status_block, std::optional<uint32_t> issuing_thread_id = {}) override;
+        void cleanup(windows_emulator& win_emu, const object_reference& self) override;
         bool has_pending_io(uint32_t issuing_thread_id) const override;
         NTSTATUS set_completion_association(process_context& process, const emulator_thread* active_thread, handle completion_port,
                                             uint64_t key);
@@ -341,19 +410,17 @@ namespace sogen
 
         struct file_state
         {
+            std::shared_ptr<void> provider{};
             std::unique_ptr<io_device> device{};
+            bool external{};
+            bool does_work{};
             std::optional<device_completion_association> completion_association{};
             ULONG completion_notification_flags{};
+
+            void create(const device_registry::entry& registration, device_creation_context context);
         };
 
         std::shared_ptr<file_state> file_{};
-
-        void setup()
-        {
-            const device_creation_context context{.is_32_bit = this->is_32_bit_};
-            this->file_ = std::make_shared<file_state>();
-            this->file_->device = create_device(this->device_name_, context);
-        }
 
         void assert_validity() const
         {

@@ -8,6 +8,8 @@ namespace sogen
     {
         none = 0,
         guard = 1 << 0,
+        no_cache = 1 << 1,
+        write_combine = 1 << 2,
     };
 
     /*****************************************************************************
@@ -69,8 +71,7 @@ namespace sogen
 
         constexpr nt_memory_permission(memory_permission common)
             : common(common & memory_permission::all),
-              extended((common & memory_permission::guard) == memory_permission::guard ? memory_permission_ext::guard
-                                                                                       : memory_permission_ext::none)
+              extended(static_cast<memory_permission_ext>(static_cast<uint8_t>(common & modifier_mask) >> 3))
         {
         }
 
@@ -102,13 +103,16 @@ namespace sogen
 
         constexpr memory_permission flattened() const
         {
-            return this->common | (this->is_guarded() ? memory_permission::guard : memory_permission::none);
+            return this->common | static_cast<memory_permission>(static_cast<uint8_t>(this->extended) << 3);
         }
 
         constexpr bool is_guarded() const
         {
             return (this->extended & memory_permission_ext::guard) == memory_permission_ext::guard;
         }
+
+      private:
+        static constexpr auto modifier_mask = memory_permission::guard | memory_permission::no_cache | memory_permission::write_combine;
     };
 
     /*****************************************************************************

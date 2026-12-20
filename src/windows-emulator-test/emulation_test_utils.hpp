@@ -1,14 +1,11 @@
 #pragma once
 
-#ifdef __MINGW64__
-#include <unistd.h>
+#ifndef SOGEN_WINDOWS_EMULATOR_TEST_STD_INCLUDE
+#error "Tests must include std_include.hpp first"
 #endif
 
 #include <algorithm>
 #include <cstdlib>
-#include <gtest/gtest.h>
-#include <windows_emulator.hpp>
-#include <backend_selection.hpp>
 
 #include <network/static_socket_factory.hpp>
 #include <utils/executable_path.hpp>
@@ -246,6 +243,12 @@ namespace sogen::test
         }
 
         return create_emulator(std::move(settings), {}, std::move(interfaces));
+    }
+
+    // DefWindowProc lets the activation go on: win32kfull's xxxLocalActivateWindow stops when WM_NCACTIVATE returns FALSE.
+    inline uint64_t default_window_procedure_result(const uint32_t message)
+    {
+        return message == WM_NCACTIVATE ? TRUE : 0;
     }
 
     inline void bisect_emulation(windows_emulator& emu)

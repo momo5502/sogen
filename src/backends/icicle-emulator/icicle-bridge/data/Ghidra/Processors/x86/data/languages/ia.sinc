@@ -1306,7 +1306,6 @@ macro unpackflags(tmp) {
 #  IOPL = (tmp & 0x1000) != 0;
   OF = (tmp & 0x0800) != 0;
   DF = (tmp & 0x0400) != 0;
-  IF = (tmp & 0x0200) != 0;
   TF = (tmp & 0x0100) != 0;
   SF = (tmp & 0x0080) != 0;
   ZF = (tmp & 0x0040) != 0;
@@ -1323,11 +1322,12 @@ macro unpackeflags(tmp) {
   VIF = 0;
 }
 
+# User mode always reads bit 1 and IF as set, and POPF cannot change IF there (IOPL 0).
 macro packflags(tmp) {
-  tmp=       (0x4000 * zext(NT&1))
+  tmp=       0x0202 | (0x4000 * zext(NT&1))
 #                | (0x1000 * zext(IOPL&1))
                 | (0x0800 * zext(OF&1))
-                | (0x0400 * zext(DF&1)) | (0x0200 * zext(IF&1))   | (0x0100 * zext(TF&1))
+                | (0x0400 * zext(DF&1)) | (0x0100 * zext(TF&1))
                 | (0x0080 * zext(SF&1)) | (0x0040 * zext(ZF&1))   | (0x0010 * zext(AF&1))
                 | (0x0004 * zext(PF&1)) | (0x0001 * zext(CF&1));
 }
@@ -1340,6 +1340,7 @@ macro packeflags(tmp) {
 macro addflags(op1,op2) {
  CF = carry(op1,op2);
  OF = scarry(op1,op2);
+ AF = (((op1 ^ op2 ^ (op1 + op2)) & 0x10) != 0);
 }
 
 #
@@ -1352,8 +1353,9 @@ macro addCarryFlags ( op1, op2 ) {
 	local result = op1 + op2;
 	CF = CF || carry( result, CFcopy );
 	OF = OF ^^ scarry( result, CFcopy );
-	op1 = result + CFcopy;
-	# AF not implemented
+	local sum = result + CFcopy;
+	AF = (((op1 ^ op2 ^ sum) & 0x10) != 0);
+	op1 = sum;
 }
 
 
@@ -1364,8 +1366,9 @@ macro subCarryFlags ( op1, op2 ) {
 	local result = op1 - op2;
 	CF = CF || (result < CFcopy);
 	OF = OF ^^ sborrow( result, CFcopy );
-	op1 = result - CFcopy;
-	# AF not implemented
+	local difference = result - CFcopy;
+	AF = (((op1 ^ op2 ^ difference) & 0x10) != 0);
+	op1 = difference;
 }
 
 macro resultflags(result) {
@@ -1393,16 +1396,20 @@ macro shiftresultflags(result,count) {
 macro subflags(op1,op2) {
  CF = op1 < op2;
  OF = sborrow(op1,op2);
+ AF = (((op1 ^ op2 ^ (op1 - op2)) & 0x10) != 0);
 }
 
 macro negflags(op1) {
  CF = (op1 != 0);
  OF = sborrow(0,op1);
+ AF = (((op1 ^ (0 - op1)) & 0x10) != 0);
 }
 
+# AF is undefined after logical operations; Intel and AMD processors clear it.
 macro logicalflags() {
  CF = 0;
  OF = 0;
+ AF = 0;
 }
 
 macro imultflags(low,total){
@@ -2466,15 +2473,15 @@ define pcodeop cpuid_brand_part3_info;
                            CF = car; }
 
 # See 'lockable.sinc' for memory destination, lockable variants
-:DEC Rmr8       is vexMode=0 & byte=0xfe; mod=3 & Rmr8 & reg_opcode=1         { OF = sborrow(Rmr8,1);   Rmr8 =  Rmr8 - 1; resultflags( Rmr8); }
-:DEC Rmr16      is vexMode=0 & opsize=0 & byte=0xff; mod=3 & Rmr16 & reg_opcode=1 { OF = sborrow(Rmr16,1); Rmr16 = Rmr16 - 1; resultflags(Rmr16); }
-:DEC Rmr32      is vexMode=0 & opsize=1 & byte=0xff; mod=3 & Rmr32 & check_rm32_dest & reg_opcode=1 { OF = sborrow(Rmr32,1); Rmr32 = Rmr32 - 1; build check_rm32_dest; resultflags(Rmr32); }
+:DEC Rmr8       is vexMode=0 & byte=0xfe; mod=3 & Rmr8 & reg_opcode=1         { AF = ((Rmr8 & 0xf) == 0); OF = sborrow(Rmr8,1);   Rmr8 =  Rmr8 - 1; resultflags( Rmr8); }
+:DEC Rmr16      is vexMode=0 & opsize=0 & byte=0xff; mod=3 & Rmr16 & reg_opcode=1 { AF = ((Rmr16 & 0xf) == 0); OF = sborrow(Rmr16,1); Rmr16 = Rmr16 - 1; resultflags(Rmr16); }
+:DEC Rmr32      is vexMode=0 & opsize=1 & byte=0xff; mod=3 & Rmr32 & check_rm32_dest & reg_opcode=1 { AF = ((Rmr32 & 0xf) == 0); OF = sborrow(Rmr32,1); Rmr32 = Rmr32 - 1; build check_rm32_dest; resultflags(Rmr32); }
 @ifdef IA64
-:DEC Rmr64      is $(LONGMODE_ON) & vexMode=0 & opsize=2 & byte=0xff; mod=3 & Rmr64 & reg_opcode=1 { OF = sborrow(Rmr64,1); Rmr64 = Rmr64 - 1; resultflags(Rmr64); }
+:DEC Rmr64      is $(LONGMODE_ON) & vexMode=0 & opsize=2 & byte=0xff; mod=3 & Rmr64 & reg_opcode=1 { AF = ((Rmr64 & 0xf) == 0); OF = sborrow(Rmr64,1); Rmr64 = Rmr64 - 1; resultflags(Rmr64); }
 @endif
 
-:DEC Rmr16     is $(LONGMODE_OFF) & vexMode=0 & opsize=0 & row=4 & page=1 & Rmr16  { OF = sborrow(Rmr16,1);   Rmr16 =  Rmr16 - 1; resultflags( Rmr16); }
-:DEC Rmr32     is $(LONGMODE_OFF) & vexMode=0 & opsize=1 & row=4 & page=1 & Rmr32 & check_Rmr32_dest  { OF = sborrow(Rmr32,1);   Rmr32 =  Rmr32 - 1; build check_Rmr32_dest; resultflags( Rmr32); }
+:DEC Rmr16     is $(LONGMODE_OFF) & vexMode=0 & opsize=0 & row=4 & page=1 & Rmr16  { AF = ((Rmr16 & 0xf) == 0); OF = sborrow(Rmr16,1);   Rmr16 =  Rmr16 - 1; resultflags( Rmr16); }
+:DEC Rmr32     is $(LONGMODE_OFF) & vexMode=0 & opsize=1 & row=4 & page=1 & Rmr32 & check_Rmr32_dest  { AF = ((Rmr32 & 0xf) == 0); OF = sborrow(Rmr32,1);   Rmr32 =  Rmr32 - 1; build check_Rmr32_dest; resultflags( Rmr32); }
 
 :DIV rm8        is vexMode=0 & byte=0xf6; rm8 & reg_opcode=6 ...            { rm8ext:2 = zext(rm8);
                                                   local quotient = AX / rm8ext;  # DE exception if quotient doesn't fit in AL
@@ -2815,15 +2822,15 @@ enterFrames: low5 is low5 { tmp:1 = low5; export tmp; }
 @endif
 
 # See 'lockable.sinc' for memory destination, lockable variants
-:INC  Rmr8	is vexMode=0 & byte=0xfe;  mod=3 & Rmr8 & reg_opcode=0			{ OF = scarry(Rmr8,1);   Rmr8 =  Rmr8 + 1; resultflags( Rmr8); }
-:INC Rmr16	is vexMode=0 & opsize=0 & byte=0xff; mod=3 & Rmr16 & reg_opcode=0	{ OF = scarry(Rmr16,1); Rmr16 = Rmr16 + 1; resultflags(Rmr16); }
-:INC Rmr32	is vexMode=0 & opsize=1 & byte=0xff; mod=3 & Rmr32 & check_Rmr32_dest & reg_opcode=0	{ OF = scarry(Rmr32,1); Rmr32 = Rmr32 + 1; build check_Rmr32_dest; resultflags(Rmr32); }
+:INC  Rmr8	is vexMode=0 & byte=0xfe;  mod=3 & Rmr8 & reg_opcode=0			{ AF = ((Rmr8 & 0xf) == 0xf); OF = scarry(Rmr8,1);   Rmr8 =  Rmr8 + 1; resultflags( Rmr8); }
+:INC Rmr16	is vexMode=0 & opsize=0 & byte=0xff; mod=3 & Rmr16 & reg_opcode=0	{ AF = ((Rmr16 & 0xf) == 0xf); OF = scarry(Rmr16,1); Rmr16 = Rmr16 + 1; resultflags(Rmr16); }
+:INC Rmr32	is vexMode=0 & opsize=1 & byte=0xff; mod=3 & Rmr32 & check_Rmr32_dest & reg_opcode=0	{ AF = ((Rmr32 & 0xf) == 0xf); OF = scarry(Rmr32,1); Rmr32 = Rmr32 + 1; build check_Rmr32_dest; resultflags(Rmr32); }
 @ifdef IA64
-:INC      Rmr64	is $(LONGMODE_ON) & vexMode=0 & opsize=2 & byte=0xff; mod=3 & Rmr64 & reg_opcode=0	{ OF = scarry(Rmr64,1); Rmr64 = Rmr64 + 1; resultflags(Rmr64); }
+:INC      Rmr64	is $(LONGMODE_ON) & vexMode=0 & opsize=2 & byte=0xff; mod=3 & Rmr64 & reg_opcode=0	{ AF = ((Rmr64 & 0xf) == 0xf); OF = scarry(Rmr64,1); Rmr64 = Rmr64 + 1; resultflags(Rmr64); }
 @endif
 
-:INC          Rmr16	is $(LONGMODE_OFF) & vexMode=0 & opsize=0 & row = 4 & page = 0 & Rmr16 { OF = scarry(Rmr16,1);   Rmr16 =  Rmr16 + 1; resultflags( Rmr16); }
-:INC          Rmr32	is $(LONGMODE_OFF) & vexMode=0 & opsize=1 & row = 4 & page = 0 & Rmr32 { OF = scarry(Rmr32,1);   Rmr32 =  Rmr32 + 1; resultflags( Rmr32); }
+:INC          Rmr16	is $(LONGMODE_OFF) & vexMode=0 & opsize=0 & row = 4 & page = 0 & Rmr16 { AF = ((Rmr16 & 0xf) == 0xf); OF = scarry(Rmr16,1);   Rmr16 =  Rmr16 + 1; resultflags( Rmr16); }
+:INC          Rmr32	is $(LONGMODE_OFF) & vexMode=0 & opsize=1 & row = 4 & page = 0 & Rmr32 { AF = ((Rmr32 & 0xf) == 0xf); OF = scarry(Rmr32,1);   Rmr32 =  Rmr32 + 1; resultflags( Rmr32); }
 
 :INSB^rep^reptail eseDI1,DX is vexMode=0 & rep & reptail & byte=0x6c & eseDI1 & DX      { build rep; build eseDI1; eseDI1 = in(DX); build reptail; }
 :INSW^rep^reptail eseDI2,DX is vexMode=0 & rep & reptail & opsize=0 & byte=0x6d & eseDI2 & DX   { build rep; build eseDI2; eseDI2 = in(DX); build reptail; }
@@ -3368,13 +3375,21 @@ define pcodeop swap_bytes;
 :PAUSE          is vexMode=0 & opsize=0 & $(PRE_F3) & byte=0x90     {  }
 :PAUSE          is vexMode=0 & opsize=1 & $(PRE_F3) & byte=0x90     {  }
 
-:POP rm16        is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=0 & byte=0x8f; rm16 & reg_opcode=0 ... { pop22(rm16); }
-:POP rm16        is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=0 & byte=0x8f; rm16 & reg_opcode=0 ... { pop42(rm16); }
-:POP rm32        is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=1 & byte=0x8f; rm32 & reg_opcode=0 ... { pop24(rm32); }
-:POP rm32        is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=1 & byte=0x8f; rm32 & reg_opcode=0 ... { pop44(rm32); }
+# POP r/m computes a memory destination with the already incremented stack pointer (Intel SDM, POP), but a store that
+# faults must leave the stack pointer unchanged, so it only moves once the store is done. Same form as open_sleigh.
+:POP Rmr16           is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=0 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr16 { pop22(Rmr16); }
+:POP "word ptr" Mem  is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=0 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local src:$(SIZE) = segment(SS,SP); local value:2 = *:2 src; local old_sp:2 = SP; SP = old_sp + 2; build Mem; local dst:$(SIZE) = Mem; SP = old_sp; *:2 dst = value; SP = old_sp + 2; }
+:POP Rmr16           is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=0 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr16 { pop42(Rmr16); }
+:POP "word ptr" Mem  is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=0 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local value:2 = *:2 $(STACKPTR); local old_esp:4 = ESP; ESP = old_esp + 2; build Mem; local dst:$(SIZE) = Mem; ESP = old_esp; *:2 dst = value; ESP = old_esp + 2; }
+:POP Rmr32           is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=1 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr32 { pop24(Rmr32); }
+:POP "dword ptr" Mem is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=1 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local src:$(SIZE) = segment(SS,SP); local value:4 = *:4 src; local old_sp:2 = SP; SP = old_sp + 4; build Mem; local dst:$(SIZE) = Mem; SP = old_sp; *:4 dst = value; SP = old_sp + 4; }
+:POP Rmr32           is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=1 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr32 { pop44(Rmr32); }
+:POP "dword ptr" Mem is $(LONGMODE_OFF) & vexMode=0 & addrsize=1 & opsize=1 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local value:4 = *:4 $(STACKPTR); local old_esp:4 = ESP; ESP = old_esp + 4; build Mem; local dst:$(SIZE) = Mem; ESP = old_esp; *:4 dst = value; ESP = old_esp + 4; }
 @ifdef IA64
-:POP rm16        is $(LONGMODE_ON) & vexMode=0 & opsize=0 & byte=0x8f; rm16 & reg_opcode=0 ... { pop82(rm16); }
-:POP rm64        is $(LONGMODE_ON) & vexMode=0 &            byte=0x8f; rm64 & reg_opcode=0 ... { pop88(rm64); }
+:POP Rmr16           is $(LONGMODE_ON) & vexMode=0 & opsize=0 & byte=0x8f; mod=3 & reg_opcode=0 & Rmr16 { pop82(Rmr16); }
+:POP "word ptr" Mem  is $(LONGMODE_ON) & vexMode=0 & opsize=0 & byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local value:2 = *:2 $(STACKPTR); local old_rsp:8 = RSP; RSP = old_rsp + 2; build Mem; local dst:$(SIZE) = Mem; RSP = old_rsp; *:2 dst = value; RSP = old_rsp + 2; }
+:POP Rmr64           is $(LONGMODE_ON) & vexMode=0 &            byte=0x8f; mod=3 & reg_opcode=0 & Rmr64 { pop88(Rmr64); }
+:POP "qword ptr" Mem is $(LONGMODE_ON) & vexMode=0 &            byte=0x8f; (mod != 0b11 & reg_opcode=0) ... & Mem { local value:8 = *:8 $(STACKPTR); local old_rsp:8 = RSP; RSP = old_rsp + 8; build Mem; local dst:$(SIZE) = Mem; RSP = old_rsp; *:8 dst = value; RSP = old_rsp + 8; }
 @endif
 
 :POP Rmr16      is $(LONGMODE_OFF) & vexMode=0 & addrsize=0 & opsize=0 & row=5 & page=1 & Rmr16       { pop22(Rmr16); }
@@ -4536,14 +4551,24 @@ macro _fxsave(Mem) {
 # not saved in the same spacing as the actual processor
   *:2  (Mem)      = FPUControlWord;
   *:2  (Mem +  2) = FPUStatusWord;
-  *:2  (Mem +  4) = FPUTagWord; #The real implementation saves an 'abridged' tag word, but that is a non-trivial operation
+  local abridgedTag:1 =
+      zext((FPUTagWord & 0x0003) != 0x0003)
+    | (zext((FPUTagWord & 0x000c) != 0x000c) << 1)
+    | (zext((FPUTagWord & 0x0030) != 0x0030) << 2)
+    | (zext((FPUTagWord & 0x00c0) != 0x00c0) << 3)
+    | (zext((FPUTagWord & 0x0300) != 0x0300) << 4)
+    | (zext((FPUTagWord & 0x0c00) != 0x0c00) << 5)
+    | (zext((FPUTagWord & 0x3000) != 0x3000) << 6)
+    | (zext((FPUTagWord & 0xc000) != 0xc000) << 7);
+  *:1  (Mem +  4) = abridgedTag;
+  *:1  (Mem +  5) = 0;
   *:2  (Mem +  6) = FPULastInstructionOpcode;
   *:4  (Mem +  8) = FPUInstructionPointer;
   *:2  (Mem + 12) = FPUPointerSelector;
   *:4  (Mem + 16) = FPUDataPointer;
   *:2  (Mem + 20) = FPUDataSelector;
   *:4  (Mem + 24) = MXCSR;
-  # MXCSR_MASK not modeled, since it is processor specific, set to 0.
+  *:4  (Mem + 28) = 0x0000ffff;
 
 # saved the FPU ST registers to the ST/MM area of the structure,
   *:10 (Mem +  32) = ST0;
@@ -4579,17 +4604,20 @@ define pcodeop _fxsave;
 @endif
 
 @ifdef ICICLE
+# FXRSTOR rebuilds the full tag of each register in use from its restored contents (zero, special or valid). The
+# Icicle bridge classifies them as it does for a written tag word.
+define pcodeop x87_restored_tag_word;
+
 macro _fxrstor(Mem) {
 FPUControlWord           = *:2  (Mem);
   FPUStatusWord            = *:2  (Mem +  2);
-  FPUTagWord               = *:2  (Mem +  4); #The real implementation saves an 'abridged' tag word, but that is a non-trivial operation
+  local abridgedTag:1 = *:1 (Mem + 4);
   FPULastInstructionOpcode = *:2  (Mem +  6);
   FPUInstructionPointer    = *:4  (Mem +  8);
   FPUPointerSelector       = *:2  (Mem + 12);
   FPUDataPointer           = *:4  (Mem + 16);
   FPUDataSelector          = *:2  (Mem + 20);
   MXCSR                    = *:4  (Mem + 24);
-  # MXCSR_MASK not modeled, since it is processor specific, set to 0.
 
 # saved the FPU ST registers to the ST/MM area of the structure,
   ST0 = *:10 (Mem +  32);
@@ -4600,6 +4628,7 @@ FPUControlWord           = *:2  (Mem);
   ST5 = *:10 (Mem + 112);
   ST6 = *:10 (Mem + 128);
   ST7 = *:10 (Mem + 144);
+  FPUTagWord = x87_restored_tag_word(abridgedTag);
 
 
   XMM0 = *:16 (Mem + 160);
@@ -5817,11 +5846,25 @@ define pcodeop movdq2q;
 
 :MOVLPS       m64, XmmReg         is vexMode=0 &  mandover=0 & byte=0x0F; byte=0x13; XmmReg ... & m64 { m64 = XmmReg[0,64]; }
 
-define pcodeop movmskpd;
-:MOVMSKPD     Reg32, XmmReg2      is vexMode=0 &  $(PRE_66) & byte=0x0F; byte=0x50; XmmReg2 & Reg32 { Reg32 = movmskpd(Reg32, XmmReg2); }
+:MOVMSKPD     Reg32, XmmReg2      is vexMode=0 &  $(PRE_66) & byte=0x0F; byte=0x50; XmmReg2 & Reg32 & check_Reg32_dest
+{
+	local sign_mask:1 = 0:1;
+	sign_mask[0,1] = XmmReg2[63,1];
+	sign_mask[1,1] = XmmReg2[127,1];
+	Reg32 = zext(sign_mask);
+	build check_Reg32_dest;
+}
 
-define pcodeop movmskps;
-:MOVMSKPS     Reg32, XmmReg2      is vexMode=0 &  mandover=0 & byte=0x0F; byte=0x50; XmmReg2 & Reg32 { Reg32 = movmskps(Reg32, XmmReg2); }
+:MOVMSKPS     Reg32, XmmReg2      is vexMode=0 &  mandover=0 & byte=0x0F; byte=0x50; XmmReg2 & Reg32 & check_Reg32_dest
+{
+	local sign_mask:1 = 0:1;
+	sign_mask[0,1] = XmmReg2[31,1];
+	sign_mask[1,1] = XmmReg2[63,1];
+	sign_mask[2,1] = XmmReg2[95,1];
+	sign_mask[3,1] = XmmReg2[127,1];
+	Reg32 = zext(sign_mask);
+	build check_Reg32_dest;
+}
 
 :MOVNTQ       m64, mmxreg      is vexMode=0 & mandover=0 & byte=0x0F; byte=0xE7; mmxreg ... & m64   { m64 = mmxreg; }
 

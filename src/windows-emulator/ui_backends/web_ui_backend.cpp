@@ -258,6 +258,8 @@ namespace sogen
         class web_ui_backend final : public ui_backend
         {
           public:
+            using ui_backend::present_surface;
+
             web_ui_backend()
             {
                 g_web_ui_bridge_available = initialize_web_ui_bridge() != 0;
@@ -323,7 +325,7 @@ namespace sogen
                 post_ui_relationship_message(window, parent, owner, top_level);
             }
 
-            void set_window_visible(const hwnd window, const bool visible) override
+            void set_window_visible(const hwnd window, const bool visible, const bool /*activate*/) override
             {
                 post_ui_visibility_message("set_visible", window, visible);
             }
@@ -350,9 +352,13 @@ namespace sogen
                 }
             }
 
-            void present_surface(const hwnd window, const ui_surface_desc& surface) override
+            void present_surface(const hwnd window, const ui_present_request& request) override
             {
-                post_ui_present_surface(window, surface);
+                post_ui_present_surface(window, request.surface);
+                if (request.completion)
+                {
+                    request.completion();
+                }
             }
 
           private:

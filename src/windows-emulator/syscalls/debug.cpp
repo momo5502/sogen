@@ -12,28 +12,15 @@ namespace sogen
 
         handle store_process_handle(process_context& proc, const debug_object::debuggee& debuggee)
         {
-            emulator_process process{};
-            for (const auto& existing : proc.processes | std::views::values)
-            {
-                if (existing.process.value == debuggee.process)
-                {
-                    process.is_wow64_process = existing.is_wow64_process;
-                    process.native_environment = existing.native_environment;
-                    process.compatibility_environment = existing.compatibility_environment;
-                    break;
-                }
-            }
-
-            process.process = managed_process{debuggee.process};
-            process.id = debuggee.process_id;
-            return proc.processes.store(std::move(process));
+            return proc.processes.store(
+                make_emulator_process({.handle = managed_process{debuggee.process}, .identity = debuggee.identity}));
         }
 
         handle store_thread_handle(process_context& proc, const debug_object::debuggee& debuggee, const uint32_t thread_id)
         {
             managed_process_thread thread{};
             thread.process = managed_process{debuggee.process};
-            thread.process_id = debuggee.process_id;
+            thread.process_id = debuggee.identity.process_id;
             thread.thread_id = thread_id;
             thread.resume_observed = true;
             return proc.managed_threads.store(std::move(thread));
@@ -87,7 +74,7 @@ namespace sogen
         {
             auto& proc = win_emu.process;
             DBGUI_WAIT_STATE_CHANGE64 change{};
-            change.AppClientId.UniqueProcess = debuggee.process_id;
+            change.AppClientId.UniqueProcess = debuggee.identity.process_id;
             change.AppClientId.UniqueThread = event.thread_id;
 
             switch (event.kind)
@@ -145,9 +132,9 @@ namespace sogen
         }
     }
 
-    bool deliver_debug_event(windows_emulator& win_emu, const handle debug_handle, const uint64_t state_change)
+    bool deliver_debug_event(windows_emulator& win_emu, const object_reference& debug_object_reference, const uint64_t state_change)
     {
-        auto* object = win_emu.process.debug_objects.get(debug_handle);
+        auto* object = win_emu.process.get_object_as<debug_object>(debug_object_reference);
         auto* manager = win_emu.processes();
         if (!object || !manager)
         {
@@ -216,24 +203,32 @@ namespace sogen
     {
         NTSTATUS handle_NtCreateDebugObject(const syscall_context& c, const emulator_object<handle> debug_object_handle,
                                             const ACCESS_MASK /*desired_access*/,
-                                            const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> /*object_attributes*/,
+                                            const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                             const ULONG flags)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             debug_object object{};
             object.kill_on_close = (flags & DEBUG_KILL_ON_CLOSE) != 0;
-            debug_object_handle.write(c.proc.debug_objects.store(std::move(object)));
+            const auto handle = c.proc.debug_objects.store(std::move(object));
+            (void)c.proc.debug_objects.set_attributes(handle, get_handle_attributes(object_attributes));
+            debug_object_handle.write(handle);
             return STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtWaitForDebugEvent(const syscall_context& c, const handle debug_handle, const BOOLEAN alertable,
                                             const emulator_object<LARGE_INTEGER> timeout, const emulator_pointer state_change)
         {
-            if (!c.proc.debug_objects.get(debug_handle))
+            const auto debug_reference = c.proc.debug_objects.reference_of(debug_handle);
+            if (!debug_reference)
             {
                 return STATUS_INVALID_HANDLE;
             }
 
-            if (deliver_debug_event(c.win_emu, debug_handle, state_change))
+            if (deliver_debug_event(c.win_emu, *debug_reference, state_change))
             {
                 return STATUS_SUCCESS;
             }
@@ -249,7 +244,7 @@ namespace sogen
             t.await_time = {};
             t.await_msg = {};
             t.waiting_for_alert = false;
-            t.await_debug_event = pending_debug_event_wait{.debug_object = debug_handle, .state_change = state_change};
+            t.await_debug_event = pending_debug_event_wait{.debug_object = *debug_reference, .state_change = state_change};
             if (timeout)
             {
                 const auto due = timeout.read();
@@ -272,7 +267,8 @@ namespace sogen
             }
 
             const auto id = client_id.read();
-            const auto debuggee = std::ranges::find(object->debuggees, id.UniqueProcess, &debug_object::debuggee::process_id);
+            const auto debuggee =
+                std::ranges::find(object->debuggees, id.UniqueProcess, [](const auto& process) { return process.identity.process_id; });
             if (debuggee == object->debuggees.end())
             {
                 return STATUS_INVALID_PARAMETER;

@@ -1,5 +1,4 @@
-#include "emulation_test_utils.hpp"
-#include <syscall_utils.hpp>
+#include "std_include.hpp"
 
 namespace sogen::syscalls
 {
@@ -35,7 +34,7 @@ namespace sogen::test
                 object.name = u"Default";
                 object.inherit = true;
                 this->desktop_handle = this->emu->process.desktops.store(std::move(object));
-                this->emu->process.default_desktop = this->desktop_handle;
+                this->emu->process.default_desktop = this->emu->process.desktops.retain(this->desktop_handle).value_or(object_reference{});
             }
 
             syscall_context context()

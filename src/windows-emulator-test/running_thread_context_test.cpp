@@ -1,23 +1,4 @@
-#include "emulation_test_utils.hpp"
-#include <syscall_utils.hpp>
-#include <utils/finally.hpp>
-
-#include <algorithm>
-#include <array>
-#include <atomic>
-#include <chrono>
-#include <condition_variable>
-#include <cstring>
-#include <functional>
-#include <future>
-#include <map>
-#include <memory>
-#include <mutex>
-#include <optional>
-#include <span>
-#include <thread>
-#include <utility>
-#include <vector>
+#include "std_include.hpp"
 
 namespace sogen::syscalls
 {
@@ -43,6 +24,7 @@ namespace sogen::test
         constexpr uint32_t reserved_eax = 0x5001;
         constexpr uint32_t written_eax = 0x6001;
         constexpr uint32_t written_dr7 = 0x401;
+        constexpr uint32_t stored_dr7 = 0x001; // written_dr7 & DR7_LEGAL
         constexpr uint32_t get_context_syscall_id = 0x42;
         constexpr uint64_t instrumentation_callback = 0x20000;
 
@@ -453,8 +435,29 @@ namespace sogen::test
 
             handle create_thread(const uint32_t id)
             {
-                return this->emu->process.threads.store(
-                    emulator_thread{this->emu->memory, this->emu->process, 0, 0, 0x100000, 0, id, true});
+                const auto thread_handle =
+                    this->emu->process.threads.store(emulator_thread{this->emu->memory, this->emu->process, 0, 0, 0x100000, 0, id, true});
+                this->thread_ids_by_handle[static_cast<uint32_t>(thread_handle.bits)] = id;
+                return thread_handle;
+            }
+
+            bool thread_object_exists(const handle thread_handle)
+            {
+                const auto id = this->thread_ids_by_handle.find(static_cast<uint32_t>(thread_handle.bits));
+                if (id == this->thread_ids_by_handle.end())
+                {
+                    return false;
+                }
+
+                for (const auto& thread : this->emu->process.threads | std::views::values)
+                {
+                    if (thread.id == id->second)
+                    {
+                        return true;
+                    }
+                }
+
+                return false;
             }
 
             handle run_thread(vcpu_context& vcpu, const uint32_t id, const uint64_t live_rax)
@@ -516,14 +519,26 @@ namespace sogen::test
 
             emulator_thread& thread(const handle thread_handle)
             {
-                return *this->emu->process.threads.get(thread_handle);
+                if (auto* thread = this->emu->process.threads.get(thread_handle))
+                {
+                    return *thread;
+                }
+
+                const auto id = this->thread_ids_by_handle.at(static_cast<uint32_t>(thread_handle.bits));
+                for (auto& thread : this->emu->process.threads | std::views::values)
+                {
+                    if (thread.id == id)
+                    {
+                        return thread;
+                    }
+                }
+
+                throw std::runtime_error("Thread object is gone");
             }
 
             bool thread_exists(const handle thread_handle)
             {
-                return this->emu->synchronize([&] {
-                    return this->emu->process.threads.get(thread_handle) != nullptr; //
-                });
+                return this->emu->synchronize([&] { return this->thread_object_exists(thread_handle); });
             }
 
             bool wait_for_deletion(const handle thread_handle)
@@ -685,6 +700,7 @@ namespace sogen::test
 
             std::unique_ptr<windows_emulator> emu{};
             std::optional<watchdog> watchdog_{};
+            std::map<uint32_t, uint32_t> thread_ids_by_handle{};
             two_vcpu_machine* machine{};
             handle first{};
             handle second{};
@@ -772,11 +788,10 @@ namespace sogen::test
         const auto buffer = this->context_buffer(0, CONTEXT64_ALL);
         const auto exists_during_access = std::make_shared<std::optional<bool>>();
         const auto idle_thread = this->create_thread(9);
-        this->thread(idle_thread).await_host_condition = [exists_during_access, &threads = this->emu->process.threads,
-                                                          target = this->second] {
+        this->thread(idle_thread).await_host_condition = [exists_during_access, this, target = this->second] {
             if (!*exists_during_access)
             {
-                *exists_during_access = threads.get(target) != nullptr;
+                *exists_during_access = this->thread_object_exists(target);
             }
 
             return false;
@@ -785,9 +800,12 @@ namespace sogen::test
         auto caller = this->access_from_first_vcpu(syscalls::handle_NtGetContextThread, this->second, buffer);
         auto& vcpu = this->emu->vcpu(1);
         this->wait_for_kick(vcpu, caller);
+        const auto termination_handle = this->emu->process.threads.duplicate(this->second);
+        ASSERT_TRUE(termination_handle);
         this->emu->dispatch_on_cpu(vcpu.cpu, [&] {
             syscalls::handle_NtClose(this->context(1), this->second);
-            syscalls::handle_NtTerminateThread(this->context(1), this->second, STATUS_SUCCESS);
+            syscalls::handle_NtTerminateThread(this->context(1), *termination_handle, STATUS_SUCCESS);
+            syscalls::handle_NtClose(this->context(1), *termination_handle);
         });
         auto second_vcpu = std::async(std::launch::async, [&] { return this->emu->perform_thread_switch(vcpu); });
         const auto _ = utils::finally([&] { this->emu->stop(); });
@@ -808,7 +826,7 @@ namespace sogen::test
         const auto exists_during_access = this->emu->dispatch_on_cpu(vcpu.cpu, [&] {
             syscalls::handle_NtTerminateThread(this->context(1), this->second, STATUS_SUCCESS);
             syscalls::handle_NtClose(this->context(1), this->second);
-            return this->emu->process.threads.get(this->second) != nullptr;
+            return this->thread_object_exists(this->second);
         });
         auto second_vcpu = std::async(std::launch::async, [&] { return this->emu->perform_thread_switch(vcpu); });
         const auto _ = utils::finally([&] { this->emu->stop(); });
@@ -869,7 +887,7 @@ namespace sogen::test
         EXPECT_TRUE(second_vcpu.get());
         EXPECT_EQ(written_eax, reserved.read().Context.Eax);
         EXPECT_EQ(&this->thread(this->second), this->emu->vcpu(1).active_thread);
-        EXPECT_EQ(written_dr7, this->emu->vcpu(1).x64_cpu().reg(x86_register::dr7));
+        EXPECT_EQ(stored_dr7, this->emu->vcpu(1).x64_cpu().reg(x86_register::dr7));
         EXPECT_EQ(second_rax, this->rax(1));
         EXPECT_EQ(first_rax, this->rax(0));
     }
@@ -897,7 +915,7 @@ namespace sogen::test
         const auto exists_after_close = this->emu->dispatch_on_cpu(this->emu->vcpu(0).cpu, [&] {
             syscalls::handle_NtTerminateThread(this->context(0), this->second, STATUS_SUCCESS);
             syscalls::handle_NtClose(this->context(0), this->second);
-            return this->emu->process.threads.get(this->second) != nullptr;
+            return this->thread_object_exists(this->second);
         });
         ASSERT_TRUE(exists_after_close);
 
@@ -920,7 +938,7 @@ namespace sogen::test
 
         const auto exists_after_close = this->emu->dispatch_on_cpu(this->emu->vcpu(0).cpu, [&] {
             syscalls::handle_NtClose(this->context(0), this->second);
-            return this->emu->process.threads.get(this->second) != nullptr;
+            return this->thread_object_exists(this->second);
         });
         ASSERT_TRUE(exists_after_close);
 
@@ -942,7 +960,7 @@ namespace sogen::test
         const auto exists_after_close = this->emu->dispatch_on_cpu(vcpu.cpu, [&] {
             syscalls::handle_NtTerminateThread(this->context(1), this->first, STATUS_SUCCESS);
             syscalls::handle_NtClose(this->context(1), this->first);
-            return this->emu->process.threads.get(this->first) != nullptr;
+            return this->thread_object_exists(this->first);
         });
         EXPECT_TRUE(exists_after_close);
 
@@ -965,7 +983,7 @@ namespace sogen::test
             this->thread(transferred).registers_in_transit = true;
             syscalls::handle_NtTerminateThread(this->context(0), transferred, STATUS_SUCCESS);
             syscalls::handle_NtClose(this->context(0), transferred);
-            return this->emu->process.threads.get(transferred) != nullptr;
+            return this->thread_object_exists(transferred);
         });
         ASSERT_TRUE(exists_after_close);
 
@@ -1264,7 +1282,7 @@ namespace sogen::test
         EXPECT_EQ(1u, reported);
         EXPECT_EQ(second_rax, buffer.read().Rax);
         EXPECT_EQ(STATUS_SUCCESS, this->rax(0));
-        EXPECT_EQ(thread_ip, this->emu->vcpu(0).x64_cpu().reg(x86_register::r10));
+        EXPECT_EQ(this->after_syscall_ip(), this->emu->vcpu(0).x64_cpu().reg(x86_register::r10));
         EXPECT_EQ(instrumentation_callback - this->emu->abi().syscall_abi().syscall_instruction_size(), this->rip(0));
     }
 
@@ -1286,7 +1304,7 @@ namespace sogen::test
         const auto exists_after_close = this->emu->dispatch_on_cpu(this->emu->vcpu(1).cpu, [&] {
             syscalls::handle_NtTerminateThread(this->context(1), this->first, STATUS_SUCCESS);
             syscalls::handle_NtClose(this->context(1), this->first);
-            return this->emu->process.threads.get(this->first) != nullptr;
+            return this->thread_object_exists(this->first);
         });
         EXPECT_TRUE(exists_after_close);
 
@@ -1524,7 +1542,7 @@ namespace sogen::test
         EXPECT_EQ(STATUS_SUCCESS, status);
         EXPECT_EQ(0u, this->machine->second().stops.load());
         EXPECT_EQ(written_eax, reserved.read().Context.Eax);
-        EXPECT_EQ(written_dr7, this->emu->vcpu(1).x64_cpu().reg(x86_register::dr7));
+        EXPECT_EQ(stored_dr7, this->emu->vcpu(1).x64_cpu().reg(x86_register::dr7));
         EXPECT_EQ(second_rax, this->rax(1));
         EXPECT_EQ(first_rax, this->rax(0));
     }

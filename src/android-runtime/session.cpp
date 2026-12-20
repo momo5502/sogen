@@ -1,6 +1,7 @@
 #include "std_include.hpp"
 #include "session.hpp"
 
+#include <array>
 #include <future>
 #include <iterator>
 
@@ -11,6 +12,7 @@
 #include <managed_process_start.hpp>
 #include <utils/finally.hpp>
 #include <filesystem/document_mount.hpp>
+#include <filesystem/host_directory_provider.hpp>
 #include <filesystem/layered_provider.hpp>
 #include <registry/registry_file.hpp>
 #include <registry/registry_state_file.hpp>
@@ -24,6 +26,15 @@ namespace sogen::android
     {
         // Opening a document costs milliseconds, and games open the same few files over and over.
         constexpr size_t cached_document_descriptors = 64;
+
+        constexpr std::array bundled_shim_mounts{
+            std::pair{uR"(C:\steam\steamclient.dll)", "steamclient.dll"},
+            std::pair{uR"(C:\steam\steamclient64.dll)", "steamclient64.dll"},
+            std::pair{uR"(C:\windows\system32\vulkan-1.dll)", "vulkan-shim-x64.dll"},
+            std::pair{uR"(C:\windows\system32\winevulkan.dll)", "vulkan-shim-x64.dll"},
+            std::pair{uR"(C:\windows\syswow64\vulkan-1.dll)", "vulkan-shim-x86.dll"},
+            std::pair{uR"(C:\windows\syswow64\winevulkan.dll)", "vulkan-shim-x86.dll"},
+        };
 
         jstring make_java_string(JNIEnv& env, const std::u16string_view text)
         {
@@ -105,7 +116,8 @@ namespace sogen::android
                                         "\nmax-display-mode=" + (config.max_display_mode ? to_string(*config.max_display_mode) : "") +
                                         "\nsteam-app-id=" + std::to_string(config.steam_app_id) +
                                         "\nsteam-id=" + std::to_string(config.steam_id) + "\nsteam-language=" + config.steam_language +
-                                        "\nsteam-ownership-ticket=" + config.steam_ownership_ticket_digest + "\n";
+                                        "\nsteam-ownership-ticket=" + config.steam_ownership_ticket_digest +
+                                        "\nguest-shims=" + config.guest_shims_version + "\n";
             for (const auto& mount : config.directory_mounts)
             {
                 configuration += "directory=" + mount.host_directory.string() + ":" + mount.guest_path.string() + ":" +
@@ -228,6 +240,7 @@ namespace sogen::android
             auto settings = create_emulator_settings(config);
 
             std::vector<provider_mount> mounts{};
+            mounts.reserve(config.directory_mounts.size() + config.document_trees.size() + bundled_shim_mounts.size());
             for (const auto& mount : config.directory_mounts)
             {
                 mounts.push_back(provider_mount{
@@ -252,6 +265,24 @@ namespace sogen::android
                 });
             }
 
+            if (config.guest_shims_directory.empty() || config.guest_shims_version.empty())
+            {
+                throw std::runtime_error("Bundled guest shims are missing");
+            }
+            for (const auto& [guest_path, name] : bundled_shim_mounts)
+            {
+                const auto host_path = config.guest_shims_directory / name;
+                if (!std::filesystem::is_regular_file(host_path))
+                {
+                    throw std::runtime_error("Bundled guest shim is missing: " + host_path.string());
+                }
+                mounts.push_back(provider_mount{
+                    .guest_path = windows_path{guest_path},
+                    .provider = std::make_unique<host_directory_provider>(host_path),
+                    .mode = filesystem_mode::read_only,
+                });
+            }
+
             // The launcher outlives the process manager: tearing the manager down waits for its children to exit, and the app
             // reports their exits to the launcher.
             std::unique_ptr<android_process_launcher> launcher{};
@@ -262,7 +293,8 @@ namespace sogen::android
                     [this](const uint64_t request, const std::vector<std::string>& arguments) { this->start_child(request, arguments); },
                     [this](const uint64_t request) { this->kill_child(request); });
                 processes = std::make_unique<subprocess_process_manager>(config.sandbox_executable, create_child_arguments,
-                                                                         std::make_unique<process_launcher_reference>(*launcher));
+                                                                         std::make_unique<process_launcher_reference>(*launcher),
+                                                                         parent ? parent->request().session : process_session_endpoint{});
             }
             {
                 const std::lock_guard lock{this->mutex_};
@@ -406,7 +438,8 @@ namespace sogen::android
             {
                 registry_state->save(win_emu.registry);
             }
-            if (parent && exit_status && !parent->notify_exit(static_cast<uint64_t>(static_cast<uint32_t>(*exit_status))))
+            if (parent && exit_status &&
+                !parent->notify_exit(static_cast<uint64_t>(static_cast<uint32_t>(*exit_status)), win_emu.process.get_accumulated_cycles()))
             {
                 throw std::runtime_error("Reporting the exit to the parent process failed");
             }

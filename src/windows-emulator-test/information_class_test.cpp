@@ -1,5 +1,4 @@
-#include "emulation_test_utils.hpp"
-#include <syscall_utils.hpp>
+#include "std_include.hpp"
 
 namespace sogen::syscalls
 {
@@ -164,6 +163,41 @@ namespace sogen::test
         }
     }
 
+    TEST_F(InformationClassTest, ProcessImageInformationReadsTheImageOptionalHeaderFormat)
+    {
+        mapped_module module{};
+        module.image_base = this->storage + 0x400;
+        this->emu->mod_manager.executable = &module;
+        PEDosHeader_t dos{};
+        dos.e_lfanew = 0x100;
+        this->emu->memory.write_memory(module.image_base, dos);
+
+        const auto check = [&]<typename T>() {
+            PENTHeaders_t<T> headers{};
+            headers.OptionalHeader.Magic = PEOptionalHeader_t<T>::k_Magic;
+            headers.OptionalHeader.SizeOfStackReserve = 0x100000;
+            headers.OptionalHeader.SizeOfStackCommit = 0x2000;
+            headers.OptionalHeader.SizeOfHeapReserve = 0x300000;
+            headers.OptionalHeader.SizeOfHeapCommit = 0x4000;
+            headers.OptionalHeader.LoaderFlags = 0x1234;
+            headers.OptionalHeader.SizeOfImage = 0x9000;
+            headers.OptionalHeader.CheckSum = 0x5678;
+            this->emu->memory.write_memory(module.image_base + dos.e_lfanew, headers);
+            using image_information = SECTION_IMAGE_INFORMATION<EmulatorTraits<Emu64>>;
+            ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessImageInformation,
+                                                          {.address = this->data().address, .length = sizeof(image_information)}));
+            const auto result = emulator_object<image_information>{this->emu->memory, this->data().address}.read();
+            EXPECT_EQ(0x100000u, result.MaximumStackSize);
+            EXPECT_EQ(0x2000u, result.CommittedStackSize);
+            EXPECT_EQ(0x9000u, result.ImageFileSize);
+            EXPECT_EQ(0x1234u, result.LoaderFlags);
+            EXPECT_EQ(0x5678u, result.CheckSum);
+        };
+        check.operator()<uint32_t>();
+        check.operator()<uint64_t>();
+        this->emu->mod_manager.executable = nullptr;
+    }
+
     TEST_F(InformationClassTest, QueryProcessFixedSizeClassesFollowWindowsLengthAndHandleRules)
     {
         const auto read_only_buffer = this->emu->memory.allocate_memory(0x1000, memory_permission::read);
@@ -241,6 +275,24 @@ namespace sogen::test
         EXPECT_EQ(fields.read(0), fields.read(1));
     }
 
+    // The output's probe takes a guard page's guard and fails the query with STATUS_GUARD_PAGE_VIOLATION; the next query
+    // finds an ordinary page (19041 on the host).
+    TEST_F(InformationClassTest, QueryProcessOutputOnAGuardPageFailsWithItsGuard)
+    {
+        constexpr uint32_t io_counters_size = 6 * sizeof(uint64_t);
+        const auto guarded = this->emu->memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto guard = [&] {
+            return this->emu->memory.protect_memory(guarded, 0x1000,
+                                                    nt_memory_permission(memory_permission::read_write, memory_permission_ext::guard));
+        };
+
+        ASSERT_TRUE(guard());
+        EXPECT_EQ(STATUS_GUARD_PAGE_VIOLATION,
+                  this->query_process(CURRENT_PROCESS, ProcessIoCounters, {.address = guarded, .length = io_counters_size}));
+        EXPECT_EQ(STATUS_SUCCESS,
+                  this->query_process(CURRENT_PROCESS, ProcessIoCounters, {.address = guarded, .length = io_counters_size}));
+    }
+
     TEST_F(InformationClassTest, SetProcessRejectsClassesPastTheLastOneBeforeLookingAtTheHandle)
     {
         for (const uint32_t info_class : {0x74u, 0x7FFFu, 0xFFFFFFFFu})
@@ -258,6 +310,47 @@ namespace sogen::test
                       syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, info_class, this->data().address, 8))
                 << info_class;
         }
+    }
+
+    TEST_F(InformationClassTest, InstrumentationCallbackAcceptsTheStructureAndTheBarePointer)
+    {
+        constexpr uint64_t structure_callback = 0x7FF612340000;
+        constexpr uint64_t pointer_callback = 0x7FF656780000;
+        const auto information = this->data().address;
+
+        PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION structure{};
+        structure.Callback = structure_callback;
+        this->emu->memory.write_memory(information, &structure, sizeof(structure));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback,
+                                                                           information, sizeof(structure)));
+        EXPECT_EQ(structure_callback, this->emu->process.instrumentation_callback);
+
+        this->emu->memory.write_memory(information, &pointer_callback, sizeof(pointer_callback));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback,
+                                                                           information, sizeof(pointer_callback)));
+        EXPECT_EQ(pointer_callback, this->emu->process.instrumentation_callback);
+    }
+
+    TEST_F(InformationClassTest, InstrumentationCallbackRejectsANonCanonicalAddressAndKeepsTheInstalledOne)
+    {
+        constexpr uint64_t installed_callback = 0x7FF612340000;
+        constexpr uint64_t non_canonical = 0x0000800000000000;
+        const auto information = this->data().address;
+        this->emu->process.instrumentation_callback = installed_callback;
+
+        this->emu->memory.write_memory(information, &non_canonical, sizeof(non_canonical));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER,
+                  syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback, information,
+                                                           sizeof(non_canonical)));
+        EXPECT_EQ(installed_callback, this->emu->process.instrumentation_callback);
+
+        PROCESS_INSTRUMENTATION_CALLBACK_INFORMATION structure{};
+        structure.Callback = non_canonical;
+        this->emu->memory.write_memory(information, &structure, sizeof(structure));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER,
+                  syscalls::handle_NtSetInformationProcess(this->context(), CURRENT_PROCESS, ProcessInstrumentationCallback, information,
+                                                           sizeof(structure)));
+        EXPECT_EQ(installed_callback, this->emu->process.instrumentation_callback);
     }
 
     TEST_F(InformationClassTest, QuerySystemRejectsClassesPastTheLastOneWindowsAnswers)

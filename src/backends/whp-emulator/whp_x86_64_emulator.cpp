@@ -1,5 +1,7 @@
 #define WHP_EMULATOR_IMPL
 #include "whp_x86_64_emulator.hpp"
+#include "guest_page_slabs.hpp"
+#include "whp_registers.hpp"
 
 #include <WinHvPlatform.h>
 #include <windows.h>
@@ -16,6 +18,7 @@
 #include <optional>
 #include <set>
 #include <shared_mutex>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -26,6 +29,7 @@
 #include <address_utils.hpp>
 #include <utils/object.hpp>
 #include <utils/cpu_features.hpp>
+#include <utils/finally.hpp>
 
 namespace sogen::whp
 {
@@ -34,18 +38,30 @@ namespace sogen::whp
         constexpr size_t maximum_vcpu_count = 64;
         constexpr uint64_t page_size = 0x1000;
         constexpr uint64_t trap_flag_bit = 0x100ull;
+        // DR6's B0-B3: the breakpoints a debug exception met.
+        constexpr uint64_t dr6_breakpoint_hits = 0xFull;
+        constexpr int debug_address_register_count = 4;
+        // DR7's L and G bits of one breakpoint.
+        constexpr uint64_t dr7_enable_bits = 0x3ull;
         constexpr uint64_t syscall_instruction_size = 2;
         constexpr uint64_t page_table_entry_present = 1ull << 0;
         constexpr uint64_t page_table_entry_writable = 1ull << 1;
         constexpr uint64_t page_table_entry_user = 1ull << 2;
         constexpr uint64_t page_table_entry_address_mask = 0x000FFFFFFFFFF000ull;
         constexpr uint64_t guest_physical_memory_base = 0x0000000100000000ull;
+        constexpr uint64_t guest_page_slab_base = 0x0000004000000000ull;
         constexpr uint64_t internal_page_table_base = 0x0000007000000000ull;
+        constexpr uint64_t internal_page_table_limit = 0x0000007800000000ull;
         constexpr uint64_t syscall_hook_virtual_address = 0xFFFF800000001000ull;
         constexpr uint64_t unmapped_guest_page = std::numeric_limits<uint64_t>::max();
-        constexpr size_t max_retired_pages = 32768;
-        constexpr size_t max_retired_bytes = max_retired_pages * page_size;
-        constexpr size_t max_pooled_backing_size = 256 * page_size;
+        constexpr guest_page_slabs::budget idle_guest_memory_budget{
+            .trim_above = 256ull * 1024 * 1024,
+            .trim_to = 128ull * 1024 * 1024,
+        };
+        constexpr guest_page_slabs::budget never_trim{
+            .trim_above = std::numeric_limits<size_t>::max(),
+            .trim_to = std::numeric_limits<size_t>::max(),
+        };
 
         uint64_t align_down_to_page(const uint64_t value)
         {
@@ -150,15 +166,8 @@ namespace sogen::whp
             size_t page_execution_hook_count = 0;
             memory_permission permissions = memory_permission::none;
             bool user_accessible = true;
+            bool slab_backed = false;
             std::shared_ptr<uint8_t> owned_page{};
-        };
-
-        struct retired_page
-        {
-            uint64_t guest_physical_address{};
-            void* host_page{};
-            std::shared_ptr<uint8_t> backing{};
-            uint64_t epoch{};
         };
 
         using advise_gpa_range_function = HRESULT(WINAPI*)(WHV_PARTITION_HANDLE, const WHV_MEMORY_RANGE_ENTRY*, UINT32,
@@ -204,122 +213,6 @@ namespace sogen::whp
             return std::shared_ptr<uint8_t>(raw_memory, mapped_page::virtual_free_deleter{.size = size});
         }
 
-        enum class register_kind
-        {
-            reg64,
-            segment,
-            table,
-            fp,
-            fp_control,
-            fp_last_instruction,
-            fp_last_data,
-            xmm_control,
-            zero,
-            reg128,
-        };
-
-        struct register_mapping
-        {
-            WHV_REGISTER_NAME name{};
-            register_kind kind = register_kind::reg64;
-            size_t logical_size = sizeof(uint64_t);
-        };
-
-        struct gp_register_access
-        {
-            size_t offset = 0;
-            size_t width = sizeof(uint64_t);
-            bool zero_extend_32 = false;
-        };
-
-        std::optional<gp_register_access> classify_gp_register_access(const x86_register reg)
-        {
-            switch (reg)
-            {
-            case x86_register::al:
-            case x86_register::bl:
-            case x86_register::cl:
-            case x86_register::dl:
-            case x86_register::sil:
-            case x86_register::dil:
-            case x86_register::bpl:
-            case x86_register::spl:
-            case x86_register::r8b:
-            case x86_register::r9b:
-            case x86_register::r10b:
-            case x86_register::r11b:
-            case x86_register::r12b:
-            case x86_register::r13b:
-            case x86_register::r14b:
-            case x86_register::r15b:
-                return gp_register_access{.offset = 0, .width = sizeof(uint8_t)};
-            case x86_register::ah:
-            case x86_register::bh:
-            case x86_register::ch:
-            case x86_register::dh:
-                return gp_register_access{.offset = 1, .width = sizeof(uint8_t)};
-            case x86_register::ax:
-            case x86_register::bx:
-            case x86_register::cx:
-            case x86_register::dx:
-            case x86_register::si:
-            case x86_register::di:
-            case x86_register::bp:
-            case x86_register::sp:
-            case x86_register::r8w:
-            case x86_register::r9w:
-            case x86_register::r10w:
-            case x86_register::r11w:
-            case x86_register::r12w:
-            case x86_register::r13w:
-            case x86_register::r14w:
-            case x86_register::r15w:
-            case x86_register::ip:
-            case x86_register::flags:
-                return gp_register_access{.offset = 0, .width = sizeof(uint16_t)};
-            case x86_register::eax:
-            case x86_register::ebx:
-            case x86_register::ecx:
-            case x86_register::edx:
-            case x86_register::esi:
-            case x86_register::edi:
-            case x86_register::ebp:
-            case x86_register::esp:
-            case x86_register::r8d:
-            case x86_register::r9d:
-            case x86_register::r10d:
-            case x86_register::r11d:
-            case x86_register::r12d:
-            case x86_register::r13d:
-            case x86_register::r14d:
-            case x86_register::r15d:
-            case x86_register::eip:
-            case x86_register::eflags:
-                return gp_register_access{.offset = 0, .width = sizeof(uint32_t), .zero_extend_32 = true};
-            case x86_register::rax:
-            case x86_register::rbx:
-            case x86_register::rcx:
-            case x86_register::rdx:
-            case x86_register::rsi:
-            case x86_register::rdi:
-            case x86_register::rbp:
-            case x86_register::rsp:
-            case x86_register::r8:
-            case x86_register::r9:
-            case x86_register::r10:
-            case x86_register::r11:
-            case x86_register::r12:
-            case x86_register::r13:
-            case x86_register::r14:
-            case x86_register::r15:
-            case x86_register::rip:
-            case x86_register::rflags:
-                return gp_register_access{.offset = 0, .width = sizeof(uint64_t)};
-            default:
-                return std::nullopt;
-            }
-        }
-
         uint32_t to_whp_map_flags(const memory_permission permissions)
         {
             uint32_t flags = 0;
@@ -340,22 +233,6 @@ namespace sogen::whp
             }
 
             return flags;
-        }
-
-        WHV_X64_SEGMENT_REGISTER make_segment(const uint16_t selector, const bool is_code)
-        {
-            WHV_X64_SEGMENT_REGISTER segment{};
-            segment.Base = 0;
-            segment.Limit = 0xFFFFF;
-            segment.Selector = selector;
-            segment.SegmentType = is_code ? 0xB : 0x3;
-            segment.NonSystemSegment = 1;
-            segment.DescriptorPrivilegeLevel = selector == 0x33 || selector == 0x2B || selector == 0x53 ? 3 : 0;
-            segment.Present = 1;
-            segment.Long = is_code ? 1 : 0;
-            segment.Default = is_code ? 0 : 1;
-            segment.Granularity = 1;
-            return segment;
         }
 
         memory_operation map_memory_operation(const WHV_MEMORY_ACCESS_TYPE type)
@@ -451,454 +328,180 @@ namespace sogen::whp
             throw std::runtime_error(stream.str());
         }
 
-        constexpr std::array<WHV_REGISTER_NAME, 64> snapshot_register_names()
+        // A thread switch saves and restores these through the virtual processor's register page, which WHP reads and writes
+        // without a hypercall. XMM0-XMM5 sit there too, and an XSAVE image restored after a write to them leaves the written
+        // values in place, so they move with the general registers rather than with the image.
+        constexpr std::array<WHV_REGISTER_NAME, 30> page_register_names{{
+            WHvX64RegisterRax,  WHvX64RegisterRbx,  WHvX64RegisterRcx,  WHvX64RegisterRdx,  WHvX64RegisterRsi,  WHvX64RegisterRdi,
+            WHvX64RegisterRbp,  WHvX64RegisterRsp,  WHvX64RegisterR8,   WHvX64RegisterR9,   WHvX64RegisterR10,  WHvX64RegisterR11,
+            WHvX64RegisterR12,  WHvX64RegisterR13,  WHvX64RegisterR14,  WHvX64RegisterR15,  WHvX64RegisterRip,  WHvX64RegisterRflags,
+            WHvX64RegisterCs,   WHvX64RegisterSs,   WHvX64RegisterDs,   WHvX64RegisterEs,   WHvX64RegisterFs,   WHvX64RegisterGs,
+            WHvX64RegisterXmm0, WHvX64RegisterXmm1, WHvX64RegisterXmm2, WHvX64RegisterXmm3, WHvX64RegisterXmm4, WHvX64RegisterXmm5,
+        }};
+
+        constexpr std::array<WHV_REGISTER_NAME, 20> xsave_register_names{{
+            WHvX64RegisterFpControlStatus,
+            WHvX64RegisterXmmControlStatus,
+            WHvX64RegisterFpMmx0,
+            WHvX64RegisterFpMmx1,
+            WHvX64RegisterFpMmx2,
+            WHvX64RegisterFpMmx3,
+            WHvX64RegisterFpMmx4,
+            WHvX64RegisterFpMmx5,
+            WHvX64RegisterFpMmx6,
+            WHvX64RegisterFpMmx7,
+            WHvX64RegisterXmm6,
+            WHvX64RegisterXmm7,
+            WHvX64RegisterXmm8,
+            WHvX64RegisterXmm9,
+            WHvX64RegisterXmm10,
+            WHvX64RegisterXmm11,
+            WHvX64RegisterXmm12,
+            WHvX64RegisterXmm13,
+            WHvX64RegisterXmm14,
+            WHvX64RegisterXmm15,
+        }};
+
+        constexpr std::array<WHV_REGISTER_NAME, 7> thread_debug_register_names{{
+            WHvX64RegisterDr0,
+            WHvX64RegisterDr1,
+            WHvX64RegisterDr2,
+            WHvX64RegisterDr3,
+            WHvX64RegisterDr6,
+            WHvX64RegisterDr7,
+            WHvX64RegisterCr2,
+        }};
+
+        // A user-mode guest cannot write these, so a virtual processor keeps them for every thread it runs.
+        constexpr std::array<WHV_REGISTER_NAME, 7> processor_register_names{{
+            WHvX64RegisterCr0,
+            WHvX64RegisterCr3,
+            WHvX64RegisterCr4,
+            WHvX64RegisterGdtr,
+            WHvX64RegisterIdtr,
+            WHvX64RegisterEfer,
+            WHvX64RegisterXCr0,
+        }};
+
+        constexpr size_t processor_gdtr =
+            static_cast<size_t>(std::ranges::find(processor_register_names, WHvX64RegisterGdtr) - processor_register_names.begin());
+
+        template <size_t N>
+        constexpr std::array<size_t, N> snapshot_slots(const std::array<WHV_REGISTER_NAME, N>& names)
         {
-            return std::array<WHV_REGISTER_NAME, 64>{{
-                WHvX64RegisterRax,
-                WHvX64RegisterRbx,
-                WHvX64RegisterRcx,
-                WHvX64RegisterRdx,
-                WHvX64RegisterRsi,
-                WHvX64RegisterRdi,
-                WHvX64RegisterRbp,
-                WHvX64RegisterRsp,
-                WHvX64RegisterR8,
-                WHvX64RegisterR9,
-                WHvX64RegisterR10,
-                WHvX64RegisterR11,
-                WHvX64RegisterR12,
-                WHvX64RegisterR13,
-                WHvX64RegisterR14,
-                WHvX64RegisterR15,
-                WHvX64RegisterRip,
-                WHvX64RegisterRflags,
-                WHvX64RegisterCs,
-                WHvX64RegisterSs,
-                WHvX64RegisterDs,
-                WHvX64RegisterEs,
-                WHvX64RegisterFs,
-                WHvX64RegisterGs,
-                WHvX64RegisterCr0,
-                WHvX64RegisterCr2,
-                WHvX64RegisterCr3,
-                WHvX64RegisterCr4,
-                WHvX64RegisterDr0,
-                WHvX64RegisterDr1,
-                WHvX64RegisterDr2,
-                WHvX64RegisterDr3,
-                WHvX64RegisterDr6,
-                WHvX64RegisterDr7,
-                WHvX64RegisterGdtr,
-                WHvX64RegisterIdtr,
-                WHvX64RegisterEfer,
-                WHvX64RegisterXCr0,
-                WHvX64RegisterFpControlStatus,
-                WHvX64RegisterXmmControlStatus,
-                WHvX64RegisterFpMmx0,
-                WHvX64RegisterFpMmx1,
-                WHvX64RegisterFpMmx2,
-                WHvX64RegisterFpMmx3,
-                WHvX64RegisterFpMmx4,
-                WHvX64RegisterFpMmx5,
-                WHvX64RegisterFpMmx6,
-                WHvX64RegisterFpMmx7,
-                WHvX64RegisterXmm0,
-                WHvX64RegisterXmm1,
-                WHvX64RegisterXmm2,
-                WHvX64RegisterXmm3,
-                WHvX64RegisterXmm4,
-                WHvX64RegisterXmm5,
-                WHvX64RegisterXmm6,
-                WHvX64RegisterXmm7,
-                WHvX64RegisterXmm8,
-                WHvX64RegisterXmm9,
-                WHvX64RegisterXmm10,
-                WHvX64RegisterXmm11,
-                WHvX64RegisterXmm12,
-                WHvX64RegisterXmm13,
-                WHvX64RegisterXmm14,
-                WHvX64RegisterXmm15,
-            }};
+            const auto snapshot = snapshot_register_names();
+            std::array<size_t, N> slots{};
+            for (size_t i = 0; i < N; ++i)
+            {
+                const auto entry = std::ranges::find(snapshot, names[i]);
+                if (entry == snapshot.end())
+                {
+                    throw std::logic_error("Register missing from the saved register state");
+                }
+
+                slots[i] = static_cast<size_t>(entry - snapshot.begin());
+            }
+
+            return slots;
         }
 
-        register_mapping map_register(const x86_register reg)
+        constexpr auto page_register_slots = snapshot_slots(page_register_names);
+        constexpr auto thread_debug_register_slots = snapshot_slots(thread_debug_register_names);
+        constexpr auto processor_register_slots = snapshot_slots(processor_register_names);
+        constexpr auto xsave_register_slots = snapshot_slots(xsave_register_names);
+
+        constexpr bool register_groups_cover_the_saved_state()
         {
-            switch (reg)
-            {
-            case x86_register::al:
-            case x86_register::ah:
-            case x86_register::ax:
-            case x86_register::eax:
-            case x86_register::rax:
-                return {
-                    .name = WHvX64RegisterRax,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::bl:
-            case x86_register::bh:
-            case x86_register::bx:
-            case x86_register::ebx:
-            case x86_register::rbx:
-                return {
-                    .name = WHvX64RegisterRbx,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::cl:
-            case x86_register::ch:
-            case x86_register::cx:
-            case x86_register::ecx:
-            case x86_register::rcx:
-                return {
-                    .name = WHvX64RegisterRcx,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::dl:
-            case x86_register::dh:
-            case x86_register::dx:
-            case x86_register::edx:
-            case x86_register::rdx:
-                return {
-                    .name = WHvX64RegisterRdx,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::si:
-            case x86_register::sil:
-            case x86_register::esi:
-            case x86_register::rsi:
-                return {
-                    .name = WHvX64RegisterRsi,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::di:
-            case x86_register::dil:
-            case x86_register::edi:
-            case x86_register::rdi:
-                return {
-                    .name = WHvX64RegisterRdi,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::bp:
-            case x86_register::bpl:
-            case x86_register::ebp:
-            case x86_register::rbp:
-                return {
-                    .name = WHvX64RegisterRbp,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::sp:
-            case x86_register::spl:
-            case x86_register::esp:
-            case x86_register::rsp:
-                return {
-                    .name = WHvX64RegisterRsp,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::ip:
-            case x86_register::eip:
-            case x86_register::rip:
-                return {
-                    .name = WHvX64RegisterRip,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::r8:
-            case x86_register::r8d:
-            case x86_register::r8w:
-            case x86_register::r8b:
-                return {
-                    .name = WHvX64RegisterR8,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::r9:
-            case x86_register::r9d:
-            case x86_register::r9w:
-            case x86_register::r9b:
-                return {
-                    .name = WHvX64RegisterR9,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::r10:
-            case x86_register::r10d:
-            case x86_register::r10w:
-            case x86_register::r10b:
-                return {
-                    .name = WHvX64RegisterR10,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::r11:
-            case x86_register::r11d:
-            case x86_register::r11w:
-            case x86_register::r11b:
-                return {
-                    .name = WHvX64RegisterR11,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::r12:
-            case x86_register::r12d:
-            case x86_register::r12w:
-            case x86_register::r12b:
-                return {
-                    .name = WHvX64RegisterR12,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::r13:
-            case x86_register::r13d:
-            case x86_register::r13w:
-            case x86_register::r13b:
-                return {
-                    .name = WHvX64RegisterR13,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::r14:
-            case x86_register::r14d:
-            case x86_register::r14w:
-            case x86_register::r14b:
-                return {
-                    .name = WHvX64RegisterR14,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::r15:
-            case x86_register::r15d:
-            case x86_register::r15w:
-            case x86_register::r15b:
-                return {
-                    .name = WHvX64RegisterR15,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::flags:
-                return {
-                    .name = WHvX64RegisterRflags,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint16_t),
-                };
-            case x86_register::eflags:
-                return {
-                    .name = WHvX64RegisterRflags,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint32_t),
-                };
-            case x86_register::rflags:
-                return {
-                    .name = WHvX64RegisterRflags,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::cs:
-                return {
-                    .name = WHvX64RegisterCs,
-                    .kind = register_kind::segment,
-                    .logical_size = sizeof(uint16_t),
-                };
-            case x86_register::ss:
-                return {
-                    .name = WHvX64RegisterSs,
-                    .kind = register_kind::segment,
-                    .logical_size = sizeof(uint16_t),
-                };
-            case x86_register::ds:
-                return {
-                    .name = WHvX64RegisterDs,
-                    .kind = register_kind::segment,
-                    .logical_size = sizeof(uint16_t),
-                };
-            case x86_register::es:
-                return {
-                    .name = WHvX64RegisterEs,
-                    .kind = register_kind::segment,
-                    .logical_size = sizeof(uint16_t),
-                };
-            case x86_register::fs:
-                return {
-                    .name = WHvX64RegisterFs,
-                    .kind = register_kind::segment,
-                    .logical_size = sizeof(uint16_t),
-                };
-            case x86_register::fs_base:
-                return {
-                    .name = WHvX64RegisterFs,
-                    .kind = register_kind::segment,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::gs:
-                return {
-                    .name = WHvX64RegisterGs,
-                    .kind = register_kind::segment,
-                    .logical_size = sizeof(uint16_t),
-                };
-            case x86_register::gs_base:
-                return {
-                    .name = WHvX64RegisterGs,
-                    .kind = register_kind::segment,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::gdtr:
-                return {
-                    .name = WHvX64RegisterGdtr,
-                    .kind = register_kind::table,
-                    .logical_size = sizeof(WHV_X64_TABLE_REGISTER),
-                };
-            case x86_register::idtr:
-                return {
-                    .name = WHvX64RegisterIdtr,
-                    .kind = register_kind::table,
-                    .logical_size = sizeof(WHV_X64_TABLE_REGISTER),
-                };
-            case x86_register::cr0:
-                return {
-                    .name = WHvX64RegisterCr0,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::cr2:
-                return {
-                    .name = WHvX64RegisterCr2,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::cr3:
-                return {
-                    .name = WHvX64RegisterCr3,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::cr4:
-                return {
-                    .name = WHvX64RegisterCr4,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::dr0:
-                return {
-                    .name = WHvX64RegisterDr0,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::dr1:
-                return {
-                    .name = WHvX64RegisterDr1,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::dr2:
-                return {
-                    .name = WHvX64RegisterDr2,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::dr3:
-                return {
-                    .name = WHvX64RegisterDr3,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::dr6:
-                return {
-                    .name = WHvX64RegisterDr6,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::dr7:
-                return {
-                    .name = WHvX64RegisterDr7,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            case x86_register::fpcw:
-            case x86_register::fpsw:
-            case x86_register::fptag:
-                return {
-                    .name = WHvX64RegisterFpControlStatus,
-                    .kind = register_kind::fp_control,
-                    .logical_size = sizeof(uint16_t),
-                };
-            case x86_register::fip:
-            case x86_register::fcs:
-            case x86_register::fop:
-                return {
-                    .name = WHvX64RegisterFpControlStatus,
-                    .kind = register_kind::fp_last_instruction,
-                    .logical_size = sizeof(uint32_t),
-                };
-            case x86_register::fdp:
-            case x86_register::fds:
-                return {
-                    .name = WHvX64RegisterXmmControlStatus,
-                    .kind = register_kind::fp_last_data,
-                    .logical_size = sizeof(uint32_t),
-                };
-            case x86_register::mxcsr:
-                return {
-                    .name = WHvX64RegisterXmmControlStatus,
-                    .kind = register_kind::xmm_control,
-                    .logical_size = sizeof(uint32_t),
-                };
-            case x86_register::msr:
-                return {
-                    .name = WHvX64RegisterEfer,
-                    .kind = register_kind::reg64,
-                    .logical_size = sizeof(uint64_t),
-                };
-            default:
-                break;
-            }
+            std::array<bool, snapshot_register_names().size()> covered{};
+            size_t count = 0;
+            const auto cover = [&](const auto& slots) {
+                for (const auto slot : slots)
+                {
+                    covered[slot] = true;
+                    ++count;
+                }
+            };
 
-            if (reg >= x86_register::xmm0 && reg <= x86_register::xmm15)
-            {
-                const auto index = static_cast<int>(reg) - static_cast<int>(x86_register::xmm0);
-                return {
-                    .name = static_cast<WHV_REGISTER_NAME>(WHvX64RegisterXmm0 + index),
-                    .kind = register_kind::reg128,
-                    .logical_size = sizeof(WHV_UINT128),
-                };
-            }
+            cover(page_register_slots);
+            cover(thread_debug_register_slots);
+            cover(processor_register_slots);
+            cover(xsave_register_slots);
+            return count == covered.size() && std::ranges::all_of(covered, [](const bool slot) { return slot; });
+        }
 
-            // WHP's AVX register layout does not match the debugger-facing YMM register
-            // layout. Until we translate it explicitly, expose YMM as synthetic zero-filled
-            // state rather than returning malformed data.
-            if (reg >= x86_register::ymm0 && reg <= x86_register::ymm15)
-            {
-                return {
-                    .name = {}, // no WHV_REGISTER_NAME exists for this
-                    .kind = register_kind::zero,
-                    .logical_size = 32,
-                };
-            }
+        static_assert(register_groups_cover_the_saved_state());
 
-            if (reg >= x86_register::st0 && reg <= x86_register::st7)
-            {
-                const auto index = static_cast<int>(reg) - static_cast<int>(x86_register::st0);
-                return {
-                    .name = static_cast<WHV_REGISTER_NAME>(WHvX64RegisterFpMmx0 + index),
-                    .kind = register_kind::fp,
-                    .logical_size = 10,
-                };
-            }
+        constexpr size_t snapshot_register_count = snapshot_register_names().size();
+        using snapshot_register_values = std::array<WHV_REGISTER_VALUE, snapshot_register_count>;
+        using snapshot_register_slots = std::array<size_t, snapshot_register_count>;
 
-            throw std::runtime_error("Unsupported WHP register");
+        // Whole words, so the saved bytes hold no padding.
+        struct saved_execution_hook_step
+        {
+            uint64_t deferred{};
+            uint64_t instruction{};
+            uint64_t page_base{};
+        };
+
+        template <size_t N>
+        std::array<WHV_REGISTER_VALUE, N> copy_from_slots(const snapshot_register_values& values, const std::array<size_t, N>& slots)
+        {
+            std::array<WHV_REGISTER_VALUE, N> group{};
+            std::ranges::transform(slots, group.begin(), [&](const size_t slot) { return values[slot]; });
+            return group;
+        }
+
+        template <size_t N>
+        void copy_to_slots(const std::array<WHV_REGISTER_VALUE, N>& group, const std::array<size_t, N>& slots,
+                           snapshot_register_values& values)
+        {
+            for (size_t i = 0; i < N; ++i)
+            {
+                values[slots[i]] = group[i];
+            }
+        }
+
+        template <size_t N>
+        void track_group_write(std::optional<std::array<WHV_REGISTER_VALUE, N>>& held, const std::array<WHV_REGISTER_NAME, N>& names,
+                               const WHV_REGISTER_NAME name, const WHV_REGISTER_VALUE& value)
+        {
+            const auto entry = std::ranges::find(names, name);
+            if (held && entry != names.end())
+            {
+                (*held)[static_cast<size_t>(entry - names.begin())] = value;
+            }
         }
 
         class whp_x86_64_emulator;
+
+        // The B0-B3 flags of the breakpoints that DR7 enables.
+        uint64_t enabled_breakpoint_hits(const uint64_t dr6, const uint64_t dr7)
+        {
+            uint64_t hits = 0;
+            for (int i = 0; i < debug_address_register_count; ++i)
+            {
+                if (((dr7 >> (i * 2)) & dr7_enable_bits) != 0)
+                {
+                    hits |= dr6 & (1ull << i);
+                }
+            }
+
+            return hits;
+        }
+
+        // An execution hook's step that a stop deferred: the instruction the hook ran for, and the hooked page its fetch
+        // faulted on, the next page for an instruction that runs into the hooked page.
+        struct deferred_execution_hook
+        {
+            uint64_t instruction{};
+            uint64_t page_base{};
+        };
 
         struct pending_mmio_step
         {
             uint64_t page_base{};
             uint64_t original_rflags{};
+            uint64_t dr6{};
             bool had_trap_flag{};
             bool allow_debug_delivery{};
             bool is_write{};
@@ -909,6 +512,8 @@ namespace sogen::whp
         {
             std::optional<uint64_t> page_base{};
             std::optional<uint64_t> patched_breakpoint{};
+            uint64_t rip{}; // the instruction the step runs
+            uint64_t dr6{};
             bool had_trap_flag{};
             bool stop_after_step{};
         };
@@ -934,6 +539,7 @@ namespace sogen::whp
             const memory_interface& memory() const override;
 
             void start(size_t count) override;
+            void end_own_single_step() override;
 
             void stop() override
             {
@@ -949,6 +555,16 @@ namespace sogen::whp
                 WHV_REGISTER_VALUE value{};
                 value.Table.Base = address;
                 value.Table.Limit = static_cast<UINT16>(limit);
+
+                if (this->held_processor_registers_)
+                {
+                    const auto& held = (*this->held_processor_registers_)[processor_gdtr].Table;
+                    if (held.Base == value.Table.Base && held.Limit == value.Table.Limit)
+                    {
+                        return;
+                    }
+                }
+
                 this->set_register(WHvX64RegisterGdtr, value);
             }
 
@@ -1058,7 +674,7 @@ namespace sogen::whp
                 case register_kind::xmm_control:
                     std::memcpy(&current.XmmControlStatus.XmmStatusControl, value,
                                 (std::min)(size, sizeof(current.XmmControlStatus.XmmStatusControl)));
-                    current.XmmControlStatus.XmmStatusControlMask = 0xFFFFFFFF;
+                    current.XmmControlStatus.XmmStatusControlMask = written_mxcsr_mask;
                     break;
                 case register_kind::zero:
                     break;
@@ -1176,16 +792,56 @@ namespace sogen::whp
                 return true;
             }
 
+            // One hypercall for the whole state: an x87 or SSE register on its own costs one.
+            void read_floating_point_state(floating_point_state& state) override
+            {
+                const auto values = this->get_registers(floating_point_register_names());
+                const auto& x87 = values[0].FpControlStatus;
+                state.control_word = x87.FpControl;
+                state.status_word = x87.FpStatus;
+                state.tag_word = x87.FpTag;
+                state.mxcsr = values[1].XmmControlStatus.XmmStatusControl;
+                for (size_t i = 0; i < state.st.size(); ++i)
+                {
+                    std::memcpy(state.st[i].data(), &values[floating_point_first_st + i].Fp.AsUINT128, state.st[i].size());
+                }
+
+                for (size_t i = 0; i < state.xmm.size(); ++i)
+                {
+                    std::memcpy(state.xmm[i].data(), &values[floating_point_first_xmm + i].Reg128, state.xmm[i].size());
+                }
+            }
+
+            // The control registers also hold the last x87 instruction and operand, which stay as they are.
+            void write_floating_point_state(const floating_point_state& state) override
+            {
+                const auto controls = this->get_registers(floating_point_control_names);
+                std::array<WHV_REGISTER_VALUE, floating_point_register_names().size()> values{};
+                values[0] = controls[0];
+                values[0].FpControlStatus.FpControl = state.control_word;
+                values[0].FpControlStatus.FpStatus = state.status_word;
+                values[0].FpControlStatus.FpTag = static_cast<UINT8>(state.tag_word);
+                values[1] = controls[1];
+                values[1].XmmControlStatus.XmmStatusControl = state.mxcsr;
+                values[1].XmmControlStatus.XmmStatusControlMask = written_mxcsr_mask;
+                for (size_t i = 0; i < state.st.size(); ++i)
+                {
+                    std::memcpy(&values[floating_point_first_st + i].Fp.AsUINT128, state.st[i].data(), state.st[i].size());
+                }
+
+                for (size_t i = 0; i < state.xmm.size(); ++i)
+                {
+                    std::memcpy(&values[floating_point_first_xmm + i].Reg128, state.xmm[i].data(), state.xmm[i].size());
+                }
+
+                this->set_registers(floating_point_register_names(), values);
+            }
+
             std::vector<std::byte> save_registers() const override
             {
-                auto names = snapshot_register_names();
-                std::vector<WHV_REGISTER_VALUE> values(names.size());
-                WHP_CHECK_HR(WHvGetVirtualProcessorRegisters(this->partition_, this->vp_index_, names.data(),
-                                                             static_cast<UINT32>(names.size()), values.data()));
-
-                const auto register_bytes = sizeof(WHV_REGISTER_VALUE) * values.size();
-                std::vector<std::byte> bytes(register_bytes + sizeof(UINT32));
-                std::memcpy(bytes.data(), values.data(), register_bytes);
+                snapshot_register_values values{};
+                const auto register_bytes = sizeof(values);
+                std::vector<std::byte> bytes(register_bytes + sizeof(UINT32) + sizeof(saved_execution_hook_step));
 
                 UINT32 xsave_size = 0;
                 if (this->xsave_enabled_)
@@ -1208,38 +864,106 @@ namespace sogen::whp
                         WHP_CHECK_HR(size_hr);
                     }
 
-                    bytes.resize(register_bytes + sizeof(xsave_size) + required_size);
+                    bytes.resize(register_bytes + sizeof(xsave_size) + required_size + sizeof(saved_execution_hook_step));
                     WHP_CHECK_HR(WHvGetVirtualProcessorXsaveState(
                         this->partition_, this->vp_index_, bytes.data() + register_bytes + sizeof(xsave_size), required_size, &xsave_size));
 #pragma warning(pop)
                 }
 
+                // WHP answers from the register page only when a call asks for nothing else, so the page is read on its own.
+                this->read_slots(page_register_slots, values);
+                snapshot_register_slots slots{};
+                auto slots_end = std::ranges::copy(thread_debug_register_slots, slots.begin()).out;
+                if (!this->held_processor_registers_)
+                {
+                    slots_end = std::ranges::copy(processor_register_slots, slots_end).out;
+                }
+                if (xsave_size == 0)
+                {
+                    slots_end = std::ranges::copy(xsave_register_slots, slots_end).out;
+                }
+                this->read_slots({slots.begin(), slots_end}, values);
+
+                if (this->held_processor_registers_)
+                {
+                    copy_to_slots(*this->held_processor_registers_, processor_register_slots, values);
+                }
+                else
+                {
+                    this->held_processor_registers_ = copy_from_slots(values, processor_register_slots);
+                }
+                this->held_thread_debug_registers_ = copy_from_slots(values, thread_debug_register_slots);
+
+                std::memcpy(bytes.data(), values.data(), register_bytes);
                 std::memcpy(bytes.data() + register_bytes, &xsave_size, sizeof(xsave_size));
-                bytes.resize(register_bytes + sizeof(xsave_size) + xsave_size);
+
+                const auto deferred = this->deferred_execution_hook_.value_or(deferred_execution_hook{});
+                const saved_execution_hook_step step{
+                    .deferred = this->deferred_execution_hook_.has_value(),
+                    .instruction = deferred.instruction,
+                    .page_base = deferred.page_base,
+                };
+                const auto step_offset = register_bytes + sizeof(xsave_size) + xsave_size;
+                bytes.resize(step_offset + sizeof(step));
+                std::memcpy(bytes.data() + step_offset, &step, sizeof(step));
                 return bytes;
             }
 
             void restore_registers(const std::vector<std::byte>& register_data) override
             {
-                auto names = snapshot_register_names();
-                const auto register_bytes = sizeof(WHV_REGISTER_VALUE) * names.size();
+                snapshot_register_values values{};
+                const auto register_bytes = sizeof(values);
                 if (register_data.size() < register_bytes + sizeof(UINT32))
                 {
                     throw std::runtime_error("Unexpected WHP register snapshot size");
                 }
 
-                std::vector<WHV_REGISTER_VALUE> values(names.size());
                 std::memcpy(values.data(), register_data.data(), register_bytes);
 
                 UINT32 xsave_size = 0;
                 std::memcpy(&xsave_size, register_data.data() + register_bytes, sizeof(xsave_size));
-                if (register_data.size() != register_bytes + sizeof(xsave_size) + xsave_size || (xsave_size != 0 && !this->xsave_enabled_))
+                const auto step_offset = register_bytes + sizeof(xsave_size) + xsave_size;
+                if (register_data.size() != step_offset + sizeof(saved_execution_hook_step) || (xsave_size != 0 && !this->xsave_enabled_))
                 {
                     throw std::runtime_error("Unexpected WHP register snapshot size");
                 }
 
-                WHP_CHECK_HR(WHvSetVirtualProcessorRegisters(this->partition_, this->vp_index_, names.data(),
-                                                             static_cast<UINT32>(names.size()), values.data()));
+                saved_execution_hook_step step{};
+                std::memcpy(&step, register_data.data() + step_offset, sizeof(step));
+                this->deferred_execution_hook_ =
+                    step.deferred ? std::optional{deferred_execution_hook{.instruction = step.instruction, .page_base = step.page_base}}
+                                  : std::nullopt;
+
+                // The register page goes first, on its own, which keeps the segment registers ahead of CR0 and EFER. The
+                // virtual processor keeps its own processor registers for every thread (its GDTR points at its own GDT), so
+                // saved ones only apply to one that has none yet.
+                this->write_slots(page_register_slots, values);
+                snapshot_register_slots slots{};
+                auto slots_end = slots.begin();
+                if (!this->held_processor_registers_)
+                {
+                    slots_end = std::ranges::copy(processor_register_slots, slots_end).out;
+                }
+                if (!this->held_thread_debug_registers_ ||
+                    !std::ranges::equal(
+                        *this->held_thread_debug_registers_, thread_debug_register_slots,
+                        [&](const WHV_REGISTER_VALUE& held, const size_t slot) { return held.Reg64 == values[slot].Reg64; }))
+                {
+                    slots_end = std::ranges::copy(thread_debug_register_slots, slots_end).out;
+                }
+                if (xsave_size == 0)
+                {
+                    slots_end = std::ranges::copy(xsave_register_slots, slots_end).out;
+                }
+                std::ranges::sort(slots.begin(), slots_end);
+                this->write_slots({slots.begin(), slots_end}, values);
+
+                if (!this->held_processor_registers_)
+                {
+                    this->held_processor_registers_ = copy_from_slots(values, processor_register_slots);
+                }
+                this->held_thread_debug_registers_ = copy_from_slots(values, thread_debug_register_slots);
+
                 if (xsave_size != 0)
                 {
 #pragma warning(push)
@@ -1248,6 +972,41 @@ namespace sogen::whp
                                                                   register_data.data() + register_bytes + sizeof(xsave_size), xsave_size));
 #pragma warning(pop)
                 }
+            }
+
+            void read_slots(const std::span<const size_t> slots, snapshot_register_values& values) const
+            {
+                if (slots.empty())
+                {
+                    return;
+                }
+
+                const auto names = snapshot_register_names();
+                std::array<WHV_REGISTER_NAME, snapshot_register_count> slot_names{};
+                snapshot_register_values slot_values{};
+                std::ranges::transform(slots, slot_names.begin(), [&](const size_t slot) { return names[slot]; });
+                WHP_CHECK_HR(WHvGetVirtualProcessorRegisters(this->partition_, this->vp_index_, slot_names.data(),
+                                                             static_cast<UINT32>(slots.size()), slot_values.data()));
+                for (size_t i = 0; i < slots.size(); ++i)
+                {
+                    values[slots[i]] = slot_values[i];
+                }
+            }
+
+            void write_slots(const std::span<const size_t> slots, const snapshot_register_values& values)
+            {
+                if (slots.empty())
+                {
+                    return;
+                }
+
+                const auto names = snapshot_register_names();
+                std::array<WHV_REGISTER_NAME, snapshot_register_count> slot_names{};
+                snapshot_register_values slot_values{};
+                std::ranges::transform(slots, slot_names.begin(), [&](const size_t slot) { return names[slot]; });
+                std::ranges::transform(slots, slot_values.begin(), [&](const size_t slot) { return values[slot]; });
+                WHP_CHECK_HR(WHvSetVirtualProcessorRegisters(this->partition_, this->vp_index_, slot_names.data(),
+                                                             static_cast<UINT32>(slots.size()), slot_values.data()));
             }
 
             bool has_violation() const override
@@ -1289,6 +1048,7 @@ namespace sogen::whp
             void set_register(const WHV_REGISTER_NAME name, const WHV_REGISTER_VALUE& value)
             {
                 WHP_CHECK_HR(WHvSetVirtualProcessorRegisters(this->partition_, this->vp_index_, &name, 1, &value));
+                this->track_register_write(name, value);
             }
 
             template <size_t N>
@@ -1296,6 +1056,16 @@ namespace sogen::whp
             {
                 WHP_CHECK_HR(WHvSetVirtualProcessorRegisters(this->partition_, this->vp_index_, names.data(),
                                                              static_cast<UINT32>(names.size()), values.data()));
+                for (size_t i = 0; i < N; ++i)
+                {
+                    this->track_register_write(names[i], values[i]);
+                }
+            }
+
+            void track_register_write(const WHV_REGISTER_NAME name, const WHV_REGISTER_VALUE& value)
+            {
+                track_group_write(this->held_processor_registers_, processor_register_names, name, value);
+                track_group_write(this->held_thread_debug_registers_, thread_debug_register_names, name, value);
             }
 
             void advance_rip(const uint64_t amount)
@@ -1329,6 +1099,9 @@ namespace sogen::whp
             virtual_processor_handle vp_;
             bool xsave_enabled_{};
 
+            mutable std::optional<std::array<WHV_REGISTER_VALUE, processor_register_names.size()>> held_processor_registers_{};
+            mutable std::optional<std::array<WHV_REGISTER_VALUE, thread_debug_register_names.size()>> held_thread_debug_registers_{};
+
             std::atomic_bool stop_requested_{false};
             std::atomic_bool run_active_{false};
             std::atomic_bool pending_tlb_flush_{false};
@@ -1348,7 +1121,7 @@ namespace sogen::whp
             std::optional<pending_execution_step> pending_execution_step_{};
             std::optional<pending_mmio_step> pending_mmio_step_{};
             std::optional<uint64_t> deferred_patched_breakpoint_{};
-            std::optional<uint64_t> deferred_execution_page_{};
+            std::optional<deferred_execution_hook> deferred_execution_hook_{};
         };
 
         class whp_x86_64_emulator : public x86_64_emulator
@@ -1427,6 +1200,16 @@ namespace sogen::whp
             bool read_descriptor_table(const int reg, descriptor_table_register& table) override
             {
                 return this->vcpus_[0]->read_descriptor_table(reg, table);
+            }
+
+            void read_floating_point_state(floating_point_state& state) override
+            {
+                this->vcpus_[0]->read_floating_point_state(state);
+            }
+
+            void write_floating_point_state(const floating_point_state& state) override
+            {
+                this->vcpus_[0]->write_floating_point_state(state);
             }
 
             std::vector<std::byte> save_registers() const override
@@ -1543,6 +1326,8 @@ namespace sogen::whp
                 }
 
                 std::unique_lock lock(this->partition_mutex_);
+                // Releases acknowledged since the last unmap may have left whole chunks idle.
+                this->guest_slabs_.trim(this->epoch_acknowledged());
 
                 bool can_batch_map = true;
                 for (size_t offset = 0; offset < size; offset += page_size)
@@ -1559,29 +1344,6 @@ namespace sogen::whp
                 if (can_batch_map)
                 {
                     const bool range_has_hooks = this->range_intersects_execution_hook(address, size);
-                    const auto page_count = size / page_size;
-
-                    std::vector<retired_page> recycled{};
-                    if (!range_has_hooks && to_whp_map_flags(permissions) == recycled_map_flags)
-                    {
-                        while (recycled.size() < page_count)
-                        {
-                            auto retired = this->take_retired_page();
-                            if (!retired)
-                            {
-                                break;
-                            }
-
-                            recycled.push_back(std::move(*retired));
-                        }
-                    }
-
-                    const auto fresh_count = page_count - recycled.size();
-                    std::shared_ptr<uint8_t> backing{};
-                    size_t backing_pages = 0;
-                    size_t backing_pages_used = 0;
-                    size_t fresh_remaining = fresh_count;
-
                     for (size_t offset = 0; offset < size; offset += page_size)
                     {
                         const auto guest_address = address + offset;
@@ -1591,31 +1353,7 @@ namespace sogen::whp
                             page = std::make_unique<mapped_page>();
                         }
 
-                        const auto recycled_index = offset / page_size;
-                        if (recycled_index < recycled.size())
-                        {
-                            auto& reused = recycled[recycled_index];
-                            std::memset(reused.host_page, 0, page_size);
-                            page->owned_page = std::move(reused.backing);
-                            page->host_page = reused.host_page;
-                            this->adopt_guest_physical_page(guest_address, *page, reused.guest_physical_address);
-                            page->map_flags = recycled_map_flags;
-                        }
-                        else
-                        {
-                            if (backing_pages_used == backing_pages)
-                            {
-                                backing_pages = std::min(fresh_remaining, max_pooled_backing_size / page_size);
-                                backing = allocate_backing_memory(backing_pages * page_size);
-                                backing_pages_used = 0;
-                                fresh_remaining -= backing_pages;
-                            }
-
-                            page->owned_page = backing;
-                            page->host_page = backing.get() + (backing_pages_used++ * page_size);
-                            this->assign_guest_physical_page(guest_address, *page, range_has_hooks);
-                        }
-
+                        this->assign_slab_page(guest_address, *page, range_has_hooks);
                         page->permissions = permissions;
                         this->apply_patched_execution_breakpoints(guest_address);
                         this->ensure_virtual_mapping(guest_address);
@@ -1636,20 +1374,33 @@ namespace sogen::whp
 
                     if (page->host_page == nullptr)
                     {
-                        auto backing = allocate_backing_memory(page_size);
-                        page->owned_page = std::move(backing);
-                        page->host_page = page->owned_page.get();
-                        this->assign_guest_physical_page(guest_address, *page);
+                        this->assign_slab_page(guest_address, *page);
                         this->apply_patched_execution_breakpoints(guest_address);
                     }
 
+                    const bool was_writable = this->is_page_table_entry_writable(*page);
                     page->permissions = permissions;
+                    const bool entry_loses_write = was_writable && !this->is_page_table_entry_writable(*page);
+                    if (entry_loses_write)
+                    {
+                        this->ensure_virtual_mapping(guest_address);
+                    }
                     this->remap_page(*page);
-                    this->ensure_virtual_mapping(guest_address);
+                    if (!entry_loses_write)
+                    {
+                        this->ensure_virtual_mapping(guest_address);
+                    }
                 }
             }
 
             bool supports_host_memory_mapping() const override
+            {
+                return true;
+            }
+
+            // try_write_memory copies into the host pages behind the guest pages under partition_mutex_, which every remap
+            // holds as well, while the vCPUs keep running.
+            bool supports_concurrent_memory_writes() const override
             {
                 return true;
             }
@@ -1710,8 +1461,8 @@ namespace sogen::whp
                 // Keep each page's host backing alive until after the unmaps below: erasing the mapped_page drops
                 // its (shared) owned_page, which can free memory the WHP partition still maps by GPA.
                 std::vector<std::shared_ptr<uint8_t>> retired_backings;
+                std::vector<std::pair<uint64_t, bool>> released_slab_pages;
                 bool flushed_virtual_mappings = false;
-                size_t recycled_pages = 0;
                 for (size_t offset = size; offset > 0; offset -= page_size)
                 {
                     const auto guest_address = address + offset - page_size;
@@ -1723,18 +1474,17 @@ namespace sogen::whp
                         continue;
                     }
 
-                    const auto recycle = can_recycle_page(*entry->second);
-                    if (!recycle && entry->second->map_flags != 0)
+                    const auto stays_mapped = keeps_slab_mapping(*entry->second);
+                    if (!stays_mapped && entry->second->map_flags != 0)
                     {
                         unmap_gpas.push_back(entry->second->guest_physical_address);
                     }
 
                     flushed_virtual_mappings = this->clear_virtual_mapping(guest_address) || flushed_virtual_mappings;
                     this->mark_patched_execution_breakpoints_unmapped(guest_address);
-                    if (recycle)
+                    if (entry->second->slab_backed)
                     {
-                        this->retire_guest_physical_page(*entry->second);
-                        ++recycled_pages;
+                        released_slab_pages.emplace_back(entry->second->guest_physical_address, stays_mapped);
                     }
                     else
                     {
@@ -1743,21 +1493,6 @@ namespace sogen::whp
                     }
 
                     this->mapped_pages_.erase(entry);
-                }
-
-                const auto epoch = flushed_virtual_mappings ? this->flush_virtual_address_mappings() : this->tlb_epoch_;
-                for (auto it = this->retired_pages_.end() - static_cast<std::ptrdiff_t>(recycled_pages); it != this->retired_pages_.end();
-                     ++it)
-                {
-                    it->epoch = epoch;
-                }
-
-                while (this->retired_pages_.size() > max_retired_pages || this->retired_bytes_ > max_retired_bytes)
-                {
-                    auto oldest = this->pop_retired_page();
-                    unmap_gpas.push_back(oldest.guest_physical_address);
-                    this->free_guest_gpa_indices_.insert(this->guest_physical_page_index(oldest.guest_physical_address));
-                    retired_backings.push_back(std::move(oldest.backing));
                 }
 
                 std::ranges::sort(unmap_gpas);
@@ -1772,6 +1507,13 @@ namespace sogen::whp
                     WHP_CHECK_HR(WHvUnmapGpaRange(this->partition_, unmap_gpas[i], (j - i + 1) * page_size));
                     i = j + 1;
                 }
+
+                const auto epoch = flushed_virtual_mappings ? this->flush_virtual_address_mappings() : this->tlb_epoch_;
+                for (const auto& [guest_physical_address, stays_mapped] : released_slab_pages)
+                {
+                    this->guest_slabs_.release(guest_physical_address, stays_mapped, epoch);
+                }
+                this->guest_slabs_.trim(this->epoch_acknowledged());
 
                 const auto mmio = this->mmio_regions_.find(address);
                 if (mmio != this->mmio_regions_.end() && mmio->second.size == size)
@@ -1831,6 +1573,8 @@ namespace sogen::whp
                 }
 
                 std::unique_lock lock(this->partition_mutex_);
+                bool write_taken_away = false;
+                std::vector<uint64_t> entries_gaining_write{};
 
                 for (size_t offset = 0; offset < size; offset += page_size)
                 {
@@ -1841,19 +1585,54 @@ namespace sogen::whp
                         continue;
                     }
 
-                    entry->second->permissions = permissions;
+                    auto& page = *entry->second;
+                    const bool was_writable = this->is_page_table_entry_writable(page);
+                    const bool had_write = (page.permissions & memory_permission::write) != memory_permission::none;
+                    page.permissions = permissions;
+                    if (page.host_page == nullptr || was_writable == this->is_page_table_entry_writable(page))
+                    {
+                        continue;
+                    }
+
+                    if (was_writable)
+                    {
+                        this->ensure_virtual_mapping(guest_address);
+                        write_taken_away |= had_write;
+                    }
+                    else
+                    {
+                        entries_gaining_write.push_back(guest_address);
+                    }
                 }
 
                 this->remap_pages(address, size);
+                for (const auto guest_address : entries_gaining_write)
+                {
+                    this->ensure_virtual_mapping(guest_address);
+                }
+
+                if (write_taken_away)
+                {
+                    const auto epoch = this->flush_virtual_address_mappings();
+                    lock.unlock();
+                    this->wait_for_tlb_epoch(epoch);
+                }
             }
 
             emulator_hook* hook_instruction(const int instruction_type, instruction_hook_callback callback) override
             {
                 std::unique_lock lock(this->partition_mutex_);
 
+                // The exits change first, so a change that throws leaves no hook behind.
+                const auto type = static_cast<x86_hookable_instructions>(instruction_type);
+                if (type == x86_hookable_instructions::rdtsc || type == x86_hookable_instructions::rdtscp)
+                {
+                    this->update_rdtsc_exit(true);
+                }
+
                 auto* hook = this->make_hook();
                 auto& entry = this->instruction_hooks_[hook];
-                entry.type = static_cast<x86_hookable_instructions>(instruction_type);
+                entry.type = type;
                 entry.callback = std::move(callback);
 
                 if (entry.type == x86_hookable_instructions::syscall)
@@ -1861,7 +1640,6 @@ namespace sogen::whp
                     this->syscall_hook_ = &entry;
                 }
 
-                this->update_rdtsc_exit();
                 return hook;
             }
 
@@ -2101,11 +1879,11 @@ namespace sogen::whp
                 bool applied{};
             };
 
-            partition_handle partition_{};
             WHV_EXTENDED_VM_EXITS supported_exits_{};
             WHV_EXTENDED_VM_EXITS enabled_exits_{};
             // Whether RDTSC/RDTSCP exits can follow the hooks after setup; see update_rdtsc_exit().
             bool rdtsc_exit_switchable_ = false;
+            std::atomic_bool exits_changing_{false};
             WHV_PROCESSOR_XSAVE_FEATURES supported_xsave_features_{};
             bool has_supported_xsave_features_ = false;
 
@@ -2117,11 +1895,9 @@ namespace sogen::whp
             mutable std::shared_mutex partition_mutex_{};
 
             std::unordered_map<uint64_t, std::unique_ptr<mapped_page>> mapped_pages_{};
-            std::unordered_map<uint64_t, std::shared_ptr<uint8_t>> internal_pages_{};
             std::vector<uint64_t> guest_pages_by_gpa_{};
-            std::deque<retired_page> retired_pages_{};
-            std::unordered_map<const uint8_t*, size_t> retired_backing_pages_{};
-            size_t retired_bytes_ = 0;
+            guest_page_slabs guest_slabs_{guest_page_slab_base, internal_page_table_base, this->slab_mapper(), idle_guest_memory_budget};
+            guest_page_slabs internal_slabs_{internal_page_table_base, internal_page_table_limit, this->slab_mapper(), never_trim};
             advise_gpa_range_function advise_gpa_range_{};
             uint64_t tlb_epoch_ = 0;
             // Ordered free list of guest-physical page indices. Allocating the *lowest* free index (rather
@@ -2132,7 +1908,6 @@ namespace sogen::whp
             std::set<size_t> free_guest_gpa_indices_{};
             std::unordered_map<uint64_t, uint64_t*> page_table_views_{};
             uint64_t pml4_gpa_ = 0;
-            uint64_t next_internal_gpa_ = internal_page_table_base;
             uint64_t syscall_hook_page_ = 0;
             size_t next_hook_id_ = 1;
 
@@ -2153,6 +1928,9 @@ namespace sogen::whp
             instruction_hook_entry* syscall_hook_ = nullptr;
             memory_execution_hook_mode memory_execution_hook_mode_ = memory_execution_hook_mode::automatic;
 
+            // Declared after every container that owns host memory the partition maps, so the partition and its
+            // mappings are gone before that memory is released, also when the constructor unwinds.
+            partition_handle partition_{};
             std::vector<std::unique_ptr<whp_vcpu>> vcpus_{};
 
             void ensure_platform_support()
@@ -2221,16 +1999,17 @@ namespace sogen::whp
                 }
             }
 
-            void update_rdtsc_exit()
+            void update_rdtsc_exit(const bool adding_rdtsc_hook = false)
             {
                 if (!this->rdtsc_exit_switchable_)
                 {
                     return;
                 }
 
-                const bool wanted = std::ranges::any_of(this->instruction_hooks_, [](const auto& hook) {
-                    return hook.second.type == x86_hookable_instructions::rdtsc || hook.second.type == x86_hookable_instructions::rdtscp;
-                });
+                const bool wanted = adding_rdtsc_hook || std::ranges::any_of(this->instruction_hooks_, [](const auto& hook) {
+                                        return hook.second.type == x86_hookable_instructions::rdtsc ||
+                                               hook.second.type == x86_hookable_instructions::rdtscp;
+                                    });
                 if (wanted == (this->enabled_exits_.X64RdtscExit != 0))
                 {
                     return;
@@ -2238,8 +2017,35 @@ namespace sogen::whp
 
                 auto exits = this->enabled_exits_;
                 exits.X64RdtscExit = wanted ? 1 : 0;
+
+                // WHvSetPartitionProperty(ExtendedVmExits) fails with WHV_E_INVALID_VP_STATE while a vCPU runs the guest, and so
+                // does a run that starts while the exits change.
+                this->exits_changing_ = true;
+                const auto exits_changed = utils::finally([this] { this->exits_changing_ = false; });
+                this->wait_until_no_vcpu_runs_the_guest();
                 WHP_CHECK_HR(WHvSetPartitionProperty(this->partition_, WHvPartitionPropertyCodeExtendedVmExits, &exits, sizeof(exits)));
                 this->enabled_exits_ = exits;
+            }
+
+            // Assumes partition_mutex_ is held exclusively and exits_changing_ is set.
+            void wait_until_no_vcpu_runs_the_guest()
+            {
+                auto cancel_at = std::chrono::steady_clock::time_point{};
+                while (std::ranges::any_of(this->vcpus_, [](const auto& vcpu) { return vcpu->run_active_.load(); }))
+                {
+                    if (std::chrono::steady_clock::now() >= cancel_at)
+                    {
+                        for (const auto& vcpu : this->vcpus_)
+                        {
+                            if (vcpu->run_active_)
+                            {
+                                (void)WHvCancelRunVirtualProcessor(this->partition_, vcpu->vp_index_, 0);
+                            }
+                        }
+                        cancel_at = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                    }
+                    YieldProcessor();
+                }
             }
 
             void initialize_virtual_processor_state(whp_vcpu& vcpu)
@@ -2295,23 +2101,26 @@ namespace sogen::whp
                     values.push_back(xcr0);
                 }
 
+                // Windows keeps the processor number in IA32_TSC_AUX, which RDTSCP and RDPID hand to user mode.
+                names.push_back(WHvX64RegisterTscAux);
+                WHV_REGISTER_VALUE tsc_aux{};
+                tsc_aux.Reg64 = vcpu.vp_index_;
+                values.push_back(tsc_aux);
+
                 WHP_CHECK_HR(WHvSetVirtualProcessorRegisters(this->partition_, vcpu.vp_index_, names.data(),
                                                              static_cast<UINT32>(names.size()), values.data()));
+                vcpu.held_processor_registers_.reset();
             }
 
             void initialize_syscall_intercept_page()
             {
-                auto backing = allocate_backing_memory(page_size);
-                auto* code = backing.get();
-                code[0] = 0xF4;
-
-                const auto page_gpa = this->next_internal_gpa_;
-                this->next_internal_gpa_ += page_size;
+                const auto internal_page = this->internal_slabs_.allocate(this->epoch_acknowledged());
+                internal_page.host[0] = 0xF4;
 
                 auto page = std::make_unique<mapped_page>();
-                page->owned_page = std::move(backing);
-                page->host_page = code;
-                page->guest_physical_address = page_gpa;
+                page->host_page = internal_page.host;
+                page->guest_physical_address = internal_page.guest_physical_address;
+                page->map_flags = recycled_map_flags;
                 page->guest_page_base = syscall_hook_virtual_address;
                 page->permissions = memory_permission::read_exec;
                 page->user_accessible = false;
@@ -2322,7 +2131,8 @@ namespace sogen::whp
                 this->ensure_virtual_mapping(this->syscall_hook_page_);
             }
 
-            // Hot path: reads only registers and the setup-frozen syscall hook, so it takes no lock.
+            // Hot path: reads only registers and the setup-frozen syscall hook, so it takes no lock unless a step of the
+            // backend's own is pending.
             bool handle_syscall_halt(whp_vcpu& vcpu)
             {
                 if (!this->syscall_hook_)
@@ -2338,7 +2148,14 @@ namespace sogen::whp
 
                 const auto post_syscall_rcx = entry_values[1].Reg64;
                 const auto post_syscall_r10 = entry_values[2].Reg64;
-                const auto saved_rflags = entry_values[3].Reg64;
+                auto saved_rflags = entry_values[3].Reg64;
+                if (vcpu.pending_execution_step_ && !vcpu.pending_execution_step_->had_trap_flag)
+                {
+                    // SYSCALL saved the guest's flags in R11 with the trap flag of the backend's own step.
+                    saved_rflags &= ~trap_flag_bit;
+                    entry_values[3].Reg64 = saved_rflags;
+                    vcpu.set_register(WHvX64RegisterR11, entry_values[3]);
+                }
 
                 const auto pre_syscall_rip = post_syscall_rcx - syscall_instruction_size;
 
@@ -2355,6 +2172,7 @@ namespace sogen::whp
                     entry_values[0], entry_values[1], entry_values[4], entry_values[5], entry_values[6],
                 };
                 vcpu.set_registers(pre_hook_names, pre_hook_values);
+                this->end_step_of_performed_instruction(vcpu, pre_syscall_rip);
 
                 const auto continuation = this->syscall_hook_->callback(vcpu, 0);
 
@@ -2397,18 +2215,9 @@ namespace sogen::whp
             // Assumes partition_mutex_ is held exclusively (or single-threaded construction).
             uint64_t allocate_internal_page()
             {
-                auto backing = allocate_backing_memory(page_size);
-                auto* raw_page = backing.get();
-
-                const auto page_gpa = this->next_internal_gpa_;
-                this->next_internal_gpa_ += page_size;
-
-                WHP_CHECK_HR(WHvMapGpaRange(this->partition_, raw_page, page_gpa, page_size,
-                                            static_cast<WHV_MAP_GPA_RANGE_FLAGS>(WHvMapGpaRangeFlagRead | WHvMapGpaRangeFlagWrite)));
-                this->internal_pages_[page_gpa] = std::move(backing);
-                this->page_table_views_[page_gpa] = reinterpret_cast<uint64_t*>(raw_page);
-
-                return page_gpa;
+                const auto internal_page = this->internal_slabs_.allocate(this->epoch_acknowledged());
+                this->page_table_views_[internal_page.guest_physical_address] = reinterpret_cast<uint64_t*>(internal_page.host);
+                return internal_page.guest_physical_address;
             }
 
             // Assumes partition_mutex_ is held exclusively.
@@ -2429,7 +2238,7 @@ namespace sogen::whp
                 {
                     page_index = this->guest_pages_by_gpa_.size();
                     const auto page_gpa = guest_physical_memory_base + (static_cast<uint64_t>(page_index) * page_size);
-                    if (page_gpa >= internal_page_table_base)
+                    if (page_gpa >= guest_page_slab_base)
                     {
                         throw std::runtime_error("WHP guest physical address space exhausted");
                     }
@@ -2452,6 +2261,15 @@ namespace sogen::whp
                 });
             }
 
+            size_t count_execution_hooks(const uint64_t page_base) const
+            {
+                return static_cast<size_t>(std::ranges::count_if(this->memory_execution_hooks_, [&](const auto& entry) {
+                    const auto& hook = entry.second;
+                    return hook.address && !hook.patched_breakpoint && hook.size != 0 &&
+                           regions_with_length_intersect(*hook.address, hook.size, page_base, page_size);
+                }));
+            }
+
             // Assumes partition_mutex_ is held exclusively. maybe_has_execution_hooks lets a batch caller
             // that has already ruled out any overlap for the whole range skip the (linear) per-page scan.
             void assign_guest_physical_page(const uint64_t guest_address, mapped_page& page, const bool maybe_has_execution_hooks = true)
@@ -2463,98 +2281,52 @@ namespace sogen::whp
 
                 page.guest_page_base = align_down_to_page(guest_address);
                 page.guest_physical_address = this->allocate_guest_physical_page();
-                page.page_execution_hook_count =
-                    maybe_has_execution_hooks
-                        ? std::ranges::count_if(this->memory_execution_hooks_,
-                                                [&](const auto& entry) {
-                                                    const auto& hook = entry.second;
-                                                    return hook.address && !hook.patched_breakpoint && hook.size != 0 &&
-                                                           regions_with_length_intersect(*hook.address, hook.size, page.guest_page_base,
-                                                                                         page_size);
-                                                })
-                        : 0;
+                page.page_execution_hook_count = maybe_has_execution_hooks ? this->count_execution_hooks(page.guest_page_base) : 0;
                 this->guest_pages_by_gpa_[this->guest_physical_page_index(page.guest_physical_address)] = page.guest_page_base;
             }
 
             // Assumes partition_mutex_ is held exclusively.
-            void adopt_guest_physical_page(const uint64_t guest_address, mapped_page& page, const uint64_t guest_physical_address)
+            void assign_slab_page(const uint64_t guest_address, mapped_page& page, const bool maybe_has_execution_hooks = true)
             {
                 if (page.guest_physical_address != unmapped_guest_page)
                 {
                     throw std::runtime_error("WHP guest physical page already assigned");
                 }
 
+                const auto slab_page = this->guest_slabs_.allocate(this->epoch_acknowledged());
+                page.slab_backed = true;
+                page.host_page = slab_page.host;
+                page.guest_physical_address = slab_page.guest_physical_address;
+                page.map_flags = slab_page.mapped_read_write ? recycled_map_flags : 0;
                 page.guest_page_base = align_down_to_page(guest_address);
-                page.guest_physical_address = guest_physical_address;
-                page.page_execution_hook_count = 0;
-                this->guest_pages_by_gpa_[this->guest_physical_page_index(guest_physical_address)] = page.guest_page_base;
+                page.page_execution_hook_count = maybe_has_execution_hooks ? this->count_execution_hooks(page.guest_page_base) : 0;
+                this->guest_slabs_.guest_page(page.guest_physical_address) = page.guest_page_base;
             }
 
-            // Only plain read/write pages that this backend backs itself keep their EPT mapping and host memory
-            // alive for reuse: re-populating a mapping costs a hypervisor fault per page on first touch.
-            static bool can_recycle_page(const mapped_page& page)
+            // Only plain read/write pages without execution hooks stay mapped while free; re-populating a mapping costs
+            // a hypervisor fault per page on first touch.
+            static bool keeps_slab_mapping(const mapped_page& page)
             {
-                return page.map_flags == recycled_map_flags && page.owned_page && page.host_page != nullptr &&
-                       page.page_execution_hook_count == 0 && page.guest_physical_address >= guest_physical_memory_base &&
-                       page.guest_physical_address < internal_page_table_base && backing_size(page.owned_page) <= max_pooled_backing_size;
+                return page.slab_backed && page.map_flags == recycled_map_flags && page.page_execution_hook_count == 0;
             }
 
-            static size_t backing_size(const std::shared_ptr<uint8_t>& backing)
+            guest_page_slabs::epoch_acknowledged epoch_acknowledged() const
             {
-                const auto* const deleter = std::get_deleter<mapped_page::virtual_free_deleter>(backing);
-                return deleter ? deleter->size : 0;
+                return [this](const uint64_t epoch) { return this->is_tlb_epoch_acknowledged(epoch); };
             }
 
-            // Retired pages keep their whole backing allocation alive, so the pool is bounded by the distinct
-            // backing bytes it holds and only admits pages of small backings.
-            // Assumes partition_mutex_ is held exclusively. The caller stamps the retired page's TLB epoch.
-            void retire_guest_physical_page(mapped_page& page)
+            guest_page_slabs::mapper slab_mapper()
             {
-                const auto page_index = this->guest_physical_page_index(page.guest_physical_address);
-                if (this->guest_pages_by_gpa_[page_index] == unmapped_guest_page)
-                {
-                    throw std::runtime_error("WHP guest physical page double release");
-                }
-
-                this->guest_pages_by_gpa_[page_index] = unmapped_guest_page;
-                if (this->retired_backing_pages_[page.owned_page.get()]++ == 0)
-                {
-                    this->retired_bytes_ += backing_size(page.owned_page);
-                }
-
-                this->retired_pages_.push_back(retired_page{
-                    .guest_physical_address = page.guest_physical_address,
-                    .host_page = page.host_page,
-                    .backing = std::move(page.owned_page),
-                });
-            }
-
-            // Assumes partition_mutex_ is held exclusively. A retired page may only be handed out again once every
-            // vCPU has dropped its cached translations of the old guest address.
-            std::optional<retired_page> take_retired_page()
-            {
-                if (this->retired_pages_.empty() || !this->is_tlb_epoch_acknowledged(this->retired_pages_.front().epoch))
-                {
-                    return std::nullopt;
-                }
-
-                return this->pop_retired_page();
-            }
-
-            // Assumes partition_mutex_ is held exclusively and the pool is not empty.
-            retired_page pop_retired_page()
-            {
-                auto page = std::move(this->retired_pages_.front());
-                this->retired_pages_.pop_front();
-
-                const auto entry = this->retired_backing_pages_.find(page.backing.get());
-                if (--entry->second == 0)
-                {
-                    this->retired_bytes_ -= backing_size(page.backing);
-                    this->retired_backing_pages_.erase(entry);
-                }
-
-                return page;
+                return guest_page_slabs::mapper{
+                    .map_read_write =
+                        [this](const uint64_t guest_physical_address, void* host, const size_t size) {
+                            WHP_CHECK_HR(WHvMapGpaRange(this->partition_, host, guest_physical_address, size,
+                                                        static_cast<WHV_MAP_GPA_RANGE_FLAGS>(recycled_map_flags)));
+                            this->populate_guest_range(guest_physical_address, size, recycled_map_flags);
+                        },
+                    .unmap = [this](const uint64_t guest_physical_address,
+                                    const size_t size) { WHP_CHECK_HR(WHvUnmapGpaRange(this->partition_, guest_physical_address, size)); },
+                };
             }
 
             // Assumes partition_mutex_ is held exclusively.
@@ -2565,7 +2337,7 @@ namespace sogen::whp
                     throw std::runtime_error("WHP guest physical page released before assignment");
                 }
 
-                if (guest_physical_address < guest_physical_memory_base || guest_physical_address >= internal_page_table_base)
+                if (guest_physical_address < guest_physical_memory_base || guest_physical_address >= guest_page_slab_base)
                 {
                     return;
                 }
@@ -2583,6 +2355,13 @@ namespace sogen::whp
             // Assumes partition_mutex_ is held (shared is sufficient).
             std::optional<uint64_t> translate_guest_physical_address(const uint64_t guest_physical_address) const
             {
+                if (this->guest_slabs_.contains(guest_physical_address))
+                {
+                    const auto page_base = align_down_to_page(guest_physical_address);
+                    const auto guest_page = this->guest_slabs_.guest_page_of(page_base);
+                    return guest_page ? std::optional(*guest_page + (guest_physical_address - page_base)) : std::nullopt;
+                }
+
                 if (guest_physical_address < guest_physical_memory_base)
                 {
                     return std::nullopt;
@@ -2636,10 +2415,29 @@ namespace sogen::whp
                 return false;
             }
 
+            // Assumes partition_mutex_ is held. An MMIO page's writes must still exit.
+            bool page_table_holds_write(const mapped_page& page) const
+            {
+                return page.user_accessible && (page.permissions & memory_permission::read) != memory_permission::none &&
+                       this->find_mmio_region(page.guest_page_base) == nullptr;
+            }
+
+            // Assumes partition_mutex_ is held. Where a permission change flips it, the entry has to lose write before the
+            // page's mapping can give access, and gain it only after the mapping took access away; otherwise the two together
+            // allow a write that neither the old nor the new permissions allow.
+            bool is_page_table_entry_writable(const mapped_page& page) const
+            {
+                return (page.permissions & memory_permission::write) != memory_permission::none || !this->page_table_holds_write(page);
+            }
+
             // Assumes partition_mutex_ is held.
             memory_permission effective_page_permissions(const mapped_page& page) const
             {
                 auto permissions = page.permissions;
+                if (this->page_table_holds_write(page))
+                {
+                    permissions |= memory_permission::write;
+                }
                 if (page.page_execution_hook_count != 0 && !this->is_page_being_stepped(page.guest_page_base))
                 {
                     permissions &= ~memory_permission::exec;
@@ -3010,7 +2808,9 @@ namespace sogen::whp
                     auto rflags = vcpu.get_register(WHvX64RegisterRflags);
                     pending_execution_step state{};
                     state.page_base = page_base;
+                    state.rip = vcpu.read_instruction_pointer();
                     state.had_trap_flag = (rflags.Reg64 & trap_flag_bit) != 0;
+                    state.dr6 = save_debug_status(vcpu, state.had_trap_flag);
                     state.stop_after_step = stop_after_step;
 
                     rflags.Reg64 |= trap_flag_bit;
@@ -3078,7 +2878,81 @@ namespace sogen::whp
                     vcpu.stop_requested_ = true;
                 }
 
-                return !state->had_trap_flag;
+                return !state->had_trap_flag && !restore_debug_status(vcpu, state->dr6);
+            }
+
+            // Before a step: keeps DR6 for restore_debug_status. A step of sogen's own also clears B0-B3, which only some
+            // debug exceptions clear, so that B0-B3 after it are the breakpoints the stepped instruction met: a flag the
+            // guest left there (a CONTEXT with Dr6 = B0 given to NtContinue) is no hit of the step. A step the guest's own
+            // trap flag asked for leaves DR6 to the processor.
+            static uint64_t save_debug_status(whp_vcpu& vcpu, const bool guest_steps)
+            {
+                auto dr6 = vcpu.get_register(WHvX64RegisterDr6);
+                const auto saved = dr6.Reg64;
+                if (!guest_steps && (saved & dr6_breakpoint_hits) != 0)
+                {
+                    dr6.Reg64 = saved & ~dr6_breakpoint_hits;
+                    vcpu.set_register(WHvX64RegisterDr6, dr6);
+                }
+
+                return saved;
+            }
+
+            // A step of sogen's own makes the processor set DR6.BS for a debug exception the guest never sees, so DR6
+            // goes back to what it held. The stepped instruction can still meet a breakpoint the guest enabled: that
+            // exception reaches the guest, with the B0-B3 flags of its breakpoints. Returns whether it does.
+            static bool restore_debug_status(whp_vcpu& vcpu, const uint64_t saved_dr6)
+            {
+                auto dr6 = vcpu.get_register(WHvX64RegisterDr6);
+
+                // DR7 decides only which B0-B3 flags count, so it is read only when the step set one.
+                const auto hits = (dr6.Reg64 & dr6_breakpoint_hits) == 0
+                                      ? uint64_t{0}
+                                      : enabled_breakpoint_hits(dr6.Reg64, vcpu.get_register(WHvX64RegisterDr7).Reg64);
+                dr6.Reg64 = hits != 0 ? (saved_dr6 & ~dr6_breakpoint_hits) | hits : saved_dr6;
+                vcpu.set_register(WHvX64RegisterDr6, dr6);
+                return hits != 0;
+            }
+
+            // An instruction at rip that the hypervisor or the emulator performed itself (an RDTSC, RDTSCP or CPUID exit, a
+            // software interrupt, an invalid opcode a hook skipped, a syscall): the processor raises no single-step trap for
+            // it, so a step of sogen's own over it ends here, as its #DB would end it. The caller does not hold
+            // partition_mutex_.
+            void end_step_of_performed_instruction(whp_vcpu& vcpu, const uint64_t rip)
+            {
+                if (!vcpu.pending_execution_step_ || vcpu.pending_execution_step_->rip != rip)
+                {
+                    return;
+                }
+
+                std::unique_lock lock(this->partition_mutex_);
+                (void)this->complete_execution_step(vcpu);
+            }
+
+            // An exception the instruction under a step of sogen's own raises (guest_cpu::end_own_single_step): the step ends
+            // before the exception is dispatched, so the context the guest's handlers get holds the guest's own trap flag and
+            // debug status, and a step an execution hook arms where the exception goes is the only one. A run of one
+            // instruction stops there, at the dispatcher. The caller does not hold partition_mutex_.
+            void end_vcpu_own_single_step(whp_vcpu& vcpu)
+            {
+                std::unique_lock lock(this->partition_mutex_);
+                (void)this->complete_execution_step(vcpu);
+            }
+
+            // A trap flag that was set when an instruction began raises the single-step trap once it completes, with DR6.BS
+            // set, before the next instruction (Intel SDM Vol. 3, 20.3.1.4). The exits in which the hypervisor hands CPUID
+            // and RDTSC over leave no such trap pending (28.1, 30.3.4), so the backend raises it.
+            void raise_single_step_trap(whp_vcpu& vcpu)
+            {
+                constexpr uint64_t dr6_single_step = 1ull << 14; // DR6.BS
+                auto dr6 = vcpu.get_register(WHvX64RegisterDr6);
+                dr6.Reg64 |= dr6_single_step;
+                vcpu.set_register(WHvX64RegisterDr6, dr6);
+
+                if (const auto hook = this->copy_first_interrupt_hook())
+                {
+                    hook(vcpu, WHvX64ExceptionTypeDebugTrapOrFault);
+                }
             }
 
             // Assumes partition_mutex_ is held.
@@ -3180,6 +3054,7 @@ namespace sogen::whp
                 state.page_base = page_base;
                 state.original_rflags = original_rflags;
                 state.had_trap_flag = (original_rflags & 0x100) != 0;
+                state.dr6 = save_debug_status(vcpu, state.had_trap_flag);
                 state.allow_debug_delivery = state.had_trap_flag;
                 state.is_write = is_write;
 
@@ -3286,7 +3161,7 @@ namespace sogen::whp
 
                 vcpu.set_register(WHvX64RegisterRflags, rflags);
 
-                return !state.allow_debug_delivery;
+                return !state.allow_debug_delivery && !restore_debug_status(vcpu, state.dr6);
             }
 
             uint64_t* get_page_table_entries(const uint64_t page_gpa)
@@ -3329,9 +3204,14 @@ namespace sogen::whp
                 const auto pd_gpa = this->ensure_child_table(pdpt_gpa, pdpt_index);
                 const auto pt_gpa = this->ensure_child_table(pd_gpa, pd_index);
 
+                const auto& page = *mapped_page->second;
                 auto* const pt_entries = this->get_page_table_entries(pt_gpa);
-                auto entry = mapped_page->second->guest_physical_address | page_table_entry_present | page_table_entry_writable;
-                if (mapped_page->second->user_accessible)
+                auto entry = page.guest_physical_address | page_table_entry_present;
+                if (this->is_page_table_entry_writable(page))
+                {
+                    entry |= page_table_entry_writable;
+                }
+                if (page.user_accessible)
                 {
                     entry |= page_table_entry_user;
                 }
@@ -3377,7 +3257,11 @@ namespace sogen::whp
                     if (!guard_tripped && backed && permitted)
                     {
                         this->ensure_virtual_mapping(page_base);
-                        this->remap_page(*it->second);
+                        const auto needed_flags = to_whp_map_flags(operation);
+                        if ((it->second->map_flags & needed_flags) != needed_flags)
+                        {
+                            this->remap_page(*it->second);
+                        }
                         repaired = true;
                     }
                 }
@@ -3466,12 +3350,21 @@ namespace sogen::whp
                 return epoch;
             }
 
-            // Assumes partition_mutex_ is held. A vCPU that is not executing guest code applies the pending
-            // flush before it can enter the guest again, so only running vCPUs have to acknowledge.
+            // A vCPU that is not executing guest code applies the pending flush before it can enter the guest again, so only
+            // running vCPUs have to acknowledge.
             bool is_tlb_epoch_acknowledged(const uint64_t epoch) const
             {
                 return std::ranges::all_of(this->vcpus_,
                                            [&](const auto& vcpu) { return !vcpu->run_active_ || vcpu->acked_tlb_epoch_ >= epoch; });
+            }
+
+            // Assumes partition_mutex_ is not held: a cancelled vCPU's exit may need it.
+            void wait_for_tlb_epoch(const uint64_t epoch) const
+            {
+                while (!this->is_tlb_epoch_acknowledged(epoch))
+                {
+                    YieldProcessor();
+                }
             }
 
             // Assumes partition_mutex_ is held (shared is sufficient for reads, exclusive for writes
@@ -3636,6 +3529,7 @@ namespace sogen::whp
                 }
 
                 vcpu.stop_requested_ = false;
+                const auto end_pending_step = utils::finally([&] { this->end_own_step_left_pending(vcpu); });
 
                 {
                     std::unique_lock lock(this->partition_mutex_);
@@ -3659,15 +3553,23 @@ namespace sogen::whp
                         }
                     }
 
-                    if (!armed_single_step && vcpu.deferred_execution_page_)
+                    // The step an execution hook deferred (handle_execution_hook) is armed only for a run that starts at the
+                    // instruction the hook ran for. A run that starts at another instruction drops it, as a deferred patched
+                    // breakpoint is dropped, and the hook runs again when a thread gets there. Armed for such a run, the step
+                    // stood on a page its instruction never fetched from, and that thread's next execution hook threw "Nested WHP
+                    // execution single-step state is not supported".
+                    if (!armed_single_step && vcpu.deferred_execution_hook_)
                     {
-                        if (!this->arm_execution_single_step(vcpu, *vcpu.deferred_execution_page_, count == 1))
+                        const auto deferred = *std::exchange(vcpu.deferred_execution_hook_, std::nullopt);
+                        if (vcpu.read_instruction_pointer() == deferred.instruction)
                         {
-                            throw std::runtime_error("Nested WHP execution single-step state is not supported");
-                        }
+                            if (!this->arm_execution_single_step(vcpu, deferred.page_base, count == 1))
+                            {
+                                throw std::runtime_error("Nested WHP execution single-step state is not supported");
+                            }
 
-                        vcpu.deferred_execution_page_.reset();
-                        armed_single_step = true;
+                            armed_single_step = true;
+                        }
                     }
 
                     if (!armed_single_step && count == 1 && !this->arm_execution_single_step(vcpu, std::nullopt, true))
@@ -3676,7 +3578,10 @@ namespace sogen::whp
                     }
                 }
 
-                while (!vcpu.stop_requested_)
+                // A stop ends the run, but not between a step of the backend's own and its instruction: the instruction's hooks
+                // already ran, so it runs now, once, and the stop takes effect right after it. Ended there, the run left the
+                // step on the vCPU for the next thread run there (end_own_step_left_pending).
+                while (!vcpu.stop_requested_ || this->own_step_waits(vcpu))
                 {
                     if (vcpu.pending_tlb_flush_.exchange(false))
                     {
@@ -3689,13 +3594,19 @@ namespace sogen::whp
 
                     this->expire_mmio_read_grace_pages(vcpu);
                     WHV_RUN_VP_EXIT_CONTEXT exit_context{};
+                    // stop(), flush_virtual_address_mappings and an exits change set their flag, then cancel a vCPU
+                    // they see running; a vCPU that set run_active_ after they looked finds the flag here and leaves
+                    // before the run.
                     vcpu.run_active_ = true;
-                    if (vcpu.pending_tlb_flush_.load())
+                    if (vcpu.pending_tlb_flush_.load() || this->exits_changing_.load() ||
+                        (vcpu.stop_requested_ && !this->own_step_waits(vcpu)))
                     {
                         vcpu.run_active_ = false;
                         continue;
                     }
 
+                    // A #DB sets DR6, and a page fault CR2, while the guest runs.
+                    vcpu.held_thread_debug_registers_.reset();
                     const auto run_hr = WHvRunVirtualProcessor(this->partition_, vcpu.vp_index_, &exit_context, sizeof(exit_context));
                     vcpu.run_active_ = false;
                     if (FAILED(run_hr))
@@ -3705,15 +3616,17 @@ namespace sogen::whp
                     switch (exit_context.ExitReason)
                     {
                     case WHvRunVpExitReasonCanceled: {
-                        if (vcpu.stop_requested_)
+                        if (vcpu.stop_requested_ && !this->own_step_waits(vcpu))
                         {
                             return;
                         }
 
                         // A cancel without a stop request comes from flush_virtual_address_mappings
-                        // (another vCPU changed the shared page tables) - never from a real stop, which
-                        // always sets stop_requested_ first. Re-enter so the pending TLB flush is applied
-                        // at the loop top; do not treat it as a stop regardless of whether rip advanced.
+                        // (another vCPU changed the shared page tables) or update_rdtsc_exit (the exits
+                        // change) - never from a real stop, which always sets stop_requested_ first. Re-enter
+                        // so the pending TLB flush is applied, or the exits change is waited out, at the loop
+                        // top; do not treat it as a stop regardless of whether rip advanced.
+                        // A stop with a step of the backend's own on its way re-enters too, to make the step first.
                         continue;
                     }
                     case WHvRunVpExitReasonX64Halt:
@@ -3759,10 +3672,11 @@ namespace sogen::whp
                         }
                         throw std::runtime_error("Unhandled CPUID exit");
                     case WHvRunVpExitReasonX64Rdtsc:
+                        // RDTSCP (0F 01 F9) is a byte longer than RDTSC (0F 31), so this exit advances by the length it reports.
                         if (this->handle_instruction_exit(vcpu,
                                                           exit_context.ReadTsc.RdtscInfo.IsRdtscp ? x86_hookable_instructions::rdtscp
                                                                                                   : x86_hookable_instructions::rdtsc,
-                                                          exit_context, 2))
+                                                          exit_context, exit_context.VpContext.InstructionLength))
                         {
                             continue;
                         }
@@ -3816,6 +3730,8 @@ namespace sogen::whp
             bool handle_instruction_exit(whp_vcpu& vcpu, const x86_hookable_instructions type, const WHV_RUN_VP_EXIT_CONTEXT& exit_context,
                                          const uint64_t instruction_size)
             {
+                const bool trap_flag = vcpu.pending_execution_step_ ? vcpu.pending_execution_step_->had_trap_flag
+                                                                    : (exit_context.VpContext.Rflags & trap_flag_bit) != 0;
                 const auto callbacks = this->copy_instruction_hooks(type);
                 const bool handled = !callbacks.empty();
                 bool skip = false;
@@ -3834,6 +3750,12 @@ namespace sogen::whp
                 }
 
                 vcpu.advance_rip(instruction_size);
+                this->end_step_of_performed_instruction(vcpu, exit_context.VpContext.Rip);
+
+                if (trap_flag)
+                {
+                    this->raise_single_step_trap(vcpu);
+                }
 
                 return handled || type == x86_hookable_instructions::cpuid || type == x86_hookable_instructions::rdtsc ||
                        type == x86_hookable_instructions::rdtscp;
@@ -3852,6 +3774,7 @@ namespace sogen::whp
                             vcpu.advance_rip(2);
                         }
 
+                        this->end_step_of_performed_instruction(vcpu, rip);
                         return true;
                     }
                 }
@@ -3896,6 +3819,7 @@ namespace sogen::whp
 
                     if (consumed)
                     {
+                        this->end_step_of_performed_instruction(vcpu, rip);
                         return true;
                     }
 
@@ -3986,6 +3910,8 @@ namespace sogen::whp
                     }
                 }
 
+                // The instruction the hooks run for, which starts on the page before the hooked one when it runs into it.
+                const auto instruction = vcpu.read_instruction_pointer();
                 for (const auto& callback : callbacks)
                 {
                     callback(vcpu, address);
@@ -3993,7 +3919,7 @@ namespace sogen::whp
 
                 if (vcpu.stop_requested_)
                 {
-                    vcpu.deferred_execution_page_ = page_base;
+                    vcpu.deferred_execution_hook_ = deferred_execution_hook{.instruction = instruction, .page_base = page_base};
                     return true;
                 }
 
@@ -4012,6 +3938,38 @@ namespace sogen::whp
                 }
 
                 return true;
+            }
+
+            // A step of the backend's own still on its way: one armed after its instruction's hooks ran (it opens a hooked
+            // page or steps over a patched breakpoint) whose instruction stands at RIP, or the SYSCALL a step runs going on
+            // through the call, where the step ends (handle_syscall_halt). A stop waits for it (run). A one-instruction run's
+            // own step is armed before the instruction's hooks run, so a hook's stop there ends the run before the
+            // instruction; the hook's step is deferred to the next run. Waiting for it re-entered the instruction, whose hook
+            // ran and stopped again, and the run never ended.
+            bool own_step_waits(whp_vcpu& vcpu) const
+            {
+                const auto& step = vcpu.pending_execution_step_;
+                if (!step)
+                {
+                    return false;
+                }
+                const auto rip = vcpu.read_instruction_pointer();
+                const auto hooks_ran = step->page_base.has_value() || step->patched_breakpoint.has_value();
+                return (hooks_ran && rip == step->rip) || (this->syscall_hook_ && rip == this->syscall_hook_page_ && !step->had_trap_flag);
+            }
+
+            // A step of the backend's own still pending when run() ends (on an exit that ends the run other than a stop, which
+            // waits for the step) ends here: its trap flag is restored and its pages are narrowed again. Left on the vCPU, the
+            // next thread run there took it over without its trap flag, and the thread kept the trap flag (its #DB on another
+            // vCPU goes to the guest as a single-step exception).
+            void end_own_step_left_pending(whp_vcpu& vcpu)
+            {
+                if (!vcpu.pending_execution_step_)
+                {
+                    return;
+                }
+                std::unique_lock lock(this->partition_mutex_);
+                (void)this->complete_execution_step(vcpu);
             }
 
             bool handle_memory_access(whp_vcpu& vcpu, const WHV_MEMORY_ACCESS_CONTEXT& memory_access)
@@ -4243,6 +4201,17 @@ namespace sogen::whp
                 {
                     {
                         std::unique_lock lock(this->partition_mutex_);
+                        // SYSCALL traps once it is in the syscall page, before the backend makes the call: a step of the
+                        // backend's own goes on through the call and ends with it in handle_syscall_halt.
+                        if (vcpu.pending_execution_step_ && !vcpu.pending_execution_step_->had_trap_flag && this->syscall_hook_ &&
+                            exit_context.VpContext.Rip == this->syscall_hook_page_)
+                        {
+                            auto rflags = vcpu.get_register(WHvX64RegisterRflags);
+                            rflags.Reg64 &= ~trap_flag_bit;
+                            vcpu.set_register(WHvX64RegisterRflags, rflags);
+                            return true;
+                        }
+
                         if (this->complete_execution_step(vcpu))
                         {
                             return true;
@@ -4299,6 +4268,7 @@ namespace sogen::whp
 
                     if (consumed)
                     {
+                        this->end_step_of_performed_instruction(vcpu, rip);
                         return true;
                     }
                 }
@@ -4334,6 +4304,11 @@ namespace sogen::whp
         void whp_vcpu::start(const size_t count)
         {
             this->emulator_.run(*this, count);
+        }
+
+        void whp_vcpu::end_own_single_step()
+        {
+            this->emulator_.end_vcpu_own_single_step(*this);
         }
 
         memory_interface& whp_vcpu::memory()

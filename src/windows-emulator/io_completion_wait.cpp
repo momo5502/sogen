@@ -10,17 +10,30 @@ namespace sogen
     {
         namespace
         {
-            bool is_wait_completion_target_signaled(windows_emulator& win_emu, const handle target_object_handle)
+            bool is_wait_completion_target_signaled(windows_emulator& win_emu, const object_reference& target)
             {
                 auto& process = win_emu.process;
-                switch (target_object_handle.value.type)
+                const auto type = target.object_type();
+
+                if (target.is_pseudo())
+                {
+                    if (type == handle_types::process)
+                    {
+                        return target.pseudo == GUEST_PROCESS_HANDLE && process.exit_status.has_value();
+                    }
+
+                    if (type == handle_types::file)
+                    {
+                        return target.pseudo == STDIN_HANDLE ? win_emu.console().input_available() : true;
+                    }
+
+                    return false;
+                }
+
+                switch (type)
                 {
                 case handle_types::process: {
-                    if (target_object_handle == GUEST_PROCESS_HANDLE)
-                    {
-                        return process.exit_status.has_value();
-                    }
-                    const auto* entry = process.processes.get(target_object_handle);
+                    const auto* entry = process.processes.get_by_index(target.index);
                     if (!entry || !entry->process || !win_emu.processes())
                     {
                         return false;
@@ -29,7 +42,7 @@ namespace sogen
                     return status && status.status.has_value();
                 }
                 case handle_types::managed_thread: {
-                    const auto* entry = process.managed_threads.get(target_object_handle);
+                    const auto* entry = process.managed_threads.get_by_index(target.index);
                     if (!entry || !win_emu.processes())
                     {
                         return false;
@@ -39,42 +52,32 @@ namespace sogen
                 }
 
                 case handle_types::event: {
-                    const auto* e = process.events.get(target_object_handle);
-                    return e && e->signaled;
+                    const auto* e = process.events.get_by_index(target.index);
+                    return e && e->is_signaled();
                 }
                 case handle_types::thread: {
-                    const auto* thread = process.threads.get(target_object_handle);
+                    const auto* thread = process.threads.get_by_index(target.index);
                     return thread && thread->is_terminated();
                 }
 
                 case handle_types::semaphore: {
-                    const auto* semaphore = process.semaphores.get(target_object_handle);
+                    const auto* semaphore = process.semaphores.get_by_index(target.index);
                     return semaphore && semaphore->current_count > 0;
                 }
 
                 case handle_types::port: {
-                    const auto* port = process.ports.get(target_object_handle);
+                    const auto* port = process.ports.get_by_index(target.index);
                     return port != nullptr && port->has_pending_reply();
                 }
 
                 case handle_types::mutant: {
-                    const auto* mutant = process.mutants.get(target_object_handle);
-                    return mutant && mutant->locked_count == 0;
+                    const auto* mutant = process.mutants.get_by_index(target.index);
+                    return mutant && !mutant->is_locked();
                 }
 
                 case handle_types::timer: {
-                    auto* entry = process.timers.get(target_object_handle);
+                    auto* entry = process.timers.get_by_index(target.index);
                     return entry && entry->is_signaled(win_emu.clock());
-                }
-
-                case handle_types::file: {
-                    // Only STDIN_HANDLE and NUL_HANDLE reach here; see is_wait_completion_target_type.
-                    if (target_object_handle == STDIN_HANDLE)
-                    {
-                        return win_emu.console().input_available();
-                    }
-
-                    return true;
                 }
 
                 default:
@@ -86,40 +89,39 @@ namespace sogen
             // target's signal exactly like NtWaitForSingleObject would: an auto-reset event resets and a
             // semaphore decrements. Without this, an edge-triggered target stays signaled and floods the
             // completion port with spurious packets (e.g. a games's async scheduler busy-spins forever).
-            void consume_wait_completion_target(process_context& process, const handle target_object_handle)
+            // False when the signal was gone: a shared event can be taken by a thread of another process between the
+            // check and the take, and that one signal must satisfy only one wait.
+            bool consume_wait_completion_target(process_context& process, const object_reference& target)
             {
-                switch (target_object_handle.value.type)
+                if (target.is_pseudo())
+                {
+                    return true;
+                }
+
+                switch (target.object_type())
                 {
                 case handle_types::event: {
-                    auto* e = process.events.get(target_object_handle);
-                    if (e && e->type == SynchronizationEvent)
-                    {
-                        e->signaled = false;
-                    }
-                    break;
+                    auto* entry = process.events.get_by_index(target.index);
+                    return entry && entry->try_acquire();
                 }
 
                 case handle_types::semaphore: {
-                    auto* semaphore = process.semaphores.get(target_object_handle);
-                    if (semaphore)
-                    {
-                        (void)semaphore->try_lock();
-                    }
-                    break;
+                    auto* semaphore = process.semaphores.get_by_index(target.index);
+                    return semaphore && semaphore->try_lock();
                 }
 
                 case handle_types::timer: {
-                    if (auto* entry = process.timers.get(target_object_handle))
+                    if (auto* entry = process.timers.get_by_index(target.index))
                     {
                         entry->consume_signal();
                     }
-                    break;
+                    return true;
                 }
 
                 default:
                     // process/thread are terminal; ports and mutants are left
                     // untouched (a wait packet does not take mutant ownership).
-                    break;
+                    return true;
                 }
             }
 
@@ -128,26 +130,24 @@ namespace sogen
             template <handle_types::type Type, typename T>
             T* wait_packet_target(handle_store<Type, T>& store, wait_completion_packet& wait_packet)
             {
-                if (!wait_packet.target_object || wait_packet.target_generation != store.generation())
-                {
-                    wait_packet.target_object = store.get(wait_packet.target_object_handle);
-                    wait_packet.target_generation = store.generation();
-                }
-
-                // The object came from this store, so it is a T (a dynamic_cast would cost more than the lookup this saves).
-                // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
-                return static_cast<T*>(wait_packet.target_object);
+                return store.get_cached(wait_packet.target_object_reference, wait_packet.target_object, wait_packet.target_generation);
             }
 
             bool is_wait_packet_target_signaled(windows_emulator& win_emu, wait_completion_packet& wait_packet)
             {
                 auto& process = win_emu.process;
-                switch (wait_packet.target_object_handle.value.type)
+                if (!wait_packet.target_object_reference)
+                {
+                    wait_packet.target_object = nullptr;
+                    return false;
+                }
+
+                switch (wait_packet.target_object_reference.object_type())
                 {
                 case handle_types::event:
                     if (const auto* target = wait_packet_target(process.events, wait_packet))
                     {
-                        return target->signaled;
+                        return target->is_signaled();
                     }
                     break;
                 case handle_types::semaphore:
@@ -159,7 +159,7 @@ namespace sogen
                 case handle_types::mutant:
                     if (const auto* target = wait_packet_target(process.mutants, wait_packet))
                     {
-                        return target->locked_count == 0;
+                        return !target->is_locked();
                     }
                     break;
                 case handle_types::timer:
@@ -178,22 +178,22 @@ namespace sogen
                     break;
                 }
 
-                return is_wait_completion_target_signaled(win_emu, wait_packet.target_object_handle);
+                return is_wait_completion_target_signaled(win_emu, wait_packet.target_object_reference);
             }
 
             void release_wait_packet_association(process_context& process, wait_completion_packet& wait_packet)
             {
-                release_handle_reference(process, wait_packet.io_completion_handle);
-                release_handle_reference(process, wait_packet.target_object_handle);
+                release_reference(process, wait_packet.io_completion);
+                release_reference(process, wait_packet.target_object_reference);
                 wait_packet.target_object = nullptr;
                 wait_packet.associated = false;
             }
 
-            void enqueue_wait_packet_completion(windows_emulator& win_emu, const handle wait_packet_handle,
+            void enqueue_wait_packet_completion(windows_emulator& win_emu, const object_reference& wait_packet_reference,
                                                 const wait_completion_packet& wait_packet)
             {
                 auto& process = win_emu.process;
-                auto* completion = process.io_completions.get(wait_packet.io_completion_handle);
+                auto* completion = process.get_object_as<sogen::io_completion>(wait_packet.io_completion);
                 if (!completion)
                 {
                     return;
@@ -205,22 +205,19 @@ namespace sogen
                 message.io_status_block = wait_packet.io_status_block;
                 message.io_status_block.Information = wait_packet.io_status_information;
 
-                if (wait_packet_handle.bits != 0)
+                if (const auto retained_wait_packet = process.retain_object(wait_packet_reference))
                 {
-                    if (const auto retained_wait_packet = process.wait_completion_packets.duplicate(wait_packet_handle))
-                    {
-                        message.wait_packet_handle = *retained_wait_packet;
-                    }
+                    message.wait_packet_reference = *retained_wait_packet;
                 }
 
-                insert(win_emu, wait_packet.io_completion_handle, *completion, message);
+                insert(win_emu, wait_packet.io_completion, *completion, message);
             }
 
             // Queues the completion of each signaled wait packet on the port, or on any port without one.
-            void queue_signaled_wait_packets(windows_emulator& win_emu, const std::optional<handle> io_completion_handle)
+            void queue_signaled_wait_packets(windows_emulator& win_emu, const std::optional<object_reference>& io_completion)
             {
                 auto& process = win_emu.process;
-                std::vector<handle> signaled{};
+                std::vector<std::pair<object_reference, wait_completion_packet*>> signaled{};
 
                 for (auto& [packet_id, wait_packet] : process.wait_completion_packets)
                 {
@@ -229,7 +226,7 @@ namespace sogen
                         continue;
                     }
 
-                    if (io_completion_handle && wait_packet.io_completion_handle != *io_completion_handle)
+                    if (io_completion && wait_packet.io_completion != *io_completion)
                     {
                         continue;
                     }
@@ -239,18 +236,19 @@ namespace sogen
                         continue;
                     }
 
-                    consume_wait_completion_target(process, wait_packet.target_object_handle);
+                    if (!consume_wait_completion_target(process, wait_packet.target_object_reference))
+                    {
+                        continue;
+                    }
+
                     wait_packet.queued_completion = true;
-                    signaled.push_back(process.wait_completion_packets.make_handle(packet_id));
+                    signaled.emplace_back(object_reference{.type = handle_types::wait_completion_packet, .index = packet_id}, &wait_packet);
                 }
 
                 // Queued once the walk is done: a completion handed to a waiter can release its packet.
-                for (const auto wait_packet_handle : signaled)
+                for (const auto& [wait_packet_reference, wait_packet] : signaled)
                 {
-                    if (const auto* wait_packet = process.wait_completion_packets.get(wait_packet_handle))
-                    {
-                        enqueue_wait_packet_completion(win_emu, wait_packet_handle, *wait_packet);
-                    }
+                    enqueue_wait_packet_completion(win_emu, wait_packet_reference, *wait_packet);
                 }
             }
 
@@ -262,14 +260,15 @@ namespace sogen
                 const auto wait = *thread.await_io_completion;
                 thread.mark_as_ready(
                     wait.type == io_completion_wait_type::remove_single
-                        ? write_message(win_emu.memory, wait.key_context_ptr, wait.apc_context_ptr, wait.io_status_block_ptr, message)
-                        : write_entries(win_emu.memory, wait.completion_entries_ptr, wait.entries_removed_ptr, {&message, 1}));
-                worker_factory_support::on_io_completion_message_dequeued(win_emu, message);
+                        ? write_message(win_emu.memory, &thread, wait.key_context_ptr, wait.apc_context_ptr, wait.io_status_block_ptr,
+                                        message)
+                        : write_entries(win_emu.memory, &thread, wait.completion_entries_ptr, wait.entries_removed_ptr, {&message, 1}));
+                worker_factory_support::on_io_completion_message_dequeued(win_emu, message, wait.worker_factory);
 
                 // NtWaitForWorkViaWorkerFactory checks for more work after its wait, and a packet handed straight to its worker
                 // does not go back through that syscall.
-                worker_factory_support::check_create_worker(win_emu, wait.worker_factory_handle);
-                clear_wait_packet_completion_state(win_emu.process, message.wait_packet_handle);
+                worker_factory_support::check_for_more_work(win_emu, wait.worker_factory);
+                clear_wait_packet_completion_state(win_emu.process, message.wait_packet_reference);
                 win_emu.wake_idle_vcpu();
             }
         }
@@ -280,7 +279,7 @@ namespace sogen
             completion.waiters.push_back(thread_id);
         }
 
-        void insert(windows_emulator& win_emu, const handle io_completion_handle, io_completion& completion,
+        void insert(windows_emulator& win_emu, const object_reference& io_completion_reference, io_completion& completion,
                     const io_completion_message& message)
         {
             // With packets queued, a later one waits behind them: a waiter that resumed from a suspension is not back in the
@@ -289,7 +288,7 @@ namespace sogen
             {
                 auto* thread = win_emu.process.find_thread_by_id(completion.waiters[i]);
                 const auto waits_here = thread && !thread->is_terminated() && thread->await_io_completion &&
-                                        thread->await_io_completion->io_completion_handle == io_completion_handle;
+                                        thread->await_io_completion->io_completion == io_completion_reference;
 
                 // A suspended waiter is out of the wait list until it resumes; one whose wait ended is gone.
                 if (waits_here && thread->suspended != 0)
@@ -306,9 +305,21 @@ namespace sogen
             }
 
             completion.enqueue(message);
+            worker_factory_support::on_io_completion_queued(win_emu, completion);
         }
 
-        NTSTATUS probe_completion_entries(memory_manager& memory, const uint64_t entries, const ULONG count, const uint64_t entries_removed)
+        void insert(windows_emulator& win_emu, const handle io_completion_handle, io_completion& completion,
+                    const io_completion_message& message)
+        {
+            const auto reference = win_emu.process.io_completions.reference_of(io_completion_handle);
+            if (reference)
+            {
+                insert(win_emu, *reference, completion, message);
+            }
+        }
+
+        NTSTATUS probe_completion_entries(memory_manager& memory, const emulator_thread* thread, const uint64_t entries, const ULONG count,
+                                          const uint64_t entries_removed)
         {
             constexpr auto entry_size = sizeof(FILE_IO_COMPLETION_INFORMATION<EmulatorTraits<Emu64>>);
             if (entries % 8 != 0)
@@ -316,35 +327,45 @@ namespace sogen
                 return STATUS_DATATYPE_MISALIGNMENT;
             }
 
-            if (!is_writable_range(memory, entries, entry_size * count) || !is_writable_range(memory, entries_removed, sizeof(ULONG)))
+            if (const auto status = probe_range(memory, thread, entries, entry_size * count, memory_permission::write);
+                status != STATUS_SUCCESS)
             {
-                return STATUS_ACCESS_VIOLATION;
+                return status;
             }
 
-            return STATUS_SUCCESS;
+            return probe_range(memory, thread, entries_removed, sizeof(ULONG), memory_permission::write);
         }
 
-        NTSTATUS write_message(memory_manager& memory, const uint64_t key_context, const uint64_t apc_context,
-                               const uint64_t io_status_block, const io_completion_message& message)
+        NTSTATUS write_message(memory_manager& memory, const emulator_thread* thread, const uint64_t key_context,
+                               const uint64_t apc_context, const uint64_t io_status_block, const io_completion_message& message)
         {
             const auto store = [&]<typename T>(const uint64_t address, const T& value) {
-                if (!is_writable_range(memory, address, sizeof(T)))
+                const auto status = store_range(memory, thread, address, sizeof(T));
+                if (status == STATUS_SUCCESS)
                 {
-                    return false;
+                    emulator_object<T>{memory, address}.write(value);
                 }
 
-                emulator_object<T>{memory, address}.write(value);
-                return true;
+                return status;
             };
 
-            return store(key_context, message.key_context) && store(apc_context, message.apc_context) &&
-                           store(io_status_block, message.io_status_block)
-                       ? STATUS_SUCCESS
-                       : STATUS_ACCESS_VIOLATION;
+            // The copy ends at its first fault, whose code it returns.
+            auto status = store(key_context, message.key_context);
+            if (status == STATUS_SUCCESS)
+            {
+                status = store(apc_context, message.apc_context);
+            }
+
+            if (status == STATUS_SUCCESS)
+            {
+                status = store(io_status_block, message.io_status_block);
+            }
+
+            return status;
         }
 
-        NTSTATUS write_entries(memory_manager& memory, const uint64_t entries, const uint64_t entries_removed,
-                               const std::span<const io_completion_message> messages)
+        NTSTATUS write_entries(memory_manager& memory, const emulator_thread* thread, const uint64_t entries,
+                               const uint64_t entries_removed, const std::span<const io_completion_message> messages)
         {
             using entry_type = FILE_IO_COMPLETION_INFORMATION<EmulatorTraits<Emu64>>;
 
@@ -352,20 +373,39 @@ namespace sogen
             for (size_t i = 0; i < messages.size(); ++i)
             {
                 const auto entry = entries + i * sizeof(entry_type);
-                if (write_message(memory, entry + offsetof(entry_type, KeyContext), entry + offsetof(entry_type, ApcContext),
-                                  entry + offsetof(entry_type, IoStatusBlock), messages[i]) != STATUS_SUCCESS)
+                // A faulting entry's code replaces any earlier one, and the copy goes on with the next entry.
+                if (const auto entry_status =
+                        write_message(memory, thread, entry + offsetof(entry_type, KeyContext), entry + offsetof(entry_type, ApcContext),
+                                      entry + offsetof(entry_type, IoStatusBlock), messages[i]);
+                    entry_status != STATUS_SUCCESS)
                 {
-                    status = STATUS_ACCESS_VIOLATION;
+                    status = entry_status;
                 }
             }
 
-            if (status != STATUS_SUCCESS || !is_writable_range(memory, entries_removed, sizeof(ULONG)))
+            if (status == STATUS_SUCCESS)
             {
-                return STATUS_ACCESS_VIOLATION;
+                status = store_range(memory, thread, entries_removed, sizeof(ULONG));
             }
 
-            emulator_object<ULONG>{memory, entries_removed}.write(static_cast<ULONG>(messages.size()));
-            return STATUS_SUCCESS;
+            if (status == STATUS_SUCCESS)
+            {
+                emulator_object<ULONG>{memory, entries_removed}.write(static_cast<ULONG>(messages.size()));
+            }
+
+            return status;
+        }
+
+        NTSTATUS write_status_entry_count(memory_manager& memory, const emulator_thread* thread, const uint64_t entries_removed)
+        {
+            constexpr ULONG status_entries = 1;
+            const auto status = store_range(memory, thread, entries_removed, sizeof(ULONG));
+            if (status == STATUS_SUCCESS)
+            {
+                emulator_object<ULONG>{memory, entries_removed}.write(status_entries);
+            }
+
+            return status;
         }
 
         bool is_wait_completion_target_type(const handle target_object_handle)
@@ -394,12 +434,12 @@ namespace sogen
             }
         }
 
-        bool retain_handle_reference(process_context& process, const emulator_thread* active_thread, const handle source_handle,
-                                     handle& retained_handle)
+        bool retain_reference(process_context& process, const emulator_thread* active_thread, const handle source_handle,
+                              object_reference& retained_reference)
         {
             if (source_handle.bits == 0)
             {
-                retained_handle = {};
+                retained_reference = {};
                 return true;
             }
 
@@ -407,7 +447,8 @@ namespace sogen
 
             if (resolved_source_handle.value.is_pseudo)
             {
-                retained_handle = resolved_source_handle;
+                retained_reference = object_reference{.type = static_cast<handle_types::type>(resolved_source_handle.value.type),
+                                                      .pseudo = resolved_source_handle};
                 return true;
             }
 
@@ -417,56 +458,54 @@ namespace sogen
                 return false;
             }
 
-            const auto duplicated = store->duplicate(resolved_source_handle);
-            if (!duplicated)
+            const auto retained = store->retain(resolved_source_handle);
+            if (!retained)
             {
                 return false;
             }
 
-            retained_handle = *duplicated;
+            retained_reference = *retained;
             return true;
         }
 
-        void release_handle_reference(process_context& process, handle& retained_handle)
+        bool retain_reference(process_context& process, const object_reference& source_reference, object_reference& retained_reference)
         {
-            if (retained_handle.bits == 0)
+            if (!source_reference)
             {
-                return;
+                retained_reference = {};
+                return true;
             }
 
-            if (retained_handle.value.is_pseudo)
+            const auto retained = process.retain_object(source_reference);
+            if (!retained)
             {
-                retained_handle = {};
-                return;
+                return false;
             }
 
-            if (auto* store = process.get_handle_store(retained_handle))
-            {
-                (void)store->erase(retained_handle);
-            }
-
-            retained_handle = {};
+            retained_reference = *retained;
+            return true;
         }
 
-        void clear_wait_packet_completion_state(process_context& process, const handle wait_packet_handle)
+        void release_reference(process_context& process, object_reference& retained_reference)
         {
-            if (wait_packet_handle.bits == 0)
+            process.release_object(retained_reference);
+        }
+
+        void clear_wait_packet_completion_state(process_context& process, object_reference wait_packet_reference)
+        {
+            if (!wait_packet_reference)
             {
                 return;
             }
 
-            auto* wait_packet = process.wait_completion_packets.get(wait_packet_handle);
-            if (!wait_packet)
+            if (auto* wait_packet = process.get_object_as<wait_completion_packet>(wait_packet_reference))
             {
-                (void)process.wait_completion_packets.erase(wait_packet_handle);
-                return;
+                release_wait_packet_association(process, *wait_packet);
+                wait_packet->queued_completion = false;
             }
-
-            release_wait_packet_association(process, *wait_packet);
-            wait_packet->queued_completion = false;
 
             // Each queued completion keeps an extra packet reference.
-            (void)process.wait_completion_packets.erase(wait_packet_handle);
+            process.release_object(wait_packet_reference);
         }
 
         void cleanup_wait_packet_on_close(process_context& process, const handle wait_packet_handle)
@@ -477,13 +516,19 @@ namespace sogen
                 return;
             }
 
+            const auto wait_packet_reference = process.wait_completion_packets.reference_of(wait_packet_handle);
+            if (!wait_packet_reference)
+            {
+                return;
+            }
+
             if (wait_packet->queued_completion)
             {
-                if (auto* completion = process.io_completions.get(wait_packet->io_completion_handle))
+                if (auto* completion = process.get_object_as<sogen::io_completion>(wait_packet->io_completion))
                 {
-                    if (completion->remove_by_wait_packet(wait_packet_handle))
+                    if (auto message = completion->remove_by_wait_packet(*wait_packet_reference))
                     {
-                        (void)process.wait_completion_packets.erase(wait_packet_handle);
+                        process.release_object(message->wait_packet_reference);
                     }
                 }
             }
@@ -492,62 +537,102 @@ namespace sogen
             wait_packet->queued_completion = false;
         }
 
+        void materialize_signaled_wait_packets(windows_emulator& win_emu, const object_reference& io_completion)
+        {
+            if (win_emu.process.get_object_as<sogen::io_completion>(io_completion))
+            {
+                win_emu.process.post_exited_job_processes(win_emu, io_completion);
+                queue_signaled_wait_packets(win_emu, io_completion);
+            }
+        }
+
         void materialize_signaled_wait_packets(windows_emulator& win_emu, const handle io_completion_handle)
         {
-            if (win_emu.process.io_completions.get(io_completion_handle))
+            const auto reference = win_emu.process.io_completions.reference_of(io_completion_handle);
+            if (reference)
             {
-                queue_signaled_wait_packets(win_emu, io_completion_handle);
+                materialize_signaled_wait_packets(win_emu, *reference);
             }
         }
 
         void materialize_all_signaled_wait_packets(windows_emulator& win_emu)
         {
+            auto& process = win_emu.process;
+            for (const auto& [index, completion] : process.io_completions)
+            {
+                if (!completion.waiters.empty())
+                {
+                    process.post_exited_job_processes(win_emu, object_reference{.type = handle_types::io_completion, .index = index});
+                }
+            }
+
             queue_signaled_wait_packets(win_emu, std::nullopt);
         }
 
-        bool dequeue_io_completion_message(windows_emulator& win_emu, const handle io_completion_handle, io_completion_message& out_message)
+        bool dequeue_io_completion_message(windows_emulator& win_emu, const object_reference& io_completion,
+                                           io_completion_message& out_message, const object_reference& waiting_worker_factory)
         {
             auto& process = win_emu.process;
-            auto* completion = process.io_completions.get(io_completion_handle);
+            auto* completion = process.get_object_as<sogen::io_completion>(io_completion);
             if (!completion)
             {
                 return false;
             }
 
-            materialize_signaled_wait_packets(win_emu, io_completion_handle);
+            materialize_signaled_wait_packets(win_emu, io_completion);
 
             if (!completion->dequeue(out_message))
             {
                 return false;
             }
 
-            worker_factory_support::on_io_completion_message_dequeued(win_emu, out_message);
-            clear_wait_packet_completion_state(process, out_message.wait_packet_handle);
+            worker_factory_support::on_io_completion_message_dequeued(win_emu, out_message, waiting_worker_factory);
+            clear_wait_packet_completion_state(process, out_message.wait_packet_reference);
             return true;
         }
 
-        std::vector<io_completion_message> dequeue_io_completion_entries(windows_emulator& win_emu, const handle io_completion_handle,
-                                                                         const ULONG max_count)
+        bool dequeue_io_completion_message(windows_emulator& win_emu, const handle io_completion_handle, io_completion_message& out_message)
+        {
+            const auto reference = win_emu.process.io_completions.reference_of(io_completion_handle);
+            return reference && dequeue_io_completion_message(win_emu, *reference, out_message);
+        }
+
+        std::vector<io_completion_message> dequeue_io_completion_entries(windows_emulator& win_emu, const object_reference& io_completion,
+                                                                         const ULONG max_count,
+                                                                         const object_reference& waiting_worker_factory)
         {
             auto& process = win_emu.process;
             std::vector<io_completion_message> messages{};
-            auto* completion = process.io_completions.get(io_completion_handle);
+            auto* completion = process.get_object_as<sogen::io_completion>(io_completion);
             if (!completion)
             {
                 return messages;
             }
 
-            materialize_signaled_wait_packets(win_emu, io_completion_handle);
+            materialize_signaled_wait_packets(win_emu, io_completion);
 
             io_completion_message message{};
             while (messages.size() < max_count && completion->dequeue(message))
             {
-                worker_factory_support::on_io_completion_message_dequeued(win_emu, message);
-                clear_wait_packet_completion_state(process, message.wait_packet_handle);
                 messages.push_back(message);
             }
 
+            // KeRemoveQueueEx takes the whole batch first; the packets are freed after it, so what that posts again waits for the next
+            // call.
+            for (const auto& taken : messages)
+            {
+                worker_factory_support::on_io_completion_message_dequeued(win_emu, taken, waiting_worker_factory);
+                clear_wait_packet_completion_state(process, taken.wait_packet_reference);
+            }
+
             return messages;
+        }
+
+        std::vector<io_completion_message> dequeue_io_completion_entries(windows_emulator& win_emu, const handle io_completion_handle,
+                                                                         const ULONG max_count)
+        {
+            const auto reference = win_emu.process.io_completions.reference_of(io_completion_handle);
+            return reference ? dequeue_io_completion_entries(win_emu, *reference, max_count) : std::vector<io_completion_message>{};
         }
     }
 

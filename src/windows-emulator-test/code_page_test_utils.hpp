@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <vector>
@@ -10,6 +11,33 @@ namespace sogen::test
     {
         data.at(offset) = static_cast<std::byte>(value & 0xFF);
         data.at(offset + 1) = static_cast<std::byte>(value >> 8);
+    }
+
+    inline std::vector<std::byte> make_sbcs_code_page(const uint16_t id = 437, const bool glyph_table = false)
+    {
+        constexpr size_t forward = 28;
+        const size_t reverse = 546 + (glyph_table ? 512 : 0);
+        std::vector<std::byte> data(reverse + 0x10000);
+        std::fill(data.begin() + reverse, data.end(), std::byte{'?'});
+        write_code_page_word(data, 0, 13);
+        write_code_page_word(data, 2, id);
+        write_code_page_word(data, 4, 1);
+        for (size_t offset = 6; offset <= 12; offset += 2)
+        {
+            write_code_page_word(data, offset, '?');
+        }
+        write_code_page_word(data, 26, static_cast<uint16_t>((reverse - 26) / 2 - 1));
+        write_code_page_word(data, forward + 512, glyph_table ? 256 : 0);
+        for (size_t i = 0; i < 256; ++i)
+        {
+            write_code_page_word(data, forward + i * 2, static_cast<uint16_t>(i));
+            if (glyph_table)
+            {
+                write_code_page_word(data, forward + 514 + i * 2, static_cast<uint16_t>(i));
+            }
+            data.at(reverse + i) = static_cast<std::byte>(i);
+        }
+        return data;
     }
 
     inline std::vector<std::byte> make_dbcs_code_page()

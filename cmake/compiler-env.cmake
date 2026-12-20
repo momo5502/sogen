@@ -58,6 +58,18 @@ endif()
 
 ##########################################
 
+# Umi translates x86-64 code to itself in-process, so it needs an x86-64 Windows (MSVC) or Linux host.
+set(SOGEN_ENABLE_UMI OFF)
+if(SOGEN_ENABLE_UMI_BACKEND AND SOGEN_ENABLE_RUST AND CMAKE_SIZEOF_VOID_P EQUAL 8)
+  if(MSVC AND NOT CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
+    set(SOGEN_ENABLE_UMI ON)
+  elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|amd64|AMD64")
+    set(SOGEN_ENABLE_UMI ON)
+  endif()
+endif()
+
+##########################################
+
 # Unicorn's MSVC build only targets x86 and x86-64 hosts.
 set(SOGEN_ENABLE_UNICORN ON)
 if(MSVC AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
@@ -114,8 +126,11 @@ if(LINUX OR APPLE)
       -Wl,--no-undefined
       -Wl,-z,now
       -Wl,-z,noexecstack
-      -static-libstdc++
     )
+
+    if(NOT SKBUILD)
+      add_link_options(-static-libstdc++)
+    endif()
 
     sogen_add_release_link_options(
       -Wl,--gc-sections
@@ -201,6 +216,16 @@ if(CMAKE_SYSTEM_NAME MATCHES "Emscripten")
     -sEXIT_RUNTIME
     -sASYNCIFY
   )
+
+  # Asyncify's Binaryen pass makes each Wasm link memory-hungry; linking several executables at once can exhaust a CI
+  # runner's memory, which then drops the job.
+  # CMake only reads CMAKE_JOB_POOLS while the JOB_POOLS property is unset.
+  get_property(job_pools_defined GLOBAL PROPERTY JOB_POOLS SET)
+  if(NOT job_pools_defined)
+    set_property(GLOBAL PROPERTY JOB_POOLS ${CMAKE_JOB_POOLS})
+  endif()
+  set_property(GLOBAL APPEND PROPERTY JOB_POOLS emscripten_link=1)
+  set(CMAKE_JOB_POOL_LINK emscripten_link)
 
   if(SOGEN_EMSCRIPTEN_MEMORY64)
     sogen_add_c_and_cxx_compile_options(

@@ -1,6 +1,13 @@
-#include "emulation_test_utils.hpp"
-#include <io_device.hpp>
+#include "std_include.hpp"
+
 #include <token.hpp>
+
+namespace sogen::syscalls
+{
+    NTSTATUS handle_NtNotifyChangeKey(const syscall_context& c, handle key_handle, handle event, uint64_t apc_routine, uint64_t apc_context,
+                                      uint64_t io_status_block, ULONG completion_filter, BOOLEAN watch_tree, uint64_t buffer,
+                                      ULONG buffer_size, BOOLEAN asynchronous);
+}
 
 namespace sogen::test
 {
@@ -35,6 +42,7 @@ namespace sogen::test
 
         constexpr std::u16string_view enum_path = uR"(\Registry\Machine\System\CurrentControlSet\Enum\)";
         constexpr std::u16string_view installer_classes_path = uR"(\Registry\Machine\System\CurrentControlSet\Control\Class\)";
+        constexpr std::u16string_view interface_classes_path = uR"(\Registry\Machine\System\CurrentControlSet\Control\DeviceClasses\)";
         constexpr std::u16string_view session_id_property = uR"(\Properties\{83da6326-97a6-4088-9453-a1923f573b29}\0006)";
         constexpr std::u16string_view restricted_sd_property = uR"(\Properties\{8c439ff0-9cf7-43cd-961e-9299a4c6c157}\0064)";
         constexpr uint32_t devprop_type_uint32 = 0xFFFF0007;
@@ -216,9 +224,101 @@ namespace sogen::test
             uint64_t handle;
         };
 
+        NTSTATUS send_open_class_key(windows_emulator& emu, io_device_context& context, const uint64_t storage, registry_input input,
+                                     const std::u16string_view class_name = {}, const uint64_t output = 0, uint64_t request = 0)
+        {
+            if (!class_name.empty())
+            {
+                const std::u16string terminated{class_name};
+                emu.memory.write_memory(storage + 0x100, terminated.c_str(), (terminated.size() + 1) * sizeof(char16_t));
+                input.class_name = storage + 0x100;
+                input.class_name_bytes = static_cast<uint32_t>((terminated.size() + 1) * sizeof(char16_t));
+            }
+
+            request = request ? request : storage;
+            emu.memory.write_memory(request, &input, sizeof(input));
+
+            context.io_control_code = ioctl_open_class_key;
+            context.io_status_block.set_address(storage + 0x300);
+            context.input_buffer = request;
+            context.input_buffer_length = sizeof(input);
+            context.output_buffer = output ? output : storage + 0x200;
+            context.output_buffer_length = sizeof(handle_result);
+
+            io_device_container device{u"DeviceApi\\CMApi", emu, {}};
+            return device.execute_ioctl(emu, context);
+        }
+
         constexpr ULONG ioctl_get_device_interface_list = 0x470807;
+        constexpr ULONG ioctl_get_object_property = 0x470813;
+        constexpr ULONG ioctl_get_device_interface_alias = 0x47083f;
         constexpr std::array<uint8_t, 16> audio_interface_class{0x04, 0xad, 0x94, 0x69, 0xef, 0x93, 0xd0, 0x11,
                                                                 0xa3, 0xcc, 0x00, 0xa0, 0xc9, 0x22, 0x31, 0x96};
+        constexpr std::array<uint8_t, 16> interface_property_format{0x6e, 0x51, 0x6e, 0x02, 0x14, 0xb8, 0x4b, 0x41,
+                                                                    0x83, 0xcd, 0x85, 0x6d, 0x6f, 0xef, 0x48, 0x22};
+        constexpr std::array<uint8_t, 16> device_property_format{0xc8, 0x4f, 0xc3, 0x78, 0x4a, 0x10, 0xca, 0x4a,
+                                                                 0x9e, 0xa4, 0x52, 0x4d, 0x52, 0x99, 0x6e, 0x57};
+
+        struct object_property_input
+        {
+            uint32_t size{};
+            uint32_t flags{};
+            uint32_t object_type{4};
+            uint64_t name{};
+            uint32_t name_bytes{};
+            std::array<uint8_t, 16> format{};
+            uint32_t property_id{};
+            uint32_t property_type{};
+            uint64_t data{};
+            uint32_t data_bytes{};
+            uint32_t result_size{20};
+        };
+
+        static_assert(sizeof(object_property_input) == 72);
+
+        struct interface_alias_input
+        {
+            uint32_t size{};
+            uint32_t flags{};
+            std::array<uint8_t, 16> interface_class{};
+            uint64_t name{};
+            uint32_t name_bytes{};
+            uint32_t result_size{20};
+        };
+
+        static_assert(sizeof(interface_alias_input) == 40);
+
+        std::u16string interface_registration_path(const std::u16string_view class_guid)
+        {
+            const auto class_path = std::u16string{interface_classes_path} + std::u16string{class_guid};
+            std::u16string interface_name{u"##?#ROOT#SOGEN#0000#"};
+            interface_name += class_guid;
+            return class_path + u"\\" + interface_name;
+        }
+
+        void add_interface_registration(windows_emulator& emu, const std::u16string_view class_guid, const std::u16string_view reference,
+                                        const std::u16string_view device_instance)
+        {
+            const auto interface_path = interface_registration_path(class_guid);
+            const auto interface_key = emu.registry.create_key(std::filesystem::path{interface_path});
+            ASSERT_TRUE(interface_key.has_value());
+            set_string_value(emu, interface_path, "DeviceInstance", REG_SZ, std::u16string{device_instance});
+
+            const auto reference_key = std::u16string{u"#"} + std::u16string{reference};
+            ASSERT_TRUE(emu.registry.create_key(std::filesystem::path{interface_path + u"\\" + reference_key}).has_value());
+        }
+
+        std::u16string registered_interface_link(const std::u16string_view class_guid, const std::u16string_view reference)
+        {
+            std::u16string link{uR"(\\?\ROOT#SOGEN#0000#)"};
+            link += class_guid;
+            if (!reference.empty())
+            {
+                link += u'\\';
+                link += reference;
+            }
+            return link;
+        }
 
         // The request cfgmgr32 builds for CM_Get_Device_Interface_List, here for present KSCATEGORY_AUDIO interfaces.
         struct interface_list_input
@@ -248,29 +348,10 @@ namespace sogen::test
                 this->storage = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
             }
 
-            NTSTATUS open_class_key(registry_input input, const std::u16string_view class_name = {}, const uint64_t output = 0,
-                                    uint64_t request = 0)
+            NTSTATUS open_class_key(const registry_input input, const std::u16string_view class_name = {}, const uint64_t output = 0,
+                                    const uint64_t request = 0)
             {
-                if (!class_name.empty())
-                {
-                    const std::u16string terminated{class_name};
-                    this->emu.memory.write_memory(this->storage + 0x100, terminated.c_str(), (terminated.size() + 1) * sizeof(char16_t));
-                    input.class_name = this->storage + 0x100;
-                    input.class_name_bytes = static_cast<uint32_t>((terminated.size() + 1) * sizeof(char16_t));
-                }
-
-                request = request ? request : this->storage;
-                this->emu.memory.write_memory(request, &input, sizeof(input));
-
-                this->context.io_control_code = ioctl_open_class_key;
-                this->context.io_status_block.set_address(this->storage + 0x300);
-                this->context.input_buffer = request;
-                this->context.input_buffer_length = sizeof(input);
-                this->context.output_buffer = output ? output : this->storage + 0x200;
-                this->context.output_buffer_length = sizeof(handle_result);
-
-                io_device_container device{u"DeviceApi\\CMApi", this->emu, {}};
-                return device.execute_ioctl(this->emu, this->context);
+                return send_open_class_key(this->emu, this->context, this->storage, input, class_name, output, request);
             }
 
             handle_result result()
@@ -296,9 +377,75 @@ namespace sogen::test
                 return device.execute_ioctl(this->emu, this->context);
             }
 
+            NTSTATUS get_object_property(const std::u16string_view name, const std::array<uint8_t, 16>& format, const uint32_t property_id)
+            {
+                const std::u16string terminated{name};
+                this->emu.memory.write_memory(this->storage + 0x100, terminated.c_str(), (terminated.size() + 1) * sizeof(char16_t));
+
+                object_property_input input{};
+                input.size = sizeof(input);
+                input.name = this->storage + 0x100;
+                input.name_bytes = static_cast<uint32_t>((terminated.size() + 1) * sizeof(char16_t));
+                input.format = format;
+                input.property_id = property_id;
+                this->emu.memory.write_memory(this->storage, &input, sizeof(input));
+
+                this->context.io_control_code = ioctl_get_object_property;
+                this->context.io_status_block.set_address(this->storage + 0x300);
+                this->context.input_buffer = this->storage;
+                this->context.input_buffer_length = sizeof(input);
+                this->context.output_buffer = this->storage + 0x400;
+                this->context.output_buffer_length = 0x400;
+
+                io_device_container device{u"DeviceApi\\CMApi", this->emu, {}};
+                return device.execute_ioctl(this->emu, this->context);
+            }
+
+            NTSTATUS get_interface_alias(const std::u16string_view name, const std::array<uint8_t, 16>& interface_class_guid)
+            {
+                const std::u16string terminated{name};
+                this->emu.memory.write_memory(this->storage + 0x100, terminated.c_str(), (terminated.size() + 1) * sizeof(char16_t));
+
+                interface_alias_input input{};
+                input.size = sizeof(input);
+                input.interface_class = interface_class_guid;
+                input.name = this->storage + 0x100;
+                input.name_bytes = static_cast<uint32_t>((terminated.size() + 1) * sizeof(char16_t));
+                this->emu.memory.write_memory(this->storage, &input, sizeof(input));
+
+                this->context.io_control_code = ioctl_get_device_interface_alias;
+                this->context.io_status_block.set_address(this->storage + 0x300);
+                this->context.input_buffer = this->storage;
+                this->context.input_buffer_length = sizeof(input);
+                this->context.output_buffer = this->storage + 0x400;
+                this->context.output_buffer_length = 0x400;
+
+                io_device_container device{u"DeviceApi\\CMApi", this->emu, {}};
+                return device.execute_ioctl(this->emu, this->context);
+            }
+
             buffer_result list_result()
             {
                 return this->emu.memory.read_memory<buffer_result>(this->storage + 0x200);
+            }
+
+            buffer_result property_or_alias_result()
+            {
+                return this->emu.memory.read_memory<buffer_result>(this->storage + 0x400);
+            }
+
+            std::vector<uint8_t> property_or_alias_data(const uint32_t size) const
+            {
+                std::vector<uint8_t> data(size);
+                this->emu.memory.read_memory(this->storage + 0x410, data.data(), data.size());
+                return data;
+            }
+
+            std::u16string property_or_alias_string(const uint32_t size) const
+            {
+                std::u16string data(size / sizeof(char16_t), u'\0');
+                this->emu.memory.read_memory(this->storage + 0x410, data.data(), size);
+                return data;
             }
 
             device_list_reply device_ids(const uint32_t flags, const std::optional<std::u16string_view> filter = {},
@@ -486,6 +633,108 @@ namespace sogen::test
         EXPECT_EQ(empty, query(0x10000, {}));
     }
 
+    TEST_F(DeviceApiTest, InterfaceAliasUsesTheRequestedClassAndPreservesSameClassResults)
+    {
+        constexpr std::u16string_view source_guid = u"{1F2E3D4C-5B6A-4978-8695-A4B3C2D1E0F0}";
+        constexpr std::u16string_view target_guid = u"{AABBCCDD-1234-5678-8899-AABBCCDDEEFF}";
+        constexpr std::u16string_view device_instance = uR"(ROOT\SOGEN\0000)";
+        constexpr std::array<uint8_t, 16> source_class{0x4c, 0x3d, 0x2e, 0x1f, 0x6a, 0x5b, 0x78, 0x49,
+                                                       0x86, 0x95, 0xa4, 0xb3, 0xc2, 0xd1, 0xe0, 0xf0};
+        constexpr std::array<uint8_t, 16> target_class{0xdd, 0xcc, 0xbb, 0xaa, 0x34, 0x12, 0x78, 0x56,
+                                                       0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+
+        add_interface_registration(this->emu, source_guid, u"Ref", device_instance);
+        add_interface_registration(this->emu, target_guid, u"Ref", device_instance);
+
+        const auto source_link = registered_interface_link(source_guid, u"Ref");
+        ASSERT_EQ(STATUS_SUCCESS, this->get_interface_alias(source_link, source_class));
+        auto reply = this->property_or_alias_result();
+        ASSERT_EQ(STATUS_SUCCESS, reply.status);
+        auto expected_link = source_link;
+        expected_link.push_back(u'\0');
+        EXPECT_EQ(expected_link, this->property_or_alias_string(reply.data_bytes));
+
+        const auto target_link = registered_interface_link(target_guid, u"Ref");
+        ASSERT_EQ(STATUS_SUCCESS, this->get_interface_alias(source_link, target_class));
+        reply = this->property_or_alias_result();
+        ASSERT_EQ(STATUS_SUCCESS, reply.status);
+        expected_link = target_link;
+        expected_link.push_back(u'\0');
+        EXPECT_EQ(expected_link, this->property_or_alias_string(reply.data_bytes));
+    }
+
+    TEST_F(DeviceApiTest, InterfaceAliasHonorsMandatoryDeviceFilters)
+    {
+        constexpr std::u16string_view source_guid = u"{1F2E3D4C-5B6A-4978-8695-A4B3C2D1E0F0}";
+        constexpr std::u16string_view target_guid = u"{AABBCCDD-1234-5678-8899-AABBCCDDEEFF}";
+        constexpr std::u16string_view device_instance = uR"(ROOT\SOGEN\0000)";
+        constexpr std::array<uint8_t, 16> target_class{0xdd, 0xcc, 0xbb, 0xaa, 0x34, 0x12, 0x78, 0x56,
+                                                       0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
+
+        this->emu.process.sid = {0x01, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x15, 0x00, 0x00, 0x00, 0x01, 0x00,
+                                 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0xE9, 0x03, 0x00, 0x00};
+        add_device(this->emu, {.id = std::u16string{device_instance}, .session = token_session_id + 1});
+        add_interface_registration(this->emu, source_guid, u"Ref", device_instance);
+        add_interface_registration(this->emu, target_guid, u"Ref", device_instance);
+
+        const auto source_link = registered_interface_link(source_guid, u"Ref");
+        ASSERT_EQ(STATUS_SUCCESS, this->get_interface_alias(source_link, target_class));
+        auto reply = this->property_or_alias_result();
+        EXPECT_EQ(STATUS_ACCESS_DENIED, reply.status);
+        EXPECT_EQ(0u, reply.data_bytes);
+
+        const auto device_path = std::u16string{enum_path} + std::u16string{device_instance};
+        constexpr uint32_t current_session = token_session_id;
+        set_property(this->emu, device_path + std::u16string{session_id_property}, devprop_type_uint32,
+                     std::as_bytes(std::span{&current_session, 1}));
+        const auto restricted_descriptor = descriptor_with_ace(ACCESS_ALLOWED_ACE_TYPE, 0, enumerate_device_access, administrators_sid);
+        set_property(this->emu, device_path + std::u16string{restricted_sd_property}, devprop_type_security_descriptor,
+                     restricted_descriptor);
+
+        ASSERT_EQ(STATUS_SUCCESS, this->get_interface_alias(source_link, target_class));
+        reply = this->property_or_alias_result();
+        EXPECT_EQ(STATUS_ACCESS_DENIED, reply.status);
+        EXPECT_EQ(0u, reply.data_bytes);
+    }
+
+    TEST_F(DeviceApiTest, InterfaceObjectPropertiesUseRegistrationData)
+    {
+        constexpr std::u16string_view class_guid = u"{1F2E3D4C-5B6A-4978-8695-A4B3C2D1E0F0}";
+        constexpr std::u16string_view device_instance = uR"(ROOT\SOGEN\0000)";
+        constexpr std::array<uint8_t, 16> class_guid_bytes{0x4c, 0x3d, 0x2e, 0x1f, 0x6a, 0x5b, 0x78, 0x49,
+                                                           0x86, 0x95, 0xa4, 0xb3, 0xc2, 0xd1, 0xe0, 0xf0};
+        add_interface_registration(this->emu, class_guid, u"Ref", device_instance);
+        add_interface_registration(this->emu, class_guid, {}, device_instance);
+
+        const auto reference_link = registered_interface_link(class_guid, u"Ref");
+        ASSERT_EQ(STATUS_SUCCESS, this->get_object_property(reference_link, interface_property_format, 4));
+        auto reply = this->property_or_alias_result();
+        ASSERT_EQ(STATUS_SUCCESS, reply.status);
+        EXPECT_EQ(0x0Du, reply.reserved);
+        ASSERT_EQ(class_guid_bytes.size(), reply.data_bytes);
+        EXPECT_EQ(std::vector<uint8_t>(class_guid_bytes.begin(), class_guid_bytes.end()), this->property_or_alias_data(reply.data_bytes));
+
+        ASSERT_EQ(STATUS_SUCCESS, this->get_object_property(reference_link, device_property_format, 256));
+        reply = this->property_or_alias_result();
+        ASSERT_EQ(STATUS_SUCCESS, reply.status);
+        EXPECT_EQ(0x12u, reply.reserved);
+        std::u16string expected_instance{device_instance};
+        expected_instance.push_back(u'\0');
+        EXPECT_EQ(expected_instance, this->property_or_alias_string(reply.data_bytes));
+
+        ASSERT_EQ(STATUS_SUCCESS, this->get_object_property(reference_link, interface_property_format, 5));
+        reply = this->property_or_alias_result();
+        ASSERT_EQ(STATUS_SUCCESS, reply.status);
+        EXPECT_EQ(0x12u, reply.reserved);
+        std::u16string expected_reference{u"Ref"};
+        expected_reference.push_back(u'\0');
+        EXPECT_EQ(expected_reference, this->property_or_alias_string(reply.data_bytes));
+
+        const auto link_without_reference = registered_interface_link(class_guid, {});
+        ASSERT_EQ(STATUS_SUCCESS, this->get_object_property(link_without_reference, interface_property_format, 5));
+        EXPECT_EQ(STATUS_NOT_FOUND, this->property_or_alias_result().status);
+    }
+
     TEST_F(DeviceApiTest, OpensTheInterfaceClassRoot)
     {
         ASSERT_EQ(STATUS_SUCCESS, this->open_class_key({}));
@@ -516,6 +765,23 @@ namespace sogen::test
         ASSERT_EQ(STATUS_SUCCESS, this->open_class_key({.disposition = open_always}, missing_class));
         EXPECT_EQ(STATUS_ACCESS_DENIED, this->result().status);
         EXPECT_EQ(0u, this->result().handle);
+    }
+
+    TEST_F(DeviceApiTest, ClassNamesMustBeGuidStrings)
+    {
+        for (const auto* name : {u"Display", u"{4d36e968-e325-11ce-bfc1-08002be1031}", u"{4d36e968-e325-11ce-bfc1-08002be10318",
+                                 u"{4d36e968+e325-11ce-bfc1-08002be10318}", u"{4d36e968-e325-11ce-bfc1-08002be1031g}",
+                                 u"4d36e968-e325-11ce-bfc1-08002be10318"})
+        {
+            for (const auto disposition : {open_existing, open_always})
+            {
+                ASSERT_EQ(STATUS_SUCCESS, this->open_class_key({.key_type = installer_class, .disposition = disposition}, name));
+                EXPECT_EQ(STATUS_OBJECT_NAME_INVALID, this->result().status) << u16_to_u8(name);
+            }
+        }
+
+        ASSERT_EQ(STATUS_SUCCESS, this->open_class_key({.key_type = installer_class}, u"{4D36E968-E325-11CE-BFC1-08002BE10318}"));
+        EXPECT_EQ(STATUS_SUCCESS, this->result().status);
     }
 
     TEST_F(DeviceApiTest, RejectsMalformedRequests)
@@ -694,6 +960,86 @@ namespace sogen::test
         EXPECT_EQ(multi_sz({uR"(SOGENTEST\MONITOR\0000)"}), query_device_ids(emu, storage, list_by_enumerator, u"SOGENTEST").list);
         EXPECT_EQ(multi_sz({uR"(SOGENTEST\AUDIO\0000)", uR"(SOGENTEST\MONITOR\0000)"}),
                   query_device_ids(emu, storage, list_by_enumerator | list_unfiltered, u"SOGENTEST").list);
+    }
+
+    TEST(ElevatedDeviceApiTest, OpeningAMissingClassAlwaysCreatesIt)
+    {
+        emulator_interfaces interfaces{};
+        interfaces.socket_factory = network::create_static_socket_factory();
+        interfaces.dns_lookup = create_sample_dns_lookup();
+        auto emu = create_emulator({.use_relative_time = true, .elevated = true}, {}, std::move(interfaces));
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        io_device_context context{emu.memory};
+
+        constexpr std::u16string_view missing_class = u"{6a1f2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b}";
+        for (const auto& [key_type, root] : {std::pair{installer_class, std::u16string{installer_classes_path}},
+                                             std::pair{interface_class, std::u16string{interface_classes_path}}})
+        {
+            ASSERT_EQ(STATUS_SUCCESS, send_open_class_key(emu, context, storage, {.key_type = key_type}, missing_class));
+            EXPECT_EQ(STATUS_OBJECT_NAME_NOT_FOUND, emu.memory.read_memory<handle_result>(storage + 0x200).status);
+
+            ASSERT_EQ(STATUS_SUCCESS,
+                      send_open_class_key(emu, context, storage, {.key_type = key_type, .disposition = open_always}, missing_class));
+            const auto created = emu.memory.read_memory<handle_result>(storage + 0x200);
+            ASSERT_EQ(STATUS_SUCCESS, created.status);
+            EXPECT_NE(0u, created.handle);
+
+            const auto parent = emu.registry.get_key({root});
+            ASSERT_TRUE(parent.has_value());
+            std::vector<std::string> names{};
+            for (size_t index = 0; index < emu.registry.get_sub_key_count(*parent); ++index)
+            {
+                if (const auto name = emu.registry.get_sub_key_name(*parent, index))
+                {
+                    names.emplace_back(*name);
+                }
+            }
+            EXPECT_EQ(1, std::ranges::count(names, "{6A1F2B3C-4D5E-4F60-8A1B-2C3D4E5F6A7B}"));
+
+            ASSERT_EQ(STATUS_SUCCESS, send_open_class_key(emu, context, storage, {.key_type = key_type}, missing_class));
+            EXPECT_EQ(STATUS_SUCCESS, emu.memory.read_memory<handle_result>(storage + 0x200).status);
+        }
+    }
+
+    // PiCMOpenClassKey creates a class through ZwCreateKey, so a watch on the class root for new names completes then, and
+    // stays pending while the class it opens always exists already.
+    TEST(ElevatedDeviceApiTest, CreatingAClassCompletesAWatchOnTheClassRoot)
+    {
+        emulator_interfaces interfaces{};
+        interfaces.socket_factory = network::create_static_socket_factory();
+        interfaces.dns_lookup = create_sample_dns_lookup();
+        auto emu = create_emulator({.use_relative_time = true, .elevated = true}, {}, std::move(interfaces));
+        const auto storage = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto thread = emu.process.threads.store(emulator_thread{emu.memory, emu.process, 0, 0, 0x100000, 0, 8, true});
+        emu.vcpu(0).active_thread = emu.process.threads.get(thread);
+        io_device_context context{emu.memory};
+        context.vcpu = &emu.vcpu(0);
+        const syscall_context c{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+
+        constexpr std::u16string_view missing_class = u"{6a1f2b3c-4d5e-4f60-8a1b-2c3d4e5f6a7b}";
+        const auto status_block = storage + 0x400;
+        const auto watch = [&](const handle root) {
+            return syscalls::handle_NtNotifyChangeKey(c, root, {}, 0, 0, status_block, reg_notify_change_name, FALSE, 0, 0, TRUE);
+        };
+        const auto watch_status = [&] { return emu.memory.read_memory<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>>(status_block).Status; };
+
+        for (const auto key_type : {installer_class, interface_class})
+        {
+            ASSERT_EQ(STATUS_SUCCESS, send_open_class_key(emu, context, storage, {.key_type = key_type}));
+            const auto root = make_handle(emu.memory.read_memory<handle_result>(storage + 0x200).handle);
+
+            ASSERT_EQ(STATUS_PENDING, watch(root));
+            ASSERT_EQ(STATUS_SUCCESS,
+                      send_open_class_key(emu, context, storage, {.key_type = key_type, .disposition = open_always}, missing_class));
+            EXPECT_EQ(STATUS_SUCCESS, emu.memory.read_memory<handle_result>(storage + 0x200).status);
+            EXPECT_EQ(STATUS_NOTIFY_ENUM_DIR, watch_status());
+
+            ASSERT_EQ(STATUS_PENDING, watch(root));
+            ASSERT_EQ(STATUS_SUCCESS,
+                      send_open_class_key(emu, context, storage, {.key_type = key_type, .disposition = open_always}, missing_class));
+            EXPECT_EQ(STATUS_SUCCESS, emu.memory.read_memory<handle_result>(storage + 0x200).status);
+            EXPECT_EQ(STATUS_PENDING, watch_status());
+        }
     }
 
     // An empty list is a lone terminator, so a reply under 22 bytes has no room for it. The emulator starts no devices:

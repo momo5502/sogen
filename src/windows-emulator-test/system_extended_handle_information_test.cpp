@@ -1,5 +1,4 @@
-#include "emulation_test_utils.hpp"
-#include <syscall_utils.hpp>
+#include "std_include.hpp"
 
 namespace sogen::syscalls
 {
@@ -106,6 +105,28 @@ namespace sogen::test
         EXPECT_EQ(sentinel, this->emu.memory.read_memory<uint8_t>(this->buffer));
     }
 
+    // ExpQuerySystemInformation's probes take a guard page's guard: one under the buffer or the returned length fails the
+    // query with STATUS_GUARD_PAGE_VIOLATION before anything is written (19041 on the host).
+    TEST_F(SystemExtendedHandleInformationTest, AGuardPageFailsTheQueryWithItsGuard)
+    {
+        const auto guarded = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto guard = [&] {
+            return this->emu.memory.protect_memory(guarded, 0x1000,
+                                                   nt_memory_permission(memory_permission::read_write, memory_permission_ext::guard));
+        };
+
+        this->reset();
+        ASSERT_TRUE(guard());
+        EXPECT_EQ(STATUS_GUARD_PAGE_VIOLATION, this->query(guarded, 0x1000, this->return_length));
+        EXPECT_EQ(0xDEADBEEFu, this->reported_length());
+        EXPECT_FALSE(this->emu.memory.is_guard_page(guarded));
+
+        ASSERT_TRUE(guard());
+        EXPECT_EQ(STATUS_GUARD_PAGE_VIOLATION, this->query(this->buffer, 0x1000, guarded));
+        EXPECT_EQ(sentinel, this->emu.memory.read_memory<uint8_t>(this->buffer));
+        EXPECT_FALSE(this->emu.memory.is_guard_page(guarded));
+    }
+
     TEST_F(SystemExtendedHandleInformationTest, RequiresPointerAlignmentOnceTheBufferHoldsAnEntry)
     {
         this->reset();
@@ -178,6 +199,24 @@ namespace sogen::test
         EXPECT_EQ(event_entry->Object, this->find_entry(event_handle)->Object);
     }
 
+    TEST_F(SystemExtendedHandleInformationTest, DuplicateHandlesReportTheSameObjectAddress)
+    {
+        const auto original = this->emu.process.events.store(event{});
+        const auto duplicate = this->emu.process.events.duplicate(original);
+        ASSERT_TRUE(duplicate);
+        ASSERT_NE(original, *duplicate);
+
+        this->reset();
+        ASSERT_EQ(STATUS_SUCCESS, this->query(this->buffer, 0x10000, this->return_length));
+
+        const auto original_entry = this->find_entry(original);
+        const auto duplicate_entry = this->find_entry(*duplicate);
+        ASSERT_TRUE(original_entry.has_value());
+        ASSERT_TRUE(duplicate_entry.has_value());
+        EXPECT_EQ(original_entry->Object, duplicate_entry->Object);
+        EXPECT_NE(original_entry->HandleValue, duplicate_entry->HandleValue);
+    }
+
     // Window stations, the fixed interactive one NtUserGetProcessWindowStation returns as handle 1 included, and debug
     // objects are executive objects too. Their type indices and full access as Windows 10 19045 reports them for
     // GetProcessWindowStation's handle and NtCreateDebugObject(DEBUG_ALL_ACCESS).
@@ -203,5 +242,19 @@ namespace sogen::test
         ASSERT_TRUE(debug_entry.has_value());
         EXPECT_EQ(15u, debug_entry->ObjectTypeIndex);
         EXPECT_EQ(0x1F000Fu, debug_entry->GrantedAccess);
+    }
+
+    // ObpCaptureHandleInformationEx reports every handle table entry, tokens included, with Windows 10 19045's Token type.
+    TEST_F(SystemExtendedHandleInformationTest, ReportsTokenHandles)
+    {
+        const auto token_handle = this->emu.process.tokens.store(token_object{});
+
+        this->reset();
+        ASSERT_EQ(STATUS_SUCCESS, this->query(this->buffer, 0x10000, this->return_length));
+
+        const auto token_entry = this->find_entry(token_handle);
+        ASSERT_TRUE(token_entry.has_value());
+        EXPECT_EQ(5u, token_entry->ObjectTypeIndex);
+        EXPECT_EQ(0xF01FFu, token_entry->GrantedAccess);
     }
 }

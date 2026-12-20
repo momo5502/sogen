@@ -32,6 +32,8 @@ namespace sogen::gpu_bridge
             return sizeof(VkPhysicalDeviceVulkan12Features);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES:
             return sizeof(VkPhysicalDeviceVulkan13Features);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SYNCHRONIZATION_2_FEATURES:
+            return sizeof(VkPhysicalDeviceSynchronization2Features);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_ENABLE_FEATURES_EXT:
             return sizeof(VkPhysicalDeviceDepthClipEnableFeaturesEXT);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TRANSFORM_FEEDBACK_FEATURES_EXT:
@@ -56,6 +58,10 @@ namespace sogen::gpu_bridge
             return sizeof(VkPhysicalDeviceMaintenance9FeaturesKHR);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES:
             return sizeof(VkPhysicalDeviceVertexAttributeDivisorFeatures);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_FEATURES_EXT:
+            return sizeof(VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MUTABLE_DESCRIPTOR_TYPE_FEATURES_EXT:
+            return sizeof(VkPhysicalDeviceMutableDescriptorTypeFeaturesEXT);
         default:
             return 0;
         }
@@ -111,6 +117,8 @@ namespace sogen::gpu_bridge
             return sizeof(VkPhysicalDeviceVertexAttributeDivisorProperties);
         case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_PROPERTIES_EXT:
             return sizeof(VkPhysicalDeviceVertexAttributeDivisorPropertiesEXT);
+        case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_GRAPHICS_PIPELINE_LIBRARY_PROPERTIES_EXT:
+            return sizeof(VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT);
         default:
             return 0;
         }

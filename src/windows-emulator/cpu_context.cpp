@@ -1,32 +1,79 @@
 #include "std_include.hpp"
 #include "cpu_context.hpp"
+#include "memory_manager.hpp"
 
 namespace sogen
 {
 
     namespace cpu_context
     {
-        void restore(x86_64_cpu& emu, const CONTEXT64& context)
+        uint64_t canonical_address(const uint64_t address)
+        {
+            constexpr int virtual_address_bits = 48;
+            constexpr int upper_bits = 64 - virtual_address_bits;
+            return static_cast<uint64_t>(static_cast<int64_t>(address << upper_bits) >> upper_bits);
+        }
+
+        namespace
+        {
+            struct control_registers
+            {
+                uint16_t code_selector{};
+                uint64_t rip{};
+                uint32_t eflags{};
+            };
+
+            // KiVerifyContextRecord gives a native process's context the 64-bit code selector. KxContextToKframes takes any
+            // other selector than that as the 32-bit one, under which RIP keeps 32 bits, and makes RIP canonical otherwise;
+            // EFlags keeps EFLAGS_USER_SANITIZE with IF set, and SS is always the data selector.
+            control_registers sanitized_control(const CONTEXT64& context, const bool wow64_process, const context_verification verification)
+            {
+                const bool native_code = verification == context_verification::verified && !wow64_process;
+                const auto code_selector = native_code || context.SegCs == user_code_selector ? user_code_selector : wow64_code_selector;
+                return {
+                    .code_selector = code_selector,
+                    .rip = code_selector == wow64_code_selector ? uint64_t{static_cast<uint32_t>(context.Rip)}
+                                                                : canonical_address(context.Rip),
+                    .eflags = (context.EFlags & eflags_user_legal) | eflags_interrupt,
+                };
+            }
+        }
+
+        void sanitize_control(CONTEXT64& context, const bool wow64_process, const context_verification verification)
+        {
+            const auto control = sanitized_control(context, wow64_process, verification);
+            context.SegCs = control.code_selector;
+            context.SegSs = user_data_selector;
+            context.Rip = control.rip;
+            context.EFlags = control.eflags;
+        }
+
+        void restore(x86_64_cpu& emu, const CONTEXT64& context, const bool wow64_process, const context_verification verification)
         {
             if ((context.ContextFlags & CONTEXT_DEBUG_REGISTERS_64) == CONTEXT_DEBUG_REGISTERS_64)
             {
-                emu.reg(x86_register::dr0, context.Dr0);
-                emu.reg(x86_register::dr1, context.Dr1);
-                emu.reg(x86_register::dr2, context.Dr2);
-                emu.reg(x86_register::dr3, context.Dr3);
-                emu.reg(x86_register::dr6, context.Dr6);
-                emu.reg(x86_register::dr7, context.Dr7);
+                // KxContextToKframes drops a user context's breakpoints above the highest user address, clears DR6 and
+                // keeps DR7_LEGAL of DR7's low half.
+                const auto user_address = [](const uint64_t address) { return address > MAX_ALLOCATION_ADDRESS ? uint64_t{0} : address; };
+                emu.reg(x86_register::dr0, user_address(context.Dr0));
+                emu.reg(x86_register::dr1, user_address(context.Dr1));
+                emu.reg(x86_register::dr2, user_address(context.Dr2));
+                emu.reg(x86_register::dr3, user_address(context.Dr3));
+                emu.reg(x86_register::dr6, uint64_t{0});
+                emu.reg(x86_register::dr7, uint64_t{static_cast<uint32_t>(context.Dr7) & dr7_legal});
             }
 
             if ((context.ContextFlags & CONTEXT_CONTROL_64) == CONTEXT_CONTROL_64)
             {
-                emu.reg<uint16_t>(x86_register::ss, context.SegSs);
-                emu.reg<uint16_t>(x86_register::cs, context.SegCs);
+                const auto control = sanitized_control(context, wow64_process, verification);
 
-                emu.reg(x86_register::rip, context.Rip);
+                emu.reg<uint16_t>(x86_register::ss, user_data_selector);
+                emu.reg<uint16_t>(x86_register::cs, control.code_selector);
+
+                emu.reg(x86_register::rip, control.rip);
                 emu.reg(x86_register::rsp, context.Rsp);
 
-                emu.reg<uint32_t>(x86_register::eflags, context.EFlags);
+                emu.reg<uint32_t>(x86_register::eflags, control.eflags | eflags_always_one);
             }
 
             if ((context.ContextFlags & CONTEXT_INTEGER_64) == CONTEXT_INTEGER_64)
@@ -58,39 +105,48 @@ namespace sogen
 
             if ((context.ContextFlags & CONTEXT_FLOATING_POINT_64) == CONTEXT_FLOATING_POINT_64)
             {
-                emu.reg<uint16_t>(x86_register::fpcw, context.FltSave.ControlWord);
-                emu.reg<uint16_t>(x86_register::fpsw, context.FltSave.StatusWord);
-                emu.reg<uint16_t>(x86_register::fptag, context.FltSave.TagWord);
-
-                for (int i = 0; i < 8; i++)
+                // KxContextToKframes takes the XMM registers and MXCSR (kept to KiMxCsrMask) from the context and keeps
+                // what a user context may set of FltSave's control word; fxrstor then loads FltSave without its MXCSR.
+                x86_64_cpu::floating_point_state state{};
+                state.control_word = static_cast<uint16_t>((context.FltSave.ControlWord & x87_control_legal) | x87_control_always_one);
+                state.status_word = context.FltSave.StatusWord;
+                state.tag_word = context.FltSave.TagWord;
+                state.mxcsr = context.MxCsr & mxcsr_legal;
+                for (size_t i = 0; i < state.st.size(); ++i)
                 {
-                    const auto reg = static_cast<x86_register>(static_cast<int>(x86_register::st0) + i);
-                    emu.reg<M128A>(reg, context.FltSave.FloatRegisters[i]);
+                    std::memcpy(state.st[i].data(), &context.FltSave.FloatRegisters[i], state.st[i].size());
                 }
+
+                for (size_t i = 0; i < state.xmm.size(); ++i)
+                {
+                    std::memcpy(state.xmm[i].data(), &(&context.Xmm0)[i], state.xmm[i].size());
+                }
+
+                emu.write_floating_point_state(state);
             }
 
-            if ((context.ContextFlags & CONTEXT_XSTATE_64) == CONTEXT_XSTATE_64)
-            {
-                emu.reg<uint32_t>(x86_register::mxcsr, context.MxCsr);
-
-                for (int i = 0; i < 16; i++)
-                {
-                    const auto reg = static_cast<x86_register>(static_cast<int>(x86_register::xmm0) + i);
-                    emu.reg<M128A>(reg, (&context.Xmm0)[i]);
-                }
-            }
+            // CONTEXT_XSTATE's AVX and later state is in the CONTEXT_EX area after the record (KxContextToKframes
+            // restores it with RtlXRestoreS), which this does not read.
         }
 
         void save(x86_64_cpu& emu, CONTEXT64& context)
         {
             if ((context.ContextFlags & CONTEXT_DEBUG_REGISTERS_64) == CONTEXT_DEBUG_REGISTERS_64)
             {
-                context.Dr0 = emu.reg(x86_register::dr0);
-                context.Dr1 = emu.reg(x86_register::dr1);
-                context.Dr2 = emu.reg(x86_register::dr2);
-                context.Dr3 = emu.reg(x86_register::dr3);
-                context.Dr6 = emu.reg(x86_register::dr6);
-                context.Dr7 = emu.reg(x86_register::dr7);
+                // KeContextFromKframes reports the debug registers only while DR7 enables a breakpoint (DR7_ACTIVE: L0-L3,
+                // LE, GE), and KeCopyLastBranchInformation the last-branch records only once DR7.LE recorded some.
+                const auto dr7 = emu.reg(x86_register::dr7);
+                const auto active = (dr7 & dr7_active) != 0;
+                context.Dr0 = active ? emu.reg(x86_register::dr0) : 0;
+                context.Dr1 = active ? emu.reg(x86_register::dr1) : 0;
+                context.Dr2 = active ? emu.reg(x86_register::dr2) : 0;
+                context.Dr3 = active ? emu.reg(x86_register::dr3) : 0;
+                context.Dr6 = active ? emu.reg(x86_register::dr6) : 0;
+                context.Dr7 = active ? dr7 : 0;
+                context.LastBranchToRip = 0;
+                context.LastBranchFromRip = 0;
+                context.LastExceptionToRip = 0;
+                context.LastExceptionFromRip = 0;
             }
 
             if ((context.ContextFlags & CONTEXT_CONTROL_64) == CONTEXT_CONTROL_64)
@@ -131,24 +187,33 @@ namespace sogen
 
             if ((context.ContextFlags & CONTEXT_FLOATING_POINT_64) == CONTEXT_FLOATING_POINT_64)
             {
-                context.FltSave.ControlWord = emu.reg<uint16_t>(x86_register::fpcw);
-                context.FltSave.StatusWord = emu.reg<uint16_t>(x86_register::fpsw);
-                context.FltSave.TagWord = static_cast<BYTE>(emu.reg<uint16_t>(x86_register::fptag));
-                for (int i = 0; i < 8; i++)
+                // KeContextFromKframes fxsaves the thread's state into FltSave, takes the XMM registers from its frames
+                // and gives MxCsr and FltSave.MxCsr the frame's MXCSR.
+                x86_64_cpu::floating_point_state state{};
+                emu.read_floating_point_state(state);
+                context.MxCsr = state.mxcsr;
+                context.FltSave.ControlWord = state.control_word;
+                context.FltSave.StatusWord = state.status_word;
+                context.FltSave.TagWord = static_cast<BYTE>(state.tag_word);
+                context.FltSave.MxCsr = state.mxcsr;
+                context.FltSave.MxCsr_Mask = mxcsr_legal;
+                for (size_t i = 0; i < state.st.size(); ++i)
                 {
-                    const auto reg = static_cast<x86_register>(static_cast<int>(x86_register::st0) + i);
-                    context.FltSave.FloatRegisters[i] = emu.reg<M128A>(reg);
+                    std::memcpy(&context.FltSave.FloatRegisters[i], state.st[i].data(), state.st[i].size());
+                }
+
+                for (size_t i = 0; i < state.xmm.size(); ++i)
+                {
+                    std::memcpy(&(&context.Xmm0)[i], state.xmm[i].data(), state.xmm[i].size());
                 }
             }
 
             if ((context.ContextFlags & CONTEXT_XSTATE_64) == CONTEXT_XSTATE_64)
             {
-                context.MxCsr = emu.reg<uint32_t>(x86_register::mxcsr);
-                for (int i = 0; i < 16; i++)
-                {
-                    const auto reg = static_cast<x86_register>(static_cast<int>(x86_register::xmm0) + i);
-                    (&context.Xmm0)[i] = emu.reg<M128A>(reg);
-                }
+                // KeContextFromKframes reports the frame's MXCSR with the extended state too.
+                const auto mxcsr = emu.reg<uint32_t>(x86_register::mxcsr);
+                context.MxCsr = mxcsr;
+                context.FltSave.MxCsr = mxcsr;
             }
         }
 

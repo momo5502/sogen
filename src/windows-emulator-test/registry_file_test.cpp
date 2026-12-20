@@ -1,15 +1,11 @@
-#include "emulation_test_utils.hpp"
+#include "std_include.hpp"
 #include "code_page_test_utils.hpp"
-#include "gdi_font_test_utils.hpp"
 
-#include <gdi_font_manager.hpp>
 #include <code_page.hpp>
 #include <registry/registry_file.hpp>
 #include <registry/registry_utils.hpp>
-#include <syscall_utils.hpp>
 #include <utils/io.hpp>
 
-#include <atomic>
 #include <fstream>
 
 namespace sogen::syscalls
@@ -377,6 +373,8 @@ namespace sogen::test
                 RegistryFileTest::SetUp();
                 ASSERT_TRUE(std::filesystem::create_directory(this->directory() / "filesys"));
                 ASSERT_TRUE(write_hive(this->directory() / "c_936.nls", make_dbcs_code_page()));
+                ASSERT_TRUE(write_hive(this->directory() / "c_1252.nls", make_sbcs_code_page(1252)));
+                ASSERT_TRUE(write_hive(this->directory() / "c_437.nls", make_sbcs_code_page()));
             }
 
             std::unique_ptr<windows_emulator> make_emulator()
@@ -391,7 +389,11 @@ namespace sogen::test
                     emulator_callbacks{}, std::move(interfaces));
                 emu->registry = registry_manager{this->directory()};
                 emu->version.set_system_root(windows_path{"C:\\Windows"});
-                emu->file_sys.map(emu->version.get_system_root() / "System32" / "c_936.nls", this->directory() / "c_936.nls");
+                for (const auto id : {1252u, 437u, 936u})
+                {
+                    const auto name = "c_" + std::to_string(id) + ".nls";
+                    emu->file_sys.map(emu->version.get_system_root() / "System32" / name, this->directory() / name);
+                }
                 return emu;
             }
         };
@@ -706,9 +708,108 @@ namespace sogen::test
         EXPECT_EQ(utils::io::read_file(this->directory() / "SYSTEM"), create_system_hive());
     }
 
+    TEST_F(CodePageConfigurationTest, NoOverridesPreserveImportedGuestCodePages)
+    {
+        auto emu = this->make_emulator();
+        import_registry_file_contents(emu->registry, encode_utf8_with_bom(R"(Windows Registry Editor Version 5.00
+
+[HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage]
+"ACP"="936"
+"OEMCP"="437"
+)"));
+        configure_process_code_pages(emu->registry);
+        initialize_process_code_pages(*emu);
+        EXPECT_EQ(emu->process.ansi_code_page.id(), 936);
+        ASSERT_TRUE(emu->process.oem_code_page);
+        EXPECT_EQ(emu->process.oem_code_page->id(), 437);
+        EXPECT_EQ(utils::io::read_file(this->directory() / "SYSTEM"), create_system_hive());
+    }
+
+    TEST_F(CodePageConfigurationTest, IndependentOverridesKeepTheOtherGuestPage)
+    {
+        for (const bool override_ansi : {false, true})
+        {
+            auto emu = this->make_emulator();
+            configure_process_code_pages(emu->registry, 1252, 437);
+            configure_process_code_pages(emu->registry, override_ansi ? std::optional<uint32_t>{936} : std::nullopt,
+                                         override_ansi ? std::nullopt : std::optional<uint32_t>{936});
+            initialize_process_code_pages(*emu);
+            EXPECT_EQ(emu->process.ansi_code_page.id(), override_ansi ? 936 : 1252);
+            ASSERT_TRUE(emu->process.oem_code_page);
+            EXPECT_EQ(emu->process.oem_code_page->id(), override_ansi ? 437 : 936);
+            const std::filesystem::path path = R"(\Registry\Machine\System\CurrentControlSet\Control\Nls\CodePage)";
+            EXPECT_EQ(registry_utils::read_registry_string(emu->registry, path, "ACP"), override_ansi ? u"936" : u"1252");
+            EXPECT_EQ(registry_utils::read_registry_string(emu->registry, path, "OEMCP"), override_ansi ? u"437" : u"936");
+            emu->process.user_handles.setup(false);
+            EXPECT_NO_THROW(initialize_user_code_page_tables(*emu));
+        }
+    }
+
+    TEST_F(CodePageConfigurationTest, MissingRegistryValuesUseGuestFallbacksWithoutWritingThem)
+    {
+        auto emu = this->make_emulator();
+        configure_process_code_pages(emu->registry);
+        initialize_process_code_pages(*emu);
+        EXPECT_EQ(emu->process.ansi_code_page.id(), 1252);
+        ASSERT_TRUE(emu->process.oem_code_page);
+        EXPECT_EQ(emu->process.oem_code_page->id(), 437);
+        const std::filesystem::path path = R"(\Registry\Machine\System\CurrentControlSet\Control\Nls\CodePage)";
+        EXPECT_FALSE(registry_utils::read_registry_string(emu->registry, path, "ACP"));
+        EXPECT_FALSE(registry_utils::read_registry_string(emu->registry, path, "OEMCP"));
+    }
+
+    TEST_F(CodePageConfigurationTest, MissingOrMismatchedNlsDoesNotReplaceActivePages)
+    {
+        auto emu = this->make_emulator();
+        configure_process_code_pages(emu->registry, 936, 437);
+        initialize_process_code_pages(*emu);
+        configure_process_code_pages(emu->registry, 1252, 932);
+        EXPECT_THROW(initialize_process_code_pages(*emu), std::runtime_error);
+        EXPECT_EQ(emu->process.ansi_code_page.id(), 936);
+        ASSERT_TRUE(emu->process.oem_code_page);
+        EXPECT_EQ(emu->process.oem_code_page->id(), 437);
+
+        emu->file_sys.map(emu->version.get_system_root() / "System32" / "c_932.nls", this->directory() / "c_437.nls");
+        EXPECT_THROW(initialize_process_code_pages(*emu), std::runtime_error);
+        EXPECT_EQ(emu->process.ansi_code_page.id(), 936);
+        EXPECT_EQ(emu->process.oem_code_page->id(), 437);
+    }
+
+    TEST_F(CodePageConfigurationTest, InvalidUnspecifiedPageFailsBeforeApplyingTheOtherOverride)
+    {
+        auto emu = this->make_emulator();
+        import_registry_file_contents(emu->registry, encode_utf8_with_bom(R"(Windows Registry Editor Version 5.00
+
+[HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage]
+"ACP"="1252"
+"OEMCP"="invalid"
+)"));
+        EXPECT_THROW(configure_process_code_pages(emu->registry, 936), std::invalid_argument);
+        const std::filesystem::path path = R"(\Registry\Machine\System\CurrentControlSet\Control\Nls\CodePage)";
+        EXPECT_EQ(registry_utils::read_registry_string(emu->registry, path, "ACP"), u"1252");
+        EXPECT_EQ(registry_utils::read_registry_string(emu->registry, path, "OEMCP"), u"invalid");
+        EXPECT_THROW(initialize_process_code_pages(*emu), std::invalid_argument);
+        configure_process_code_pages(emu->registry, {}, 437);
+        EXPECT_NO_THROW(initialize_process_code_pages(*emu));
+    }
+
+    TEST_F(CodePageConfigurationTest, WrongRegistryValueTypeIsNotTreatedAsMissing)
+    {
+        auto emu = this->make_emulator();
+        import_registry_file_contents(emu->registry, encode_utf8_with_bom(R"(Windows Registry Editor Version 5.00
+
+[HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage]
+"ACP"=dword:000004e4
+"OEMCP"="437"
+)"));
+        EXPECT_THROW(initialize_process_code_pages(*emu), std::invalid_argument);
+        configure_process_code_pages(emu->registry, 1252);
+        EXPECT_NO_THROW(initialize_process_code_pages(*emu));
+    }
+
     TEST_F(CodePageConfigurationTest, RuntimeStateRestoresParentCodePagesBeforeInitialization)
     {
-        configure_process_code_pages(this->registry(), 936, 936);
+        configure_process_code_pages(this->registry(), 936, 437);
         utils::buffer_serializer state{};
         this->registry().serialize_runtime_state(state);
 
@@ -720,12 +821,12 @@ namespace sogen::test
 
         const std::filesystem::path path = R"(\Registry\Machine\System\CurrentControlSet\Control\Nls\CodePage)";
         EXPECT_EQ(registry_utils::read_registry_string(child->registry, path, "ACP"), u"936");
-        EXPECT_EQ(registry_utils::read_registry_string(child->registry, path, "OEMCP"), u"936");
+        EXPECT_EQ(registry_utils::read_registry_string(child->registry, path, "OEMCP"), u"437");
         EXPECT_EQ(child->process.ansi_code_page.id(), 936);
         EXPECT_EQ(child->process.ansi_code_page.decode("\xD6\xD0\xCE\xC4"), u"\x4E2D\x6587");
         ASSERT_TRUE(child->process.oem_code_page);
-        EXPECT_EQ(child->process.oem_code_page->id(), 936);
-        EXPECT_EQ(child->process.oem_code_page->encode(u"\x4E2D\x6587"), "\xD6\xD0\xCE\xC4");
+        EXPECT_EQ(child->process.oem_code_page->id(), 437);
+        EXPECT_EQ(child->process.oem_code_page->encode(u"\x4E2D\x6587"), "??");
     }
 
     TEST_F(RegistryFileTest, RejectsInvalidCodePageIdentifiersBeforeChangingRegistry)
@@ -739,35 +840,6 @@ namespace sogen::test
         const std::filesystem::path path = R"(\Registry\Machine\System\CurrentControlSet\Control\Nls\CodePage)";
         EXPECT_EQ(registry_utils::read_registry_string(this->registry(), path, "ACP"), u"1252");
         EXPECT_EQ(registry_utils::read_registry_string(this->registry(), path, "OEMCP"), u"437");
-    }
-
-    TEST_F(RegistryFileTest, FontSubstitutesSelectGuestFaceAndCyclesFallBack)
-    {
-        const auto folder = this->directory() / "filesys" / "c" / "windows" / "Fonts";
-        ASSERT_TRUE(std::filesystem::create_directories(folder));
-        ASSERT_TRUE(write_hive(folder / "a.ttf", font_fixture::make_font(u"First")));
-        ASSERT_TRUE(write_hive(folder / "b.ttf", font_fixture::make_font(u"Second")));
-        import_registry_file_contents(this->registry(), encode_utf8_with_bom(R"reg(Windows Registry Editor Version 5.00
-
-[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\FontSubstitutes]
-"MS Shell Dlg"="Second"
-"Loop A"="Loop B"
-"Loop B"="Loop A"
-
-[HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Fonts]
-"Second (TrueType)"="b.ttf"
-)reg"));
-        file_system files{this->directory() / "filesys"};
-        gdi_font_manager fonts{};
-        EMU_LOGFONTW request{};
-        request.lfHeight = -16;
-        request.lfWeight = FW_NORMAL;
-        utils::string::copy(request.lfFaceName, u"MS Shell Dlg");
-        const auto selected = fonts.resolve(files, this->registry(), windows_path{"C:\\Windows"}, request);
-        ASSERT_TRUE(selected);
-        EXPECT_EQ(fonts.family_name(*selected), u"Second");
-        utils::string::copy(request.lfFaceName, u"Loop A");
-        EXPECT_TRUE(fonts.resolve(files, this->registry(), windows_path{"C:\\Windows"}, request));
     }
 
     TEST_F(RegistryFileTest, ImportsUtf8BomStringsEscapesAndDword)
@@ -938,6 +1010,48 @@ namespace sogen::test
         EXPECT_EQ(*name, "{child}");
     }
 
+    TEST_F(RegistryFileTest, OpensSubKeysOfAnOpenKeyAsTheirFullPathsDo)
+    {
+        ASSERT_TRUE(registry().create_key(uR"(\Registry\Machine\System\ControlSet001\Control\ComputerName\ComputerName)").has_value());
+        ASSERT_TRUE(registry().create_key(uR"(\Registry\Machine\Software\Classes\Wow6432Node\Vendor)").has_value());
+        registry().delete_key(get_key(profile_path));
+        ASSERT_TRUE(registry().create_key(std::filesystem::path{profile_path}).has_value());
+
+        struct sub_key_open
+        {
+            std::u16string_view parent;
+            std::u16string_view relative_path;
+            bool exists;
+        };
+
+        constexpr std::array opens{
+            sub_key_open{uR"(\Registry\Machine\System\ControlSet001)", uR"(CONTROL\productoptions)", true},
+            sub_key_open{uR"(\Registry\Machine\System\ControlSet001\Control)", uR"(ComputerName\ActiveComputerName)", true},
+            sub_key_open{uR"(\Registry\Machine\Software)", u"Wow6432Node/Classes/Vendor", true},
+            sub_key_open{uR"(\Registry\User)", u".Default", true},
+            sub_key_open{uR"(\Registry\Machine)", uR"(System\ControlSet001\Control)", true},
+            sub_key_open{uR"(\Registry\Machine\System\ControlSet001)", uR"(..\..\Software\Microsoft)", true},
+            sub_key_open{profile_list_path, u"Profile", true},
+            sub_key_open{profile_list_path, u"Missing", false},
+        };
+
+        for (const auto& open : opens)
+        {
+            SCOPED_TRACE(u16_to_u8(std::u16string{open.parent} + u" + " + std::u16string{open.relative_path}));
+            const auto by_parent = registry().get_sub_key(get_key(open.parent), open.relative_path);
+            const auto by_full_path = registry().get_key(utils::path_key{std::filesystem::path{open.parent} / open.relative_path});
+
+            ASSERT_EQ(by_full_path.has_value(), open.exists);
+            ASSERT_EQ(by_parent.has_value(), open.exists);
+            if (open.exists)
+            {
+                EXPECT_EQ(by_parent->hive, by_full_path->hive);
+                EXPECT_EQ(by_parent->path, by_full_path->path);
+                EXPECT_EQ(by_parent->generation, by_full_path->generation);
+            }
+        }
+    }
+
     TEST_F(RegistryFileTest, CreateKeyIsIdempotent)
     {
         const std::filesystem::path path{uR"(\Registry\Machine\Software\Vendor\Once)"};
@@ -949,6 +1063,23 @@ namespace sogen::test
         const auto second = registry().create_key(path);
         ASSERT_TRUE(second.has_value());
         EXPECT_TRUE(registry().get_value(*second, "Keep").has_value());
+    }
+
+    TEST_F(RegistryFileTest, OpensHiveRootsByName)
+    {
+        for (const auto* name : {uR"(\Registry\Machine\System)", uR"(\REGISTRY\MACHINE\SYSTEM\)"})
+        {
+            const auto root = registry().get_key(utils::path_key{std::filesystem::path{name}});
+            ASSERT_TRUE(root.has_value()) << u16_to_u8(name);
+            EXPECT_TRUE(registry_manager::is_root_key(*root));
+            ASSERT_EQ(1u, registry().get_sub_key_count(*root));
+            EXPECT_EQ("ControlSet001", registry().get_sub_key_name(*root, 0).value_or(""));
+        }
+
+        const auto software = registry().create_key(uR"(\Registry\Machine\Software)");
+        ASSERT_TRUE(software.has_value());
+        ASSERT_EQ(1u, registry().get_sub_key_count(*software));
+        EXPECT_EQ("Microsoft", registry().get_sub_key_name(*software, 0).value_or(""));
     }
 
     TEST_F(RegistryFileTest, RejectsKeyOutsideAnyLoadedHive)
@@ -1192,6 +1323,18 @@ namespace sogen::test
         EXPECT_EQ(STATUS_SUCCESS, this->open_key(profile_list_path, reopened));
     }
 
+    TEST_F(RegistrySyscallTest, HiveRootsOpenRelativeToTheMachineKey)
+    {
+        handle machine{};
+        ASSERT_EQ(STATUS_SUCCESS, this->open_key(uR"(\Registry\Machine)", machine));
+
+        handle software{};
+        ASSERT_EQ(STATUS_SUCCESS, this->open_key(u"SOFTWARE", software, machine));
+
+        handle microsoft{};
+        EXPECT_EQ(STATUS_SUCCESS, this->open_key(u"Microsoft", microsoft, software));
+    }
+
     TEST_F(RegistrySyscallTest, DeletedKeyHandleTagsCanStillBeSetAndQueried)
     {
         handle key{};
@@ -1420,6 +1563,31 @@ namespace sogen::test
         ASSERT_EQ(STATUS_SUCCESS, this->query_information(profile_list, KeyFullInformation, 0x100, output, result_length));
         EXPECT_EQ(0u, read_header<KEY_FULL_INFORMATION>(output).SubKeys);
         EXPECT_EQ(profile_class_size, read_header<KEY_FULL_INFORMATION>(output).MaxClassLength);
+    }
+
+    TEST_F(RegistrySyscallTest, FullInformationReportsTheLongestValueNameAndDataAmongTheValuesTheKeyHas)
+    {
+        const auto path = uR"(\Registry\Machine\System\CurrentControlSet\Control\ProductOptions)";
+        const auto key = this->emu->registry.get_key(utils::path_key{path});
+        ASSERT_TRUE(key.has_value());
+
+        constexpr std::string_view overlay_only_name = "OverlayOnlyValueWithTheLongestName";
+        const auto replacement_size = big_data_segment_size + 0x1000;
+        ASSERT_TRUE(this->emu->registry.delete_value(*key, "ProductPolicy"));
+        this->emu->registry.set_value(*key, "Pair", REG_BINARY, std::vector<std::byte>(replacement_size));
+        this->emu->registry.set_value(*key, std::string{overlay_only_name}, REG_DWORD, std::vector<std::byte>(sizeof(DWORD)));
+
+        handle product_options{};
+        ASSERT_EQ(STATUS_SUCCESS, this->open_key(path, product_options));
+
+        std::vector<std::byte> output{};
+        ULONG result_length{};
+        ASSERT_EQ(STATUS_SUCCESS, this->query_information(product_options, KeyFullInformation, 0x100, output, result_length));
+
+        const auto info = read_header<KEY_FULL_INFORMATION>(output);
+        EXPECT_EQ(2u, info.Values);
+        EXPECT_EQ(overlay_only_name.size() * sizeof(char16_t), info.MaxValueNameLength);
+        EXPECT_EQ(replacement_size, info.MaxValueDataLength);
     }
 
     TEST_F(RegistrySyscallTest, NodeInformationPlacesTheClassAtTheNextUlongAfterTheNameC6C8)

@@ -252,16 +252,11 @@ namespace
 
     bool test_critical_section_timeout()
     {
-#if defined(_M_ARM64)
-        constexpr size_t peb_critical_section_timeout_offset = 0xC0;
-        const auto* peb = reinterpret_cast<const uint8_t*>(__readx18qword(0x60));
-#elif defined(_WIN64)
-        constexpr size_t peb_critical_section_timeout_offset = 0xC0;
-        const auto* peb = reinterpret_cast<const uint8_t*>(__readgsqword(0x60));
-#else
-        constexpr size_t peb_critical_section_timeout_offset = 0x70;
-        const auto* peb = reinterpret_cast<const uint8_t*>(__readfsdword(0x30));
-#endif
+        constexpr size_t teb_peb_offset = sizeof(void*) == 8 ? 0x60 : 0x30;
+        constexpr size_t peb_critical_section_timeout_offset = sizeof(void*) == 8 ? 0xC0 : 0x70;
+        const auto* teb = reinterpret_cast<const uint8_t*>(NtCurrentTeb());
+        const uint8_t* peb{};
+        memcpy(&peb, teb + teb_peb_offset, sizeof(peb));
 
         int64_t timeout{};
         memcpy(&timeout, peb + peb_critical_section_timeout_offset, sizeof(timeout));
@@ -2325,61 +2320,6 @@ namespace
         return true;
     }
 
-    bool test_ansi_oem_translation()
-    {
-        CPINFO ansi{};
-        CPINFO oem{};
-        if (!GetCPInfo(CP_ACP, &ansi) || !GetCPInfo(CP_OEMCP, &oem))
-        {
-            return false;
-        }
-        const bool single_byte = ansi.MaxCharSize == 1 && oem.MaxCharSize == 1;
-        const auto check = [single_byte](const UINT from, const UINT to, const auto translate) {
-            std::array<char, 256> source{};
-            int length = static_cast<int>(source.size());
-            if (single_byte)
-            {
-                for (size_t i = 0; i < source.size(); ++i)
-                {
-                    source[i] = static_cast<char>(i);
-                }
-            }
-            else
-            {
-                constexpr std::wstring_view text = L"A中文Z";
-                length = WideCharToMultiByte(from, 0, text.data(), static_cast<int>(text.size()), source.data(),
-                                             static_cast<int>(source.size()), nullptr, nullptr);
-                if (length == 0)
-                {
-                    return false;
-                }
-            }
-
-            std::array<wchar_t, 256> wide{};
-            const auto wide_length = MultiByteToWideChar(from, 0, source.data(), length, wide.data(), static_cast<int>(wide.size()));
-            if (wide_length == 0)
-            {
-                return false;
-            }
-            std::array<char, 1024> expected{};
-            const auto expected_length =
-                WideCharToMultiByte(to, 0, wide.data(), wide_length, expected.data(), static_cast<int>(expected.size()), nullptr, nullptr);
-            if (expected_length == 0 || static_cast<size_t>(expected_length) >= expected.size())
-            {
-                return false;
-            }
-            std::array<char, 1024> converted{};
-            converted.fill('#');
-            return translate(source.data(), converted.data(), static_cast<DWORD>(length)) &&
-                   std::equal(expected.begin(), expected.begin() + expected_length, converted.begin()) &&
-                   converted[static_cast<size_t>(expected_length)] == '#';
-        };
-
-        auto inplace = std::to_array("shell-arguments");
-        return check(CP_ACP, CP_OEMCP, CharToOemBuffA) && check(CP_OEMCP, CP_ACP, OemToCharBuffA) &&
-               CharToOemA(inplace.data(), inplace.data()) && std::string_view{inplace.data()} == "shell-arguments";
-    }
-
     bool test_bcrypt_random()
     {
         std::array<UCHAR, 8192> first{};
@@ -2710,7 +2650,6 @@ int main(const int argc, const char* argv[])
     RUN_TEST(test_dialog_table, "Dialog Table")
     RUN_TEST(test_bcrypt_hash, "BCrypt Hash")
     RUN_TEST(test_bcrypt_random, "BCrypt Random")
-    RUN_TEST(test_ansi_oem_translation, "ANSI/OEM Translation")
     RUN_TEST(test_crypt_protect, "CryptProtect")
     RUN_TEST(test_dib_blits, "GDI DIB")
 

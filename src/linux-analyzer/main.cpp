@@ -96,7 +96,7 @@ namespace sogen
 
             if (opts.use_gdb)
             {
-                const auto address = network::address{"127.0.0.1:28960", AF_INET};
+                const auto address = network::address{"127.0.0.1", 28960};
                 printf("Waiting for GDB connection on %s...\n", address.to_string().c_str());
 
                 linux_x64_gdb_stub_handler handler{linux_emu};

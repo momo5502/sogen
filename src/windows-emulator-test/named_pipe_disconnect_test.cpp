@@ -1,9 +1,4 @@
-#include "emulation_test_utils.hpp"
-#include <devices/named_pipe.hpp>
-#include <emulator_utils.hpp>
-#include <syscall_utils.hpp>
-#include <limits>
-#include <gtest/gtest.h>
+#include "std_include.hpp"
 
 namespace sogen::syscalls
 {
@@ -366,6 +361,7 @@ namespace sogen::test
         this->emu->process.devices.get(client)->serialize(snapshot);
         utils::buffer_deserializer input{snapshot};
         input.register_factory<guest_machine_wrapper>([&] { return guest_machine_wrapper{this->emu->emu()}; });
+        input.register_factory<windows_emulator_wrapper>([&] { return windows_emulator_wrapper{*this->emu}; });
         this->emu->process.devices.get(server)->deserialize(input);
         this->emu->process.devices.get(client)->deserialize(input);
 

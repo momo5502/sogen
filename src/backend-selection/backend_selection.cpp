@@ -3,6 +3,9 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string_view>
+#if defined(SOGEN_ENABLE_SECCOMP)
+#include <seccomp_emulator.hpp>
+#endif
 #if !defined(_M_ARM64)
 #include <unicorn_x86_64_emulator.hpp>
 #include <unicorn_arm64_emulator.hpp>
@@ -10,6 +13,10 @@
 
 #if SOGEN_ENABLE_RUST_CODE
 #include <icicle_x86_64_emulator.hpp>
+#endif
+
+#if defined(SOGEN_ENABLE_UMI)
+#include <umi_x86_64_emulator.hpp>
 #endif
 
 #if defined(_M_ARM64) && !defined(__MINGW64__)
@@ -63,6 +70,11 @@ namespace sogen
                 break;
 #endif
 
+#if defined(SOGEN_ENABLE_UMI)
+            case backend_type::umi:
+                return umi::create_x86_64_emulator(vcpu_count);
+#endif
+
 #if defined(__linux__) && !defined(__ANDROID__) && (defined(__x86_64__) || defined(__amd64__))
             case backend_type::kvm:
                 return kvm::create_x86_64_emulator();
@@ -113,6 +125,11 @@ namespace sogen
         std::unique_ptr<arm64_emulator> emulator{};
         switch (backend)
         {
+#if defined(SOGEN_ENABLE_SECCOMP)
+        case backend_type::seccomp:
+            emulator = seccomp::create_arm64_emulator();
+            break;
+#endif
 #if !defined(_M_ARM64)
         case backend_type::unicorn:
             emulator = unicorn::create_arm64_emulator();
@@ -148,6 +165,13 @@ namespace sogen
 
     backend_type get_arm64_emulator_backend_from_environment()
     {
+#if defined(SOGEN_ENABLE_SECCOMP)
+        const auto* seccomp_backend = getenv("EMULATOR_SECCOMP");
+        if (seccomp_backend && (seccomp_backend == "1"sv || seccomp_backend == "true"sv))
+        {
+            return backend_type::seccomp;
+        }
+#endif
 #if defined(_M_ARM64) && !defined(__MINGW64__)
         return backend_type::whp;
 #else
@@ -235,6 +259,14 @@ namespace sogen
             if (env && (env == "1"sv || env == "true"sv))
             {
                 backend = backend_type::hvf;
+            }
+        }
+
+        {
+            const auto* env = getenv("EMULATOR_UMI");
+            if (env && (env == "1"sv || env == "true"sv))
+            {
+                backend = backend_type::umi;
             }
         }
 

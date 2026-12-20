@@ -13,11 +13,13 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstring>
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <tuple>
 #include <type_traits>
@@ -245,6 +247,11 @@ namespace
     // VkDeviceMemory is host-side; the guest can't see a host pointer. We emulate vkMapMemory by
     // staging a guest-side copy: download the host range on map, hand the app that buffer, and upload
     // it back on unmap so writes persist. allocationSize is tracked here to resolve VK_WHOLE_SIZE.
+    // Guards memory_sizes(), mapped_ranges() and direct_mapped(): guest threads map, flush and free different memory
+    // objects in parallel. The containers are only touched under it; a mapping's staging copy is only accessed by the
+    // threads using that mapping.
+    std::mutex g_memory_state_mutex;
+
     std::unordered_map<gb::object_id, uint64_t>& memory_sizes()
     {
         static std::unordered_map<gb::object_id, uint64_t> sizes;
@@ -272,6 +279,46 @@ namespace
         return memory;
     }
 
+    bool is_direct_mapped(const gb::object_id memory)
+    {
+        const std::lock_guard lock(g_memory_state_mutex);
+        return direct_mapped().contains(memory);
+    }
+
+    mapped_range* find_mapped_range(const gb::object_id memory)
+    {
+        const std::lock_guard lock(g_memory_state_mutex);
+        const auto it = mapped_ranges().find(memory);
+        return it != mapped_ranges().end() ? &it->second : nullptr;
+    }
+
+    // The part of a staged mapping a VkMappedMemoryRange covers. Flushes and invalidations need no external
+    // synchronization on the memory object, so threads may sync disjoint ranges of one mapping at the same time:
+    // each must copy only its own range.
+    struct staged_span
+    {
+        uint64_t memory_offset{};
+        size_t staging_offset{};
+        size_t size{};
+    };
+
+    std::optional<staged_span> find_staged_span(const mapped_range& mapping, const VkMappedMemoryRange& range)
+    {
+        const auto mapping_end = mapping.offset + mapping.staging.size();
+        const auto begin = (std::max)(range.offset, mapping.offset);
+        const auto end = range.size == VK_WHOLE_SIZE ? mapping_end : (std::min)(mapping_end, range.offset + range.size);
+        if (begin >= end)
+        {
+            return std::nullopt;
+        }
+
+        return staged_span{
+            .memory_offset = begin,
+            .staging_offset = static_cast<size_t>(begin - mapping.offset),
+            .size = static_cast<size_t>(end - begin),
+        };
+    }
+
     // vkDestroyX(device, child) for the non-dispatchable device children that share device_child_request.
     template <typename Handle>
     void destroy_device_child(uint32_t code, VkDevice device, Handle child)
@@ -289,8 +336,11 @@ namespace
     // Command-buffer recording is batched: instead of one IOCTL per vkCmd*, each command is appended to a
     // per-command-buffer byte stream and the whole stream (begin -> cmds -> end) is flushed to the bridge
     // in a single IOCTL at vkEndCommandBuffer. This amortises the boundary crossing, which dominates
-    // emulated frame time. The shim only runs inside the single-threaded emulator, so the map needs no
-    // lock. Each record is a gb::command_record_header followed by that command's request payload.
+    // emulated frame time. Each record is a gb::command_record_header followed by that command's request payload.
+    // Guest threads record different command buffers in parallel, so the map itself is shared; one stream is only
+    // ever touched by the thread recording that command buffer.
+    std::mutex g_command_streams_mutex;
+
     std::unordered_map<gb::object_id, std::vector<uint8_t>>& command_streams()
     {
         static std::unordered_map<gb::object_id, std::vector<uint8_t>> streams;
@@ -326,6 +376,167 @@ namespace
     std::vector<uint8_t> g_pending_descriptor_updates;
     std::mutex g_pending_descriptor_updates_mutex;
 
+    // What vkAllocateDescriptorSets needs to answer a pool by itself (see there), kept under g_pending_descriptor_updates_mutex
+    // because the allocations it answers join the pending batch.
+    struct descriptor_pool_state
+    {
+        uint32_t max_sets{};
+        uint32_t allocated{};
+        bool frees_sets{}; // VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
+    };
+
+    std::unordered_map<gb::object_id, descriptor_pool_state>& descriptor_pools()
+    {
+        static std::unordered_map<gb::object_id, descriptor_pool_state> pools;
+        return pools;
+    }
+
+    // Set layouts whose sets are allocated by the host's answer: those with a variable-count or an inline uniform block binding.
+    std::unordered_set<gb::object_id>& host_allocated_layouts()
+    {
+        static std::unordered_set<gb::object_id> layouts;
+        return layouts;
+    }
+
+    gb::object_id g_last_guest_descriptor_set = gb::guest_chosen_object_id;
+
+    void append_pending(const void* data, const size_t size)
+    {
+        const auto* bytes = static_cast<const uint8_t*>(data);
+        g_pending_descriptor_updates.insert(g_pending_descriptor_updates.end(), bytes, bytes + size);
+    }
+
+    void append_pending_record(const gb::descriptor_batch_record_kind kind)
+    {
+        const gb::descriptor_batch_record record{.kind = static_cast<uint32_t>(kind), .reserved = 0};
+        append_pending(&record, sizeof(record));
+    }
+
+    // The command ring the bridge maps for this handle (gb::command_ring_header): a call whose answer nobody waits for
+    // becomes a record there, which the host runs without a round trip, and every other call makes the host run the
+    // ring first. Set up at the first record and kept under g_pending_descriptor_updates_mutex, so the pending descriptor
+    // updates always go in ahead of a record. Where the host cannot map one, the calls are made as before.
+    gb::command_ring_header* g_ring = nullptr;
+    uint8_t* g_ring_data = nullptr;
+    uint32_t g_ring_size = 0;
+    uint32_t g_ring_head = 0; // what the header's head says; only this side writes it
+    uint32_t g_ring_sequence = 0;
+    bool g_ring_tried = false;
+
+    // A call made while holding g_pending_descriptor_updates_mutex, which bridge_call's flush would take again.
+    bool raw_bridge_call(uint32_t code, const void* in, DWORD in_len, void* out, DWORD out_len)
+    {
+        const HANDLE handle = bridge();
+        if (handle == INVALID_HANDLE_VALUE)
+        {
+            return false;
+        }
+
+        DWORD returned = 0;
+        return DeviceIoControl(handle, code, const_cast<void*>(in), in_len, out, out_len, &returned, nullptr) != FALSE;
+    }
+
+    bool ring_mapped()
+    {
+        if (!g_ring_tried)
+        {
+            g_ring_tried = true;
+            gb::create_command_ring_response response{};
+            if (raw_bridge_call(gb::ioctl_create_command_ring, nullptr, 0, &response, sizeof(response)) &&
+                response.vk_result == VK_SUCCESS && response.guest_address != 0 && response.data_size != 0 &&
+                (response.data_size & (response.data_size - 1)) == 0)
+            {
+                g_ring = reinterpret_cast<gb::command_ring_header*>(static_cast<uintptr_t>(response.guest_address));
+                g_ring_data = reinterpret_cast<uint8_t*>(g_ring) + gb::command_ring_data_offset;
+                g_ring_size = response.data_size;
+                g_ring_head = std::atomic_ref(g_ring->head).load(std::memory_order_relaxed);
+            }
+        }
+        return g_ring != nullptr;
+    }
+
+    // Writes one record, the input `command`'s IOCTL would take, and publishes it. False without a ring or for a record
+    // too large to queue, and the caller makes the call. A full ring is run by the host first.
+    bool ring_append(const gb::command command, const void* payload, const size_t size)
+    {
+        if (!ring_mapped() || size > g_ring_size / 4)
+        {
+            return false;
+        }
+
+        // Records start on a 16-byte boundary, so the space left before the end always holds a wrap record.
+        const uint32_t bytes = gb::command_ring_record_bytes(static_cast<uint32_t>(size));
+        uint32_t position = g_ring_head & (g_ring_size - 1);
+        const uint32_t contiguous = g_ring_size - position;
+        const uint32_t needed = bytes <= contiguous ? bytes : contiguous + bytes;
+        while (g_ring_size - (g_ring_head - std::atomic_ref(g_ring->tail).load(std::memory_order_acquire)) < needed)
+        {
+            gb::result_response response{};
+            if (!raw_bridge_call(gb::ioctl_drain_command_ring, nullptr, 0, &response, sizeof(response)))
+            {
+                return false;
+            }
+        }
+
+        if (bytes > contiguous)
+        {
+            const gb::command_ring_record wrap{.size = contiguous - static_cast<uint32_t>(sizeof(gb::command_ring_record)),
+                                               .command = gb::command_ring_wrap,
+                                               .thread_id = GetCurrentThreadId(),
+                                               .sequence = 0};
+            std::memcpy(g_ring_data + position, &wrap, sizeof(wrap));
+            g_ring_head += contiguous;
+            position = 0;
+        }
+
+        const gb::command_ring_record record{.size = static_cast<uint32_t>(size),
+                                             .command = static_cast<uint32_t>(command),
+                                             .thread_id = GetCurrentThreadId(),
+                                             .sequence = ++g_ring_sequence};
+        std::memcpy(g_ring_data + position, &record, sizeof(record));
+        if (size != 0)
+        {
+            std::memcpy(g_ring_data + position + sizeof(record), payload, size);
+        }
+        g_ring_head += bytes;
+        std::atomic_ref(g_ring->head).store(g_ring_head, std::memory_order_release);
+        return true;
+    }
+
+    // Moves the pending descriptor updates into the ring; false (keeping them) when they cannot go there.
+    bool ring_take_pending_descriptor_updates()
+    {
+        if (g_pending_descriptor_updates.empty())
+        {
+            return true;
+        }
+        if (!ring_append(gb::command::update_descriptor_sets_batch, g_pending_descriptor_updates.data(),
+                         g_pending_descriptor_updates.size()))
+        {
+            return false;
+        }
+        g_pending_descriptor_updates.clear();
+        return true;
+    }
+
+    // Queues a call whose answer nobody waits for, behind the pending descriptor updates. False when it cannot be queued,
+    // and the caller makes the call, which runs whatever was queued first.
+    bool queue_in_ring(const gb::command command, const void* payload, const size_t size)
+    {
+        std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+        return ring_take_pending_descriptor_updates() && ring_append(command, payload, size);
+    }
+
+    // A record the host could not run makes the next submission fail with its result, the point where a driver reports
+    // failures of work it accepted earlier. Reported, the failure is cleared: the submissions after it ran.
+    VkResult ring_error()
+    {
+        std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+        return g_ring ? static_cast<VkResult>(
+                            std::atomic_ref(g_ring->first_error).exchange(static_cast<int32_t>(VK_SUCCESS), std::memory_order_relaxed))
+                      : VK_SUCCESS;
+    }
+
     void flush_descriptor_updates()
     {
         // Hold the lock across the IOCTL so concurrent flushes stay ordered: releasing it after the swap lets a
@@ -334,6 +545,12 @@ namespace
         // synchronously, so the lock cannot self-deadlock; a preempted appender just waits for this flush.
         std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
         if (g_pending_descriptor_updates.empty())
+        {
+            return;
+        }
+
+        // In the ring, they reach the host ahead of the call that comes next, which runs the ring first.
+        if (ring_take_pending_descriptor_updates())
         {
             return;
         }
@@ -351,7 +568,7 @@ namespace
     bool bridge_call_after_descriptor_updates(uint32_t with_updates, uint32_t code, const void* in, DWORD in_len, void* out, DWORD out_len)
     {
         std::unique_lock<std::mutex> lock(g_pending_descriptor_updates_mutex);
-        if (g_pending_descriptor_updates.empty())
+        if (g_pending_descriptor_updates.empty() || ring_take_pending_descriptor_updates())
         {
             lock.unlock();
             return bridge_call(code, in, in_len, out, out_len);
@@ -405,9 +622,26 @@ namespace
         return std::exchange(g_pending_image_destroy, std::nullopt);
     }
 
+    std::vector<uint8_t>& command_stream(const gb::object_id command_buffer)
+    {
+        const std::lock_guard lock(g_command_streams_mutex);
+        return command_streams()[command_buffer];
+    }
+
+    std::optional<std::vector<uint8_t>> take_command_stream(const gb::object_id command_buffer)
+    {
+        const std::lock_guard lock(g_command_streams_mutex);
+        auto node = command_streams().extract(command_buffer);
+        if (node.empty())
+        {
+            return std::nullopt;
+        }
+        return std::move(node.mapped());
+    }
+
     void record_command(gb::object_id command_buffer, gb::command command, const void* payload, size_t size)
     {
-        auto& stream = command_streams()[command_buffer];
+        auto& stream = command_stream(command_buffer);
         gb::command_record_header header{.command = static_cast<uint32_t>(command), .size = static_cast<uint32_t>(size)};
         const auto* header_bytes = reinterpret_cast<const uint8_t*>(&header);
         stream.insert(stream.end(), header_bytes, header_bytes + sizeof(header));
@@ -440,6 +674,30 @@ namespace
     {
         const auto* bytes = static_cast<const uint8_t*>(data);
         message.insert(message.end(), bytes, bytes + size);
+    }
+
+    gb::mutable_descriptor_type_lists append_mutable_descriptor_types(std::vector<uint8_t>& message, const void* chain)
+    {
+        const auto* info =
+            find_in_chain<VkMutableDescriptorTypeCreateInfoEXT>(chain, VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT);
+        if (!info || !info->pMutableDescriptorTypeLists)
+        {
+            return {};
+        }
+
+        const std::span lists(info->pMutableDescriptorTypeLists, info->mutableDescriptorTypeListCount);
+        gb::mutable_descriptor_type_lists header{.list_count = static_cast<uint32_t>(lists.size()), .type_count = 0};
+        for (const VkMutableDescriptorTypeListEXT& list : lists)
+        {
+            append_bytes(message, &list.descriptorTypeCount, sizeof(list.descriptorTypeCount));
+            header.type_count += list.descriptorTypeCount;
+        }
+        for (const VkMutableDescriptorTypeListEXT& list : lists)
+        {
+            static_assert(sizeof(VkDescriptorType) == sizeof(uint32_t));
+            append_bytes(message, list.pDescriptorTypes, list.descriptorTypeCount * sizeof(VkDescriptorType));
+        }
+        return header;
     }
 
     struct render_pass_description
@@ -549,6 +807,168 @@ namespace
         request.array_layers = info.arrayLayers;
         request.flags = info.flags;
         return request;
+    }
+}
+
+namespace
+{
+    gb::image_subresource_range to_wire_range(const VkImageSubresourceRange& range)
+    {
+        gb::image_subresource_range out{};
+        out.aspect_mask = range.aspectMask;
+        out.base_mip_level = range.baseMipLevel;
+        out.level_count = range.levelCount;
+        out.base_array_layer = range.baseArrayLayer;
+        out.layer_count = range.layerCount;
+        return out;
+    }
+}
+
+namespace
+{
+    size_t dependency_size(const size_t memory_barriers, const size_t buffer_barriers, const size_t image_barriers)
+    {
+        return sizeof(gb::dependency_info_header) + (memory_barriers * sizeof(gb::barrier_masks)) +
+               (buffer_barriers * sizeof(gb::buffer_memory_barrier)) + (image_barriers * sizeof(gb::image_memory_barrier));
+    }
+
+    template <typename T>
+    void append_value(std::vector<uint8_t>& message, const T& value)
+    {
+        append_bytes(message, &value, sizeof(value));
+    }
+
+    gb::buffer_memory_barrier to_wire_buffer_barrier(const gb::barrier_masks& masks, const uint32_t src_queue_family_index,
+                                                     const uint32_t dst_queue_family_index, const VkBuffer buffer,
+                                                     const VkDeviceSize offset, const VkDeviceSize size)
+    {
+        return {.masks = masks,
+                .src_queue_family_index = src_queue_family_index,
+                .dst_queue_family_index = dst_queue_family_index,
+                .buffer = to_object_id(buffer),
+                .offset = offset,
+                .size = size};
+    }
+
+    gb::image_memory_barrier to_wire_image_barrier(const gb::barrier_masks& masks, const VkImageLayout old_layout,
+                                                   const VkImageLayout new_layout, const uint32_t src_queue_family_index,
+                                                   const uint32_t dst_queue_family_index, const VkImage image,
+                                                   const VkImageSubresourceRange& range)
+    {
+        return {.masks = masks,
+                .old_layout = static_cast<uint32_t>(old_layout),
+                .new_layout = static_cast<uint32_t>(new_layout),
+                .src_queue_family_index = src_queue_family_index,
+                .dst_queue_family_index = dst_queue_family_index,
+                .image = to_object_id(image),
+                .subresource = to_wire_range(range),
+                .reserved = 0};
+    }
+}
+
+namespace
+{
+    struct legacy_barriers
+    {
+        VkPipelineStageFlags src_stage_mask{};
+        VkPipelineStageFlags dst_stage_mask{};
+        VkDependencyFlags flags{};
+        std::span<const VkMemoryBarrier> memory_barriers{};
+        std::span<const VkBufferMemoryBarrier> buffer_barriers{};
+        std::span<const VkImageMemoryBarrier> image_barriers{};
+        // vkCmdPipelineBarrier still orders the source stages before the destination stages without any barrier.
+        bool orders_stages_alone{};
+
+        bool adds_stage_barrier() const
+        {
+            return this->orders_stages_alone && this->memory_barriers.empty() && this->buffer_barriers.empty() &&
+                   this->image_barriers.empty();
+        }
+
+        size_t size() const
+        {
+            return dependency_size(this->memory_barriers.size() + (this->adds_stage_barrier() ? 1 : 0), this->buffer_barriers.size(),
+                                   this->image_barriers.size());
+        }
+    };
+
+    // vkCmdPipelineBarrier and vkCmdWaitEvents apply one pair of stage masks to all their barriers.
+    void append_dependency(std::vector<uint8_t>& message, const legacy_barriers& barriers)
+    {
+        const auto masks = [&](const VkAccessFlags src_access, const VkAccessFlags dst_access) {
+            return gb::barrier_masks{.src_stage_mask = barriers.src_stage_mask,
+                                     .src_access_mask = src_access,
+                                     .dst_stage_mask = barriers.dst_stage_mask,
+                                     .dst_access_mask = dst_access};
+        };
+
+        append_value(message, gb::dependency_info_header{.dependency_flags = barriers.flags,
+                                                         .memory_barrier_count = static_cast<uint32_t>(
+                                                             barriers.memory_barriers.size() + (barriers.adds_stage_barrier() ? 1 : 0)),
+                                                         .buffer_barrier_count = static_cast<uint32_t>(barriers.buffer_barriers.size()),
+                                                         .image_barrier_count = static_cast<uint32_t>(barriers.image_barriers.size())});
+        if (barriers.adds_stage_barrier())
+        {
+            append_value(message, masks(0, 0));
+        }
+        for (const VkMemoryBarrier& b : barriers.memory_barriers)
+        {
+            append_value(message, masks(b.srcAccessMask, b.dstAccessMask));
+        }
+        for (const VkBufferMemoryBarrier& b : barriers.buffer_barriers)
+        {
+            append_value(message, to_wire_buffer_barrier(masks(b.srcAccessMask, b.dstAccessMask), b.srcQueueFamilyIndex,
+                                                         b.dstQueueFamilyIndex, b.buffer, b.offset, b.size));
+        }
+        for (const VkImageMemoryBarrier& b : barriers.image_barriers)
+        {
+            append_value(message, to_wire_image_barrier(masks(b.srcAccessMask, b.dstAccessMask), b.oldLayout, b.newLayout,
+                                                        b.srcQueueFamilyIndex, b.dstQueueFamilyIndex, b.image, b.subresourceRange));
+        }
+    }
+
+    size_t dependency_size(const VkDependencyInfo& info)
+    {
+        return dependency_size(info.memoryBarrierCount, info.bufferMemoryBarrierCount, info.imageMemoryBarrierCount);
+    }
+
+    void append_dependency(std::vector<uint8_t>& message, const VkDependencyInfo& info)
+    {
+        const auto masks = [](const auto& b) {
+            return gb::barrier_masks{.src_stage_mask = b.srcStageMask,
+                                     .src_access_mask = b.srcAccessMask,
+                                     .dst_stage_mask = b.dstStageMask,
+                                     .dst_access_mask = b.dstAccessMask};
+        };
+
+        append_value(message, gb::dependency_info_header{.dependency_flags = info.dependencyFlags,
+                                                         .memory_barrier_count = info.memoryBarrierCount,
+                                                         .buffer_barrier_count = info.bufferMemoryBarrierCount,
+                                                         .image_barrier_count = info.imageMemoryBarrierCount});
+        for (const VkMemoryBarrier2& b : std::span(info.pMemoryBarriers, info.memoryBarrierCount))
+        {
+            append_value(message, masks(b));
+        }
+        for (const VkBufferMemoryBarrier2& b : std::span(info.pBufferMemoryBarriers, info.bufferMemoryBarrierCount))
+        {
+            append_value(message,
+                         to_wire_buffer_barrier(masks(b), b.srcQueueFamilyIndex, b.dstQueueFamilyIndex, b.buffer, b.offset, b.size));
+        }
+        for (const VkImageMemoryBarrier2& b : std::span(info.pImageMemoryBarriers, info.imageMemoryBarrierCount))
+        {
+            append_value(message, to_wire_image_barrier(masks(b), b.oldLayout, b.newLayout, b.srcQueueFamilyIndex, b.dstQueueFamilyIndex,
+                                                        b.image, b.subresourceRange));
+        }
+    }
+
+    // The request, with room reserved for the payload_size bytes that follow it.
+    template <typename Request>
+    std::vector<uint8_t> start_message(const Request& request, const size_t payload_size)
+    {
+        std::vector<uint8_t> message{};
+        message.reserve(sizeof(request) + payload_size);
+        append_value(message, request);
+        return message;
     }
 }
 
@@ -1048,7 +1468,7 @@ extern "C"
             std::memcpy(message.data(), &request, sizeof(request));
         }
 
-        command_streams()[request.command_buffer].clear();
+        command_stream(request.command_buffer).clear();
         record_command(request.command_buffer, gb::command::begin_command_buffer, message.data(), message.size());
         return VK_SUCCESS;
     }
@@ -1078,13 +1498,19 @@ extern "C"
         request.command_buffer = command_buffer;
         record_command(command_buffer, gb::command::end_command_buffer, &request, sizeof(request));
 
-        const auto it = command_streams().find(command_buffer);
-        if (it == command_streams().end())
+        const auto taken = take_command_stream(command_buffer);
+        if (!taken)
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
-        const std::vector<uint8_t> stream = std::move(it->second);
-        command_streams().erase(it);
+        const auto& stream = *taken;
+
+        // Recorded commands only matter once the buffer is submitted, which runs the ring first; a failure to record
+        // them fails that submission (ring_error).
+        if (queue_in_ring(gb::command::record_commands, stream.data(), stream.size()))
+        {
+            return VK_SUCCESS;
+        }
 
         gb::result_response response{};
         if (!bridge_call(gb::ioctl_record_commands, stream.data(), static_cast<DWORD>(stream.size()), &response, sizeof(response)))
@@ -1102,6 +1528,11 @@ extern "C"
         request.command_pool = to_object_id(commandPool);
         request.flags = flags;
 
+        if (queue_in_ring(gb::command::reset_command_pool, &request, sizeof(request)))
+        {
+            return VK_SUCCESS;
+        }
+
         gb::result_response response{};
         if (!bridge_call(gb::ioctl_reset_command_pool, &request, sizeof(request), &response, sizeof(response)))
         {
@@ -1114,7 +1545,7 @@ extern "C"
                                                                               VkCommandBufferResetFlags flags)
     {
         // Drop any half-recorded local stream; recording only reaches the bridge at vkEndCommandBuffer.
-        command_streams().erase(to_object_id(commandBuffer));
+        (void)take_command_stream(to_object_id(commandBuffer));
 
         gb::reset_command_buffer_request request{};
         request.command_buffer = to_object_id(commandBuffer);
@@ -1251,36 +1682,6 @@ extern "C"
             return VK_ERROR_INITIALIZATION_FAILED;
         }
         return static_cast<VkResult>(response.vk_result);
-    }
-
-    // GPU-side event commands are not forwarded to the host command buffer: the bridge's submission model
-    // is effectively synchronous, so DXVK's vkGetEventStatus always reports the event as set (see the host).
-    // These recorders are no-ops; they exist so DXVK's device function table is non-null and does not call
-    // through a null pointer when it records them.
-    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent(VkCommandBuffer, VkEvent, VkPipelineStageFlags)
-    {
-    }
-
-    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent(VkCommandBuffer, VkEvent, VkPipelineStageFlags)
-    {
-    }
-
-    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents(VkCommandBuffer, uint32_t, const VkEvent*, VkPipelineStageFlags,
-                                                                     VkPipelineStageFlags, uint32_t, const VkMemoryBarrier*, uint32_t,
-                                                                     const VkBufferMemoryBarrier*, uint32_t, const VkImageMemoryBarrier*)
-    {
-    }
-
-    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2(VkCommandBuffer, VkEvent, const VkDependencyInfo*)
-    {
-    }
-
-    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent2(VkCommandBuffer, VkEvent, VkPipelineStageFlags2)
-    {
-    }
-
-    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents2(VkCommandBuffer, uint32_t, const VkEvent*, const VkDependencyInfo*)
-    {
     }
 
     __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vkCreateSemaphore(VkDevice device, const VkSemaphoreCreateInfo* pCreateInfo,
@@ -1547,7 +1948,7 @@ extern "C"
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
-        return VK_SUCCESS;
+        return ring_error();
     }
 
     // synchronization2 submit: DXVK uses this for queue submission. Marshal each VkSubmitInfo2 (wait
@@ -1614,7 +2015,7 @@ extern "C"
                 return VK_ERROR_INITIALIZATION_FAILED;
             }
         }
-        return VK_SUCCESS;
+        return ring_error();
     }
 
     // Poll-and-yield: the host endpoint only ever does a non-blocking vkGetFenceStatus, so the host
@@ -1695,7 +2096,10 @@ extern "C"
             return static_cast<VkResult>(response.vk_result);
         }
 
-        memory_sizes()[response.memory] = pAllocateInfo->allocationSize;
+        {
+            const std::lock_guard lock(g_memory_state_mutex);
+            memory_sizes()[response.memory] = pAllocateInfo->allocationSize;
+        }
         *pMemory = to_handle<VkDeviceMemory>(response.memory);
         return VK_SUCCESS;
     }
@@ -1713,6 +2117,7 @@ extern "C"
         request.memory = mem_id;
         bridge_call(gb::ioctl_free_memory, &request, sizeof(request), nullptr, 0);
 
+        const std::lock_guard lock(g_memory_state_mutex);
         memory_sizes().erase(mem_id);
         mapped_ranges().erase(mem_id);
     }
@@ -1725,6 +2130,7 @@ extern "C"
         uint64_t actual = size;
         if (size == VK_WHOLE_SIZE)
         {
+            const std::lock_guard lock(g_memory_state_mutex);
             const auto it = memory_sizes().find(mem_id);
             const uint64_t total = (it != memory_sizes().end()) ? it->second : 0;
             actual = (total > offset) ? (total - offset) : 0;
@@ -1744,6 +2150,7 @@ extern "C"
             if (bridge_call(gb::ioctl_map_memory_direct, &request, sizeof(request), &response, sizeof(response)) &&
                 response.vk_result == VK_SUCCESS && response.guest_address != 0)
             {
+                const std::lock_guard lock(g_memory_state_mutex);
                 direct_mapped().insert(mem_id);
                 *ppData = reinterpret_cast<void*>(static_cast<uintptr_t>(response.guest_address));
                 return VK_SUCCESS;
@@ -1769,6 +2176,7 @@ extern "C"
             }
         }
 
+        const std::lock_guard lock(g_memory_state_mutex);
         auto& stored = (mapped_ranges()[mem_id] = std::move(range));
         *ppData = stored.staging.data();
         return VK_SUCCESS;
@@ -1778,7 +2186,11 @@ extern "C"
     {
         const gb::object_id mem_id = to_object_id(memory);
 
-        if (direct_mapped().erase(mem_id) != 0)
+        const auto was_direct = [&] {
+            const std::lock_guard lock(g_memory_state_mutex);
+            return direct_mapped().erase(mem_id) != 0;
+        }();
+        if (was_direct)
         {
             gb::unmap_memory_direct_request request{};
             request.device = to_object_id(device);
@@ -1787,13 +2199,16 @@ extern "C"
             return;
         }
 
-        const auto it = mapped_ranges().find(mem_id);
-        if (it == mapped_ranges().end())
+        auto node = [&] {
+            const std::lock_guard lock(g_memory_state_mutex);
+            return mapped_ranges().extract(mem_id);
+        }();
+        if (node.empty())
         {
             return;
         }
 
-        const auto& range = it->second;
+        const auto& range = node.mapped();
         if (range.size > 0)
         {
             std::vector<uint8_t> message(sizeof(gb::upload_memory_request) + range.staging.size());
@@ -1808,20 +2223,18 @@ extern "C"
             gb::result_response response{};
             bridge_call(gb::ioctl_upload_memory, message.data(), static_cast<DWORD>(message.size()), &response, sizeof(response));
         }
-
-        mapped_ranges().erase(it);
     }
 
     // The bridge models a map as a private staging copy synced by download (map) / upload (unmap). DXVK may
-    // instead keep a persistent mapping and explicitly flush, so honor flush by re-uploading the staging
-    // copy and invalidate by re-downloading it. (Host-coherent memory makes these no-ops on a real driver.)
+    // instead keep a persistent mapping and explicitly flush, so honor flush by re-uploading the flushed part of
+    // the staging copy and invalidate by re-downloading it. (Host-coherent memory makes these no-ops on a real driver.)
     __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vkFlushMappedMemoryRanges(VkDevice device, uint32_t memoryRangeCount,
                                                                                    const VkMappedMemoryRange* pMemoryRanges)
     {
         for (uint32_t i = 0; i < memoryRangeCount; ++i)
         {
             const gb::object_id mem_id = to_object_id(pMemoryRanges[i].memory);
-            if (direct_mapped().contains(mem_id))
+            if (is_direct_mapped(mem_id))
             {
                 gb::mapped_memory_range_request request{};
                 request.device = to_object_id(device);
@@ -1841,20 +2254,21 @@ extern "C"
                 continue;
             }
 
-            const auto it = mapped_ranges().find(mem_id);
-            if (it == mapped_ranges().end() || it->second.staging.empty())
+            const auto* const staged = find_mapped_range(mem_id);
+            const auto span = staged ? find_staged_span(*staged, pMemoryRanges[i]) : std::nullopt;
+            if (!span)
             {
                 continue;
             }
 
-            std::vector<uint8_t> message(sizeof(gb::upload_memory_request) + it->second.staging.size());
+            std::vector<uint8_t> message(sizeof(gb::upload_memory_request) + span->size);
             gb::upload_memory_request header{};
             header.device = to_object_id(device);
             header.memory = mem_id;
-            header.offset = it->second.offset;
-            header.size = it->second.size;
+            header.offset = span->memory_offset;
+            header.size = span->size;
             std::memcpy(message.data(), &header, sizeof(header));
-            std::memcpy(message.data() + sizeof(header), it->second.staging.data(), it->second.staging.size());
+            std::memcpy(message.data() + sizeof(header), staged->staging.data() + span->staging_offset, span->size);
 
             gb::result_response response{};
             bridge_call(gb::ioctl_upload_memory, message.data(), static_cast<DWORD>(message.size()), &response, sizeof(response));
@@ -1868,7 +2282,7 @@ extern "C"
         for (uint32_t i = 0; i < memoryRangeCount; ++i)
         {
             const gb::object_id mem_id = to_object_id(pMemoryRanges[i].memory);
-            if (direct_mapped().contains(mem_id))
+            if (is_direct_mapped(mem_id))
             {
                 gb::mapped_memory_range_request request{};
                 request.device = to_object_id(device);
@@ -1888,8 +2302,9 @@ extern "C"
                 continue;
             }
 
-            const auto it = mapped_ranges().find(mem_id);
-            if (it == mapped_ranges().end() || it->second.staging.empty())
+            auto* const staged = find_mapped_range(mem_id);
+            const auto span = staged ? find_staged_span(*staged, pMemoryRanges[i]) : std::nullopt;
+            if (!span)
             {
                 continue;
             }
@@ -1897,10 +2312,10 @@ extern "C"
             gb::download_memory_request request{};
             request.device = to_object_id(device);
             request.memory = mem_id;
-            request.offset = it->second.offset;
-            request.size = it->second.size;
-            bridge_call(gb::ioctl_download_memory, &request, sizeof(request), it->second.staging.data(),
-                        static_cast<DWORD>(it->second.staging.size()));
+            request.offset = span->memory_offset;
+            request.size = span->size;
+            bridge_call(gb::ioctl_download_memory, &request, sizeof(request), staged->staging.data() + span->staging_offset,
+                        static_cast<DWORD>(span->size));
         }
         return VK_SUCCESS;
     }
@@ -1948,6 +2363,11 @@ extern "C"
         request.format = static_cast<uint32_t>(pCreateInfo->format);
         request.offset = pCreateInfo->offset;
         request.range = pCreateInfo->range;
+        if (const auto* usage =
+                find_in_chain<VkBufferUsageFlags2CreateInfoKHR>(pCreateInfo->pNext, VK_STRUCTURE_TYPE_BUFFER_USAGE_FLAGS_2_CREATE_INFO_KHR))
+        {
+            request.usage = usage->usage;
+        }
 
         gb::object_response response{};
         if (!bridge_call(gb::ioctl_create_buffer_view, &request, sizeof(request), &response, sizeof(response)))
@@ -1973,7 +2393,10 @@ extern "C"
         gb::device_child_request request{};
         request.device = to_object_id(device);
         request.object = to_object_id(bufferView);
-        bridge_call(gb::ioctl_destroy_buffer_view, &request, sizeof(request), nullptr, 0);
+        if (!queue_in_ring(gb::command::destroy_buffer_view, &request, sizeof(request)))
+        {
+            bridge_call(gb::ioctl_destroy_buffer_view, &request, sizeof(request), nullptr, 0);
+        }
     }
 
     __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vkCreateQueryPool(VkDevice device, const VkQueryPoolCreateInfo* pCreateInfo,
@@ -2020,6 +2443,11 @@ extern "C"
         request.query_pool = to_object_id(queryPool);
         request.first_query = firstQuery;
         request.query_count = queryCount;
+
+        if (queue_in_ring(gb::command::reset_query_pool, &request, sizeof(request)))
+        {
+            return;
+        }
 
         gb::result_response response{};
         bridge_call(gb::ioctl_reset_query_pool, &request, sizeof(request), &response, sizeof(response));
@@ -2888,76 +3316,128 @@ extern "C"
         return VK_SUCCESS;
     }
 
-    namespace
+    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL
+    vkCmdPipelineBarrier(VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask, VkPipelineStageFlags dstStageMask,
+                         VkDependencyFlags dependencyFlags, uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers,
+                         uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers,
+                         uint32_t imageMemoryBarrierCount, const VkImageMemoryBarrier* pImageMemoryBarriers)
     {
-        gb::image_subresource_range to_wire_range(const VkImageSubresourceRange& range)
-        {
-            gb::image_subresource_range out{};
-            out.aspect_mask = range.aspectMask;
-            out.base_mip_level = range.baseMipLevel;
-            out.level_count = range.levelCount;
-            out.base_array_layer = range.baseArrayLayer;
-            out.layer_count = range.layerCount;
-            return out;
-        }
+        const legacy_barriers barriers{.src_stage_mask = srcStageMask,
+                                       .dst_stage_mask = dstStageMask,
+                                       .flags = dependencyFlags,
+                                       .memory_barriers = std::span(pMemoryBarriers, memoryBarrierCount),
+                                       .buffer_barriers = std::span(pBufferMemoryBarriers, bufferMemoryBarrierCount),
+                                       .image_barriers = std::span(pImageMemoryBarriers, imageMemoryBarrierCount),
+                                       .orders_stages_alone = true};
+        const gb::object_id command_buffer = to_object_id(commandBuffer);
+        auto message = start_message(command_buffer, barriers.size());
+        append_dependency(message, barriers);
+        record_command(command_buffer, gb::command::cmd_pipeline_barrier, message.data(), message.size());
     }
 
-    // Only image memory barriers are remoted (one IOCTL each, using the global stage masks); memory and
-    // buffer barriers are not modeled yet.
-    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier(VkCommandBuffer commandBuffer, VkPipelineStageFlags srcStageMask,
-                                                                          VkPipelineStageFlags dstStageMask, VkDependencyFlags, uint32_t,
-                                                                          const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
-                                                                          uint32_t imageMemoryBarrierCount,
-                                                                          const VkImageMemoryBarrier* pImageMemoryBarriers)
-    {
-        for (uint32_t i = 0; i < imageMemoryBarrierCount; ++i)
-        {
-            const VkImageMemoryBarrier& b = pImageMemoryBarriers[i];
-            gb::cmd_pipeline_barrier_request request{};
-            request.command_buffer = to_object_id(commandBuffer);
-            request.image = to_object_id(b.image);
-            request.subresource = to_wire_range(b.subresourceRange);
-            request.src_stage_mask = srcStageMask;
-            request.dst_stage_mask = dstStageMask;
-            request.src_access_mask = b.srcAccessMask;
-            request.dst_access_mask = b.dstAccessMask;
-            request.old_layout = static_cast<uint32_t>(b.oldLayout);
-            request.new_layout = static_cast<uint32_t>(b.newLayout);
-            request.src_queue_family_index = b.srcQueueFamilyIndex;
-            request.dst_queue_family_index = b.dstQueueFamilyIndex;
-            record_command(request.command_buffer, gb::command::cmd_pipeline_barrier, &request, sizeof(request));
-        }
-    }
-
-    // synchronization2 barrier: DXVK uses this exclusively. Lower its image barriers to the v1
-    // cmd_pipeline_barrier records. The VkPipelineStageFlags2/VkAccessFlags2 (64-bit) don't map cleanly to
-    // the v1 32-bit flags and a 0 stage mask is invalid in v1, so use ALL_COMMANDS stages (the bridge
-    // executes submissions synchronously, so over-synchronizing is harmless). Layout transitions -- the
-    // part DXVK actually relies on -- are preserved. Global/buffer memory barriers are no-ops here.
     __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdPipelineBarrier2(VkCommandBuffer commandBuffer,
                                                                            const VkDependencyInfo* pDependencyInfo)
     {
-        if (!pDependencyInfo)
+        const gb::object_id command_buffer = to_object_id(commandBuffer);
+        auto message = start_message(command_buffer, dependency_size(*pDependencyInfo));
+        append_dependency(message, *pDependencyInfo);
+        record_command(command_buffer, gb::command::cmd_pipeline_barrier, message.data(), message.size());
+    }
+
+    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent(VkCommandBuffer commandBuffer, VkEvent event,
+                                                                   VkPipelineStageFlags stageMask)
+    {
+        const gb::cmd_set_event_request request{.command_buffer = to_object_id(commandBuffer),
+                                                .event = to_object_id(event),
+                                                .legacy = 1,
+                                                .reserved = 0,
+                                                .legacy_stage_mask = stageMask};
+        record_command(request.command_buffer, gb::command::cmd_set_event, &request, sizeof(request));
+    }
+
+    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdSetEvent2(VkCommandBuffer commandBuffer, VkEvent event,
+                                                                    const VkDependencyInfo* pDependencyInfo)
+    {
+        const gb::cmd_set_event_request request{.command_buffer = to_object_id(commandBuffer),
+                                                .event = to_object_id(event),
+                                                .legacy = 0,
+                                                .reserved = 0,
+                                                .legacy_stage_mask = 0};
+        auto message = start_message(request, dependency_size(*pDependencyInfo));
+        append_dependency(message, *pDependencyInfo);
+        record_command(request.command_buffer, gb::command::cmd_set_event, message.data(), message.size());
+    }
+
+    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent(VkCommandBuffer commandBuffer, VkEvent event,
+                                                                     VkPipelineStageFlags stageMask)
+    {
+        const gb::cmd_reset_event_request request{.command_buffer = to_object_id(commandBuffer),
+                                                  .event = to_object_id(event),
+                                                  .legacy = 1,
+                                                  .reserved = 0,
+                                                  .stage_mask = stageMask};
+        record_command(request.command_buffer, gb::command::cmd_reset_event, &request, sizeof(request));
+    }
+
+    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdResetEvent2(VkCommandBuffer commandBuffer, VkEvent event,
+                                                                      VkPipelineStageFlags2 stageMask)
+    {
+        const gb::cmd_reset_event_request request{.command_buffer = to_object_id(commandBuffer),
+                                                  .event = to_object_id(event),
+                                                  .legacy = 0,
+                                                  .reserved = 0,
+                                                  .stage_mask = stageMask};
+        record_command(request.command_buffer, gb::command::cmd_reset_event, &request, sizeof(request));
+    }
+
+    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL
+    vkCmdWaitEvents(VkCommandBuffer commandBuffer, uint32_t eventCount, const VkEvent* pEvents, VkPipelineStageFlags srcStageMask,
+                    VkPipelineStageFlags dstStageMask, uint32_t memoryBarrierCount, const VkMemoryBarrier* pMemoryBarriers,
+                    uint32_t bufferMemoryBarrierCount, const VkBufferMemoryBarrier* pBufferMemoryBarriers, uint32_t imageMemoryBarrierCount,
+                    const VkImageMemoryBarrier* pImageMemoryBarriers)
+    {
+        const gb::cmd_wait_events_request request{.command_buffer = to_object_id(commandBuffer),
+                                                  .event_count = eventCount,
+                                                  .legacy = 1,
+                                                  .legacy_src_stage_mask = srcStageMask,
+                                                  .legacy_dst_stage_mask = dstStageMask};
+        const legacy_barriers barriers{.src_stage_mask = srcStageMask,
+                                       .dst_stage_mask = dstStageMask,
+                                       .memory_barriers = std::span(pMemoryBarriers, memoryBarrierCount),
+                                       .buffer_barriers = std::span(pBufferMemoryBarriers, bufferMemoryBarrierCount),
+                                       .image_barriers = std::span(pImageMemoryBarriers, imageMemoryBarrierCount)};
+        auto message = start_message(request, (eventCount * sizeof(gb::object_id)) + barriers.size());
+        for (const VkEvent event : std::span(pEvents, eventCount))
         {
-            return;
+            append_value(message, to_object_id(event));
         }
-        for (uint32_t i = 0; i < pDependencyInfo->imageMemoryBarrierCount; ++i)
+        append_dependency(message, barriers);
+        record_command(request.command_buffer, gb::command::cmd_wait_events, message.data(), message.size());
+    }
+
+    __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdWaitEvents2(VkCommandBuffer commandBuffer, uint32_t eventCount,
+                                                                      const VkEvent* pEvents, const VkDependencyInfo* pDependencyInfos)
+    {
+        const gb::cmd_wait_events_request request{.command_buffer = to_object_id(commandBuffer),
+                                                  .event_count = eventCount,
+                                                  .legacy = 0,
+                                                  .legacy_src_stage_mask = 0,
+                                                  .legacy_dst_stage_mask = 0};
+        size_t payload_size = eventCount * sizeof(gb::object_id);
+        for (const VkDependencyInfo& dependency : std::span(pDependencyInfos, eventCount))
         {
-            const VkImageMemoryBarrier2& b = pDependencyInfo->pImageMemoryBarriers[i];
-            gb::cmd_pipeline_barrier_request request{};
-            request.command_buffer = to_object_id(commandBuffer);
-            request.image = to_object_id(b.image);
-            request.subresource = to_wire_range(b.subresourceRange);
-            request.src_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            request.dst_stage_mask = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-            request.src_access_mask = static_cast<uint32_t>(b.srcAccessMask);
-            request.dst_access_mask = static_cast<uint32_t>(b.dstAccessMask);
-            request.old_layout = static_cast<uint32_t>(b.oldLayout);
-            request.new_layout = static_cast<uint32_t>(b.newLayout);
-            request.src_queue_family_index = b.srcQueueFamilyIndex;
-            request.dst_queue_family_index = b.dstQueueFamilyIndex;
-            record_command(request.command_buffer, gb::command::cmd_pipeline_barrier, &request, sizeof(request));
+            payload_size += dependency_size(dependency);
         }
+        auto message = start_message(request, payload_size);
+        for (const VkEvent event : std::span(pEvents, eventCount))
+        {
+            append_value(message, to_object_id(event));
+        }
+        for (const VkDependencyInfo& dependency : std::span(pDependencyInfos, eventCount))
+        {
+            append_dependency(message, dependency);
+        }
+        record_command(request.command_buffer, gb::command::cmd_wait_events, message.data(), message.size());
     }
 
     __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkCmdClearColorImage(VkCommandBuffer commandBuffer, VkImage image,
@@ -4780,7 +5260,15 @@ extern "C"
     __declspec(dllexport) VKAPI_ATTR void VKAPI_CALL vkDestroyImageView(VkDevice device, VkImageView imageView,
                                                                         const VkAllocationCallbacks*)
     {
-        destroy_device_child(gb::ioctl_destroy_image_view, device, imageView);
+        if (!imageView)
+        {
+            return;
+        }
+        const gb::device_child_request request{.device = to_object_id(device), .object = to_object_id(imageView)};
+        if (!queue_in_ring(gb::command::destroy_image_view, &request, sizeof(request)))
+        {
+            destroy_device_child(gb::ioctl_destroy_image_view, device, imageView);
+        }
     }
 
     __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vkCreateRenderPass(VkDevice device, const VkRenderPassCreateInfo* pCreateInfo,
@@ -5092,6 +5580,7 @@ extern "C"
             request.push_constant_size = std::max(request.push_constant_size, r.offset + r.size);
         }
         request.set_layout_count = pCreateInfo->setLayoutCount;
+        request.flags = static_cast<uint32_t>(pCreateInfo->flags);
 
         // The descriptor-set-layout ids trail the header.
         std::vector<uint8_t> message(sizeof(request) + static_cast<size_t>(request.set_layout_count) * sizeof(gb::object_id));
@@ -5158,6 +5647,8 @@ extern "C"
             }
             std::memcpy(message.data() + sizeof(header) + i * sizeof(wire), &wire, sizeof(wire));
         }
+        header.mutable_types = append_mutable_descriptor_types(message, pCreateInfo->pNext);
+        std::memcpy(message.data(), &header, sizeof(header));
 
         gb::object_response response{};
         if (!bridge_call(gb::ioctl_create_descriptor_set_layout, message.data(), static_cast<DWORD>(message.size()), &response,
@@ -5170,6 +5661,19 @@ extern "C"
             return static_cast<VkResult>(response.vk_result);
         }
         *pSetLayout = to_handle<VkDescriptorSetLayout>(response.object);
+
+        const bool host_allocated =
+            std::any_of(
+                pCreateInfo->pBindings, pCreateInfo->pBindings + pCreateInfo->bindingCount,
+                [](const VkDescriptorSetLayoutBinding& b) { return b.descriptorType == VK_DESCRIPTOR_TYPE_INLINE_UNIFORM_BLOCK; }) ||
+            (binding_flags &&
+             std::any_of(binding_flags->pBindingFlags, binding_flags->pBindingFlags + binding_flags->bindingCount,
+                         [](const VkDescriptorBindingFlags f) { return (f & VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT) != 0; }));
+        if (host_allocated)
+        {
+            std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+            host_allocated_layouts().insert(response.object);
+        }
         return VK_SUCCESS;
     }
 
@@ -5178,6 +5682,8 @@ extern "C"
                                                                                   const VkAllocationCallbacks*)
     {
         destroy_device_child(gb::ioctl_destroy_descriptor_set_layout, device, descriptorSetLayout);
+        std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+        host_allocated_layouts().erase(to_object_id(descriptorSetLayout));
     }
 
     __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vkCreateDescriptorPool(VkDevice device,
@@ -5209,6 +5715,8 @@ extern "C"
             wire.descriptor_count = pCreateInfo->pPoolSizes[i].descriptorCount;
             std::memcpy(message.data() + sizeof(header) + i * sizeof(wire), &wire, sizeof(wire));
         }
+        header.mutable_types = append_mutable_descriptor_types(message, pCreateInfo->pNext);
+        std::memcpy(message.data(), &header, sizeof(header));
 
         gb::object_response response{};
         if (!bridge_call(gb::ioctl_create_descriptor_pool, message.data(), static_cast<DWORD>(message.size()), &response, sizeof(response)))
@@ -5220,6 +5728,13 @@ extern "C"
             return static_cast<VkResult>(response.vk_result);
         }
         *pDescriptorPool = to_handle<VkDescriptorPool>(response.object);
+
+        std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+        descriptor_pools()[response.object] = {
+            .max_sets = pCreateInfo->maxSets,
+            .allocated = 0,
+            .frees_sets = (pCreateInfo->flags & VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT) != 0,
+        };
         return VK_SUCCESS;
     }
 
@@ -5227,6 +5742,8 @@ extern "C"
                                                                              const VkAllocationCallbacks*)
     {
         destroy_device_child(gb::ioctl_destroy_descriptor_pool, device, descriptorPool);
+        std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+        descriptor_pools().erase(to_object_id(descriptorPool));
     }
 
     __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vkResetDescriptorPool(VkDevice device, VkDescriptorPool descriptorPool,
@@ -5237,11 +5754,30 @@ extern "C"
         request.descriptor_pool = to_object_id(descriptorPool);
         request.flags = flags;
 
+        // Queued behind the allocations from the pool that are still pending, which the host makes first.
+        {
+            std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+            if (ring_take_pending_descriptor_updates() && ring_append(gb::command::reset_descriptor_pool, &request, sizeof(request)))
+            {
+                if (const auto pool = descriptor_pools().find(request.descriptor_pool); pool != descriptor_pools().end())
+                {
+                    pool->second.allocated = 0;
+                }
+                return VK_SUCCESS;
+            }
+        }
+
         gb::result_response response{};
         if (!bridge_call(gb::ioctl_reset_descriptor_pool, &request, sizeof(request), &response, sizeof(response)) ||
             response.vk_result != VK_SUCCESS)
         {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+        if (const auto pool = descriptor_pools().find(request.descriptor_pool); pool != descriptor_pools().end())
+        {
+            pool->second.allocated = 0;
         }
         return VK_SUCCESS;
     }
@@ -5265,6 +5801,46 @@ extern "C"
             (variable_descriptor_count_count != count || !variable_descriptor_counts->pDescriptorCounts))
         {
             return VK_ERROR_INITIALIZATION_FAILED;
+        }
+
+        // A pool that cannot free single sets (DXVK's) is answered here, without a round trip: the call fails when the pool's
+        // maxSets would be exceeded, which Vulkan allows a pool to do, and otherwise succeeds with ids the shim picks. The
+        // host allocates the sets when it applies the pending batch, which every later bridge call sends first, so a set
+        // exists on the host before any command can use it. Only maxSets is counted: DXVK relies on drivers accepting
+        // descriptor types its pools did not list, and the host makes extra pools for sets its own pool refuses.
+        if (variable_descriptor_count_count == 0 && count != 0)
+        {
+            std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
+            const auto pool = descriptor_pools().find(to_object_id(pAllocateInfo->descriptorPool));
+            const bool answered_here =
+                pool != descriptor_pools().end() && !pool->second.frees_sets &&
+                std::none_of(pAllocateInfo->pSetLayouts, pAllocateInfo->pSetLayouts + count,
+                             [](const VkDescriptorSetLayout layout) { return host_allocated_layouts().contains(to_object_id(layout)); });
+            if (answered_here)
+            {
+                if (count > pool->second.max_sets - pool->second.allocated)
+                {
+                    return VK_ERROR_OUT_OF_POOL_MEMORY;
+                }
+                pool->second.allocated += count;
+
+                const gb::allocate_descriptor_sets_deferred record{
+                    .device = to_object_id(device), .descriptor_pool = pool->first, .set_count = count, .thread_id = GetCurrentThreadId()};
+                append_pending_record(gb::descriptor_batch_record_kind::allocate);
+                append_pending(&record, sizeof(record));
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const gb::object_id layout = to_object_id(pAllocateInfo->pSetLayouts[i]);
+                    append_pending(&layout, sizeof(layout));
+                }
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    const gb::object_id set = ++g_last_guest_descriptor_set;
+                    append_pending(&set, sizeof(set));
+                    pDescriptorSets[i] = to_handle<VkDescriptorSet>(set);
+                }
+                return VK_SUCCESS;
+            }
         }
 
         gb::allocate_descriptor_sets_request header{};
@@ -5428,22 +6004,12 @@ extern "C"
         header.inline_uniform_data_size = static_cast<uint32_t>(inline_uniform_data.size());
 
         // Append to the pending batch instead of issuing an IOCTL now (drained before the next bridge call).
-        const auto* header_bytes = reinterpret_cast<const uint8_t*>(&header);
-        const auto* write_bytes = reinterpret_cast<const uint8_t*>(writes.data());
         std::lock_guard<std::mutex> lock(g_pending_descriptor_updates_mutex);
-        g_pending_descriptor_updates.insert(g_pending_descriptor_updates.end(), header_bytes, header_bytes + sizeof(header));
-        if (!writes.empty())
-        {
-            g_pending_descriptor_updates.insert(g_pending_descriptor_updates.end(), write_bytes,
-                                                write_bytes + writes.size() * sizeof(gb::descriptor_write));
-        }
-        const auto* copy_bytes = reinterpret_cast<const uint8_t*>(copies.data());
-        if (!copies.empty())
-        {
-            g_pending_descriptor_updates.insert(g_pending_descriptor_updates.end(), copy_bytes,
-                                                copy_bytes + copies.size() * sizeof(gb::descriptor_copy));
-        }
-        g_pending_descriptor_updates.insert(g_pending_descriptor_updates.end(), inline_uniform_data.begin(), inline_uniform_data.end());
+        append_pending_record(gb::descriptor_batch_record_kind::update);
+        append_pending(&header, sizeof(header));
+        append_pending(writes.data(), writes.size() * sizeof(gb::descriptor_write));
+        append_pending(copies.data(), copies.size() * sizeof(gb::descriptor_copy));
+        append_pending(inline_uniform_data.data(), inline_uniform_data.size());
     }
 
     // Descriptor update templates are lowered entirely inside the shim: the template definition is kept
@@ -5776,11 +6342,14 @@ extern "C"
         const VkDescriptorSetLayoutBindingFlagsCreateInfo* binding_flags = nullptr;
         for (const auto* next = static_cast<const VkBaseInStructure*>(pCreateInfo->pNext); next; next = next->pNext)
         {
-            if (next->sType != VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO)
+            if (next->sType == VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO)
+            {
+                binding_flags = reinterpret_cast<const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(next);
+            }
+            else if (next->sType != VK_STRUCTURE_TYPE_MUTABLE_DESCRIPTOR_TYPE_CREATE_INFO_EXT)
             {
                 return;
             }
-            binding_flags = reinterpret_cast<const VkDescriptorSetLayoutBindingFlagsCreateInfo*>(next);
         }
         if (binding_flags && binding_flags->bindingCount != 0 &&
             (binding_flags->bindingCount != pCreateInfo->bindingCount || !binding_flags->pBindingFlags))
@@ -5823,6 +6392,8 @@ extern "C"
             }
             std::memcpy(message.data() + sizeof(header) + static_cast<size_t>(i) * sizeof(wire), &wire, sizeof(wire));
         }
+        header.mutable_types = append_mutable_descriptor_types(message, pCreateInfo->pNext);
+        std::memcpy(message.data(), &header, sizeof(header));
 
         gb::descriptor_set_layout_support_response response{};
         if (!bridge_call(gb::ioctl_get_descriptor_set_layout_support, message.data(), static_cast<DWORD>(message.size()), &response,
@@ -6094,6 +6665,102 @@ namespace
 
 }
 
+namespace
+{
+    gb::pipeline_stencil_op_state to_wire(const VkStencilOpState& state)
+    {
+        return {.fail_op = static_cast<uint32_t>(state.failOp),
+                .pass_op = static_cast<uint32_t>(state.passOp),
+                .depth_fail_op = static_cast<uint32_t>(state.depthFailOp),
+                .compare_op = static_cast<uint32_t>(state.compareOp),
+                .compare_mask = state.compareMask,
+                .write_mask = state.writeMask,
+                .reference = state.reference};
+    }
+
+    gb::pipeline_depth_stencil_state to_wire(const VkPipelineDepthStencilStateCreateInfo& state)
+    {
+        return {.present = 1,
+                .flags = state.flags,
+                .depth_test_enable = state.depthTestEnable,
+                .depth_write_enable = state.depthWriteEnable,
+                .depth_compare_op = static_cast<uint32_t>(state.depthCompareOp),
+                .depth_bounds_test_enable = state.depthBoundsTestEnable,
+                .stencil_test_enable = state.stencilTestEnable,
+                .front = to_wire(state.front),
+                .back = to_wire(state.back),
+                .min_depth_bounds = state.minDepthBounds,
+                .max_depth_bounds = state.maxDepthBounds};
+    }
+
+    gb::pipeline_tessellation_state to_wire(const VkPipelineTessellationStateCreateInfo& state)
+    {
+        gb::pipeline_tessellation_state wire{.present = 1,
+                                             .flags = state.flags,
+                                             .patch_control_points = state.patchControlPoints,
+                                             .domain_origin_present = 0,
+                                             .domain_origin = 0,
+                                             .reserved = 0};
+        if (const auto* origin = find_in_chain<VkPipelineTessellationDomainOriginStateCreateInfo>(
+                state.pNext, VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO))
+        {
+            wire.domain_origin_present = 1;
+            wire.domain_origin = static_cast<uint32_t>(origin->domainOrigin);
+        }
+        return wire;
+    }
+
+    struct graphics_pipeline_stage
+    {
+        uint32_t stage{}; // VkShaderStageFlagBits
+        resolved_stage_source source{};
+        const VkSpecializationInfo* spec{};
+        uint32_t spec_entries{};
+        uint32_t spec_bytes{};
+    };
+
+    struct graphics_pipeline_chain
+    {
+        VkPipelineCreateFlags2KHR flags{};
+        VkGraphicsPipelineLibraryFlagsEXT library_parts{};
+        std::span<const VkPipeline> libraries{};
+    };
+
+    // VkPipelineCreateFlags2CreateInfoKHR replaces the legacy flags. Without a VkGraphicsPipelineLibraryCreateInfoEXT, a
+    // library or a pipeline linking libraries defines no part itself, and any other pipeline is complete.
+    graphics_pipeline_chain read_graphics_pipeline_chain(const VkGraphicsPipelineCreateInfo& ci)
+    {
+        graphics_pipeline_chain chain{.flags = ci.flags};
+        std::optional<VkGraphicsPipelineLibraryFlagsEXT> parts{};
+        for (const auto* base = static_cast<const VkBaseInStructure*>(ci.pNext); base != nullptr; base = base->pNext)
+        {
+            switch (base->sType)
+            {
+            case VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR:
+                chain.flags = reinterpret_cast<const VkPipelineCreateFlags2CreateInfoKHR*>(base)->flags;
+                break;
+            case VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_LIBRARY_CREATE_INFO_EXT:
+                parts = reinterpret_cast<const VkGraphicsPipelineLibraryCreateInfoEXT*>(base)->flags;
+                break;
+            case VK_STRUCTURE_TYPE_PIPELINE_LIBRARY_CREATE_INFO_KHR: {
+                const auto* library_info = reinterpret_cast<const VkPipelineLibraryCreateInfoKHR*>(base);
+                chain.libraries = {library_info->pLibraries, library_info->libraryCount};
+                break;
+            }
+            default:
+                break;
+            }
+        }
+
+        constexpr VkGraphicsPipelineLibraryFlagsEXT all_parts =
+            VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT | VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT |
+            VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT | VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT;
+        const bool library_related = (chain.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0 || !chain.libraries.empty();
+        chain.library_parts = parts.value_or(library_related ? 0 : all_parts);
+        return chain;
+    }
+}
+
 extern "C"
 {
     __declspec(dllexport) VKAPI_ATTR VkResult VKAPI_CALL vkCreateGraphicsPipelines(VkDevice device, VkPipelineCache pipelineCache,
@@ -6105,61 +6772,62 @@ extern "C"
         for (uint32_t i = 0; i < createInfoCount; ++i)
         {
             const VkGraphicsPipelineCreateInfo& ci = pCreateInfos[i];
+            const graphics_pipeline_chain chain = read_graphics_pipeline_chain(ci);
+            const bool vertex_input_part = (chain.library_parts & VK_GRAPHICS_PIPELINE_LIBRARY_VERTEX_INPUT_INTERFACE_BIT_EXT) != 0;
+            const bool pre_rasterization_part = (chain.library_parts & VK_GRAPHICS_PIPELINE_LIBRARY_PRE_RASTERIZATION_SHADERS_BIT_EXT) != 0;
+            const bool fragment_shader_part = (chain.library_parts & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
+            const bool fragment_output_part = (chain.library_parts & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
+            const auto* vertex_input_state = vertex_input_part ? ci.pVertexInputState : nullptr;
+            const auto* input_assembly_state = vertex_input_part ? ci.pInputAssemblyState : nullptr;
+            const auto* viewport_state = pre_rasterization_part ? ci.pViewportState : nullptr;
+            const auto* rasterization_state = pre_rasterization_part ? ci.pRasterizationState : nullptr;
+            const auto* tessellation_state = pre_rasterization_part ? ci.pTessellationState : nullptr;
+            const auto* depth_stencil_state = fragment_shader_part ? ci.pDepthStencilState : nullptr;
+            const auto* multisample_state = fragment_shader_part || fragment_output_part ? ci.pMultisampleState : nullptr;
+            const auto* color_blend_state = fragment_output_part ? ci.pColorBlendState : nullptr;
 
-            resolved_stage_source vertex_shader{};
-            resolved_stage_source fragment_shader{};
-            const VkSpecializationInfo* vs_spec = nullptr;
-            const VkSpecializationInfo* fs_spec = nullptr;
+            std::vector<graphics_pipeline_stage> stages;
+            stages.reserve(ci.stageCount);
             bool stages_valid = true;
             for (uint32_t s = 0; s < ci.stageCount; ++s)
             {
-                resolved_stage_source source = resolve_stage_source(device, ci.pStages[s]);
+                const VkPipelineShaderStageCreateInfo& stage_info = ci.pStages[s];
+                const resolved_stage_source source = resolve_stage_source(device, stage_info);
                 if (!source.valid)
                 {
                     stages_valid = false;
                     break;
                 }
-                if (ci.pStages[s].stage == VK_SHADER_STAGE_VERTEX_BIT)
-                {
-                    vertex_shader = source;
-                    vs_spec = ci.pStages[s].pSpecializationInfo;
-                }
-                else if (ci.pStages[s].stage == VK_SHADER_STAGE_FRAGMENT_BIT)
-                {
-                    fragment_shader = source;
-                    fs_spec = ci.pStages[s].pSpecializationInfo;
-                }
-                else if (source.owned_module != VK_NULL_HANDLE)
-                {
-                    vkDestroyShaderModule(device, source.owned_module, nullptr);
-                }
+                const VkSpecializationInfo* spec = stage_info.pSpecializationInfo;
+                stages.push_back({.stage = static_cast<uint32_t>(stage_info.stage),
+                                  .source = source,
+                                  .spec = spec,
+                                  .spec_entries = (spec && spec->pMapEntries) ? spec->mapEntryCount : 0u,
+                                  .spec_bytes = (spec && spec->pData) ? static_cast<uint32_t>(spec->dataSize) : 0u});
             }
-            stages_valid = stages_valid && vertex_shader.valid;
+            const auto destroy_owned_modules = [&] {
+                for (const graphics_pipeline_stage& stage : stages)
+                {
+                    if (stage.source.owned_module != VK_NULL_HANDLE)
+                    {
+                        vkDestroyShaderModule(device, stage.source.owned_module, nullptr);
+                    }
+                }
+            };
             if (!stages_valid)
             {
-                if (vertex_shader.owned_module != VK_NULL_HANDLE)
-                {
-                    vkDestroyShaderModule(device, vertex_shader.owned_module, nullptr);
-                }
-                if (fragment_shader.owned_module != VK_NULL_HANDLE)
-                {
-                    vkDestroyShaderModule(device, fragment_shader.owned_module, nullptr);
-                }
+                destroy_owned_modules();
                 pPipelines[i] = VK_NULL_HANDLE;
                 overall = VK_ERROR_INITIALIZATION_FAILED;
                 continue;
             }
-            const uint32_t vs_spec_entries = (vs_spec && vs_spec->pMapEntries) ? vs_spec->mapEntryCount : 0u;
-            const uint32_t vs_spec_bytes = (vs_spec && vs_spec->pData) ? static_cast<uint32_t>(vs_spec->dataSize) : 0u;
-            const uint32_t fs_spec_entries = (fs_spec && fs_spec->pMapEntries) ? fs_spec->mapEntryCount : 0u;
-            const uint32_t fs_spec_bytes = (fs_spec && fs_spec->pData) ? static_cast<uint32_t>(fs_spec->dataSize) : 0u;
 
             uint32_t width = 0;
             uint32_t height = 0;
-            if (ci.pViewportState && ci.pViewportState->pViewports && ci.pViewportState->viewportCount > 0)
+            if (viewport_state && viewport_state->pViewports && viewport_state->viewportCount > 0)
             {
-                width = static_cast<uint32_t>(ci.pViewportState->pViewports[0].width);
-                height = static_cast<uint32_t>(ci.pViewportState->pViewports[0].height);
+                width = static_cast<uint32_t>(viewport_state->pViewports[0].width);
+                height = static_cast<uint32_t>(viewport_state->pViewports[0].height);
             }
 
             // Vertex input state (variable-length): flatten bindings, attributes, and the optional
@@ -6170,14 +6838,14 @@ extern "C"
             const VkVertexInputBindingDescription* vk_bindings = nullptr;
             const VkVertexInputAttributeDescription* vk_attributes = nullptr;
             const VkVertexInputBindingDivisorDescription* vk_divisors = nullptr;
-            if (ci.pVertexInputState)
+            if (vertex_input_state)
             {
-                binding_count = ci.pVertexInputState->vertexBindingDescriptionCount;
-                attribute_count = ci.pVertexInputState->vertexAttributeDescriptionCount;
-                vk_bindings = ci.pVertexInputState->pVertexBindingDescriptions;
-                vk_attributes = ci.pVertexInputState->pVertexAttributeDescriptions;
+                binding_count = vertex_input_state->vertexBindingDescriptionCount;
+                attribute_count = vertex_input_state->vertexAttributeDescriptionCount;
+                vk_bindings = vertex_input_state->pVertexBindingDescriptions;
+                vk_attributes = vertex_input_state->pVertexAttributeDescriptions;
 
-                for (const auto* base = static_cast<const VkBaseInStructure*>(ci.pVertexInputState->pNext); base != nullptr;
+                for (const auto* base = static_cast<const VkBaseInStructure*>(vertex_input_state->pNext); base != nullptr;
                      base = base->pNext)
                 {
                     if (base->sType != VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_DIVISOR_STATE_CREATE_INFO)
@@ -6197,30 +6865,33 @@ extern "C"
             request.render_pass = to_object_id(ci.renderPass);
             request.subpass = ci.subpass;
             request.pipeline_layout = to_object_id(ci.layout);
-            request.vertex_shader = vertex_shader.wire;
-            request.fragment_shader = fragment_shader.wire;
-            request.flags = static_cast<uint32_t>(ci.flags & ~VK_PIPELINE_CREATE_DERIVATIVE_BIT);
+            request.stage_count = static_cast<uint32_t>(stages.size());
+            if (tessellation_state)
+            {
+                request.tessellation = to_wire(*tessellation_state);
+            }
+            request.flags = chain.flags & ~static_cast<VkPipelineCreateFlags2KHR>(VK_PIPELINE_CREATE_2_DERIVATIVE_BIT_KHR);
+            request.library_parts = chain.library_parts;
+            request.library_count = static_cast<uint32_t>(chain.libraries.size());
             request.width = width;
             request.height = height;
-            if (ci.pDepthStencilState && ci.pDepthStencilState->depthTestEnable)
+            if (depth_stencil_state)
             {
-                request.depth_test_enable = 1;
-                request.depth_write_enable = ci.pDepthStencilState->depthWriteEnable ? 1 : 0;
-                request.depth_compare_op = static_cast<uint32_t>(ci.pDepthStencilState->depthCompareOp);
+                request.depth_stencil = to_wire(*depth_stencil_state);
             }
             request.binding_count = binding_count;
             request.attribute_count = attribute_count;
             request.divisor_count = divisor_count;
-            request.rasterization_samples = ci.pMultisampleState ? static_cast<uint32_t>(ci.pMultisampleState->rasterizationSamples) : 1u;
+            request.rasterization_samples = multisample_state ? static_cast<uint32_t>(multisample_state->rasterizationSamples) : 1u;
 
             request.primitive_topology = static_cast<uint32_t>(VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST);
 
             request.primitive_restart_enable = 0;
             request.rasterization_stream = UINT32_MAX;
 
-            if (ci.pRasterizationState)
+            if (rasterization_state)
             {
-                for (const auto* base = static_cast<const VkBaseInStructure*>(ci.pRasterizationState->pNext); base != nullptr;
+                for (const auto* base = static_cast<const VkBaseInStructure*>(rasterization_state->pNext); base != nullptr;
                      base = base->pNext)
                 {
                     if (base->sType != VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_STREAM_CREATE_INFO_EXT)
@@ -6234,11 +6905,11 @@ extern "C"
                 }
             }
 
-            if (ci.pInputAssemblyState)
+            if (input_assembly_state)
             {
-                request.primitive_topology = static_cast<uint32_t>(ci.pInputAssemblyState->topology);
+                request.primitive_topology = static_cast<uint32_t>(input_assembly_state->topology);
 
-                request.primitive_restart_enable = ci.pInputAssemblyState->primitiveRestartEnable ? 1u : 0u;
+                request.primitive_restart_enable = input_assembly_state->primitiveRestartEnable ? 1u : 0u;
             }
 
             // Forward the dynamic-state list verbatim. DXVK marks vertex-binding stride, cull, topology,
@@ -6246,21 +6917,17 @@ extern "C"
             // pipeline does not also declare them dynamic it bakes (often wrong) defaults instead.
             const uint32_t dynamic_state_count = ci.pDynamicState ? ci.pDynamicState->dynamicStateCount : 0;
             request.dynamic_state_count = dynamic_state_count;
-            request.vs_spec_entry_count = vs_spec_entries;
-            request.vs_spec_data_size = vs_spec_bytes;
-            request.fs_spec_entry_count = fs_spec_entries;
-            request.fs_spec_data_size = fs_spec_bytes;
 
             // Per-attachment blend state. DXVK bakes D3D9 alpha blending statically into pColorBlendState; without
             // forwarding it the host defaults to blend-disabled and transparent geometry renders fully opaque.
-            if (ci.pColorBlendState && ci.pColorBlendState->pAttachments)
+            if (color_blend_state && color_blend_state->pAttachments)
             {
-                request.blend_attachment_count = ci.pColorBlendState->attachmentCount < gb::max_color_attachments
-                                                     ? ci.pColorBlendState->attachmentCount
+                request.blend_attachment_count = color_blend_state->attachmentCount < gb::max_color_attachments
+                                                     ? color_blend_state->attachmentCount
                                                      : gb::max_color_attachments;
                 for (uint32_t a = 0; a < request.blend_attachment_count; ++a)
                 {
-                    const VkPipelineColorBlendAttachmentState& src = ci.pColorBlendState->pAttachments[a];
+                    const VkPipelineColorBlendAttachmentState& src = color_blend_state->pAttachments[a];
                     gb::pipeline_blend_attachment& dst = request.blend_attachments[a];
                     dst.blend_enable = src.blendEnable ? 1u : 0u;
                     dst.src_color_blend_factor = static_cast<uint32_t>(src.srcColorBlendFactor);
@@ -6284,9 +6951,9 @@ extern "C"
                 }
 
                 const auto* rendering = reinterpret_cast<const VkPipelineRenderingCreateInfo*>(base);
-                request.color_attachment_count = rendering->colorAttachmentCount < gb::max_color_attachments
-                                                     ? rendering->colorAttachmentCount
-                                                     : gb::max_color_attachments;
+                // Only the fragment output part uses the color formats; the other parts may leave the pointer invalid.
+                const uint32_t color_count = fragment_output_part ? rendering->colorAttachmentCount : 0;
+                request.color_attachment_count = std::min<uint32_t>(color_count, gb::max_color_attachments);
                 for (uint32_t c = 0; c < request.color_attachment_count; ++c)
                 {
                     request.color_formats[c] = static_cast<uint32_t>(rendering->pColorAttachmentFormats[c]);
@@ -6299,12 +6966,16 @@ extern "C"
             const auto spec_block_bytes = [](uint32_t entries, uint32_t bytes) {
                 return static_cast<size_t>(entries) * sizeof(gb::specialization_map_entry) + bytes;
             };
+            size_t stage_bytes = stages.size() * sizeof(gb::pipeline_shader_stage);
+            for (const graphics_pipeline_stage& stage : stages)
+            {
+                stage_bytes += spec_block_bytes(stage.spec_entries, stage.spec_bytes);
+            }
             std::vector<uint8_t> message(sizeof(request) + static_cast<size_t>(binding_count) * sizeof(gb::vertex_input_binding) +
                                          static_cast<size_t>(attribute_count) * sizeof(gb::vertex_input_attribute) +
                                          static_cast<size_t>(divisor_count) * sizeof(gb::vertex_input_divisor) +
-                                         static_cast<size_t>(dynamic_state_count) * sizeof(uint32_t) +
-                                         spec_block_bytes(vs_spec_entries, vs_spec_bytes) +
-                                         spec_block_bytes(fs_spec_entries, fs_spec_bytes));
+                                         static_cast<size_t>(dynamic_state_count) * sizeof(uint32_t) + stage_bytes +
+                                         chain.libraries.size() * sizeof(gb::object_id));
             std::memcpy(message.data(), &request, sizeof(request));
             size_t cursor = sizeof(request);
             for (uint32_t b = 0; b < binding_count; ++b)
@@ -6356,8 +7027,26 @@ extern "C"
                     cursor += bytes;
                 }
             };
-            append_spec(vs_spec, vs_spec_entries, vs_spec_bytes);
-            append_spec(fs_spec, fs_spec_entries, fs_spec_bytes);
+            for (const graphics_pipeline_stage& stage : stages)
+            {
+                const gb::pipeline_shader_stage wire{.stage = stage.stage,
+                                                     .spec_entry_count = stage.spec_entries,
+                                                     .spec_data_size = stage.spec_bytes,
+                                                     .reserved = 0,
+                                                     .source = stage.source.wire};
+                std::memcpy(message.data() + cursor, &wire, sizeof(wire));
+                cursor += sizeof(wire);
+            }
+            for (const graphics_pipeline_stage& stage : stages)
+            {
+                append_spec(stage.spec, stage.spec_entries, stage.spec_bytes);
+            }
+            for (const VkPipeline library : chain.libraries)
+            {
+                const gb::object_id id = to_object_id(library);
+                std::memcpy(message.data() + cursor, &id, sizeof(id));
+                cursor += sizeof(id);
+            }
 
             gb::object_response response{};
             const bool ok = bridge_call(gb::ioctl_create_graphics_pipeline, message.data(), static_cast<DWORD>(message.size()), &response,
@@ -6372,14 +7061,7 @@ extern "C"
                 pPipelines[i] = to_handle<VkPipeline>(response.object);
             }
 
-            if (vertex_shader.owned_module != VK_NULL_HANDLE)
-            {
-                vkDestroyShaderModule(device, vertex_shader.owned_module, nullptr);
-            }
-            if (fragment_shader.owned_module != VK_NULL_HANDLE)
-            {
-                vkDestroyShaderModule(device, fragment_shader.owned_module, nullptr);
-            }
+            destroy_owned_modules();
         }
         return overall;
     }
@@ -6407,7 +7089,10 @@ extern "C"
             request.pipeline_cache = to_object_id(pipelineCache);
             request.pipeline_layout = to_object_id(ci.layout);
             request.shader = shader.wire;
-            request.flags = static_cast<uint32_t>(ci.flags & ~VK_PIPELINE_CREATE_DERIVATIVE_BIT);
+            const auto* flags2 =
+                find_in_chain<VkPipelineCreateFlags2CreateInfoKHR>(ci.pNext, VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR);
+            const VkPipelineCreateFlags2KHR flags = flags2 ? flags2->flags : ci.flags;
+            request.flags = flags & ~static_cast<VkPipelineCreateFlags2KHR>(VK_PIPELINE_CREATE_2_DERIVATIVE_BIT_KHR);
 
             gb::create_compute_pipeline_response response{};
             const bool ok = bridge_call(gb::ioctl_create_compute_pipeline, &request, sizeof(request), &response, sizeof(response));

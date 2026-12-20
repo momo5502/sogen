@@ -36,7 +36,7 @@ namespace sogen
     }
 
     void window_show_orchestrator::start_show(const window& win, const uint32_t visibility_flags, const bool activate_window,
-                                              const bool emit_size_move, const bool emit_activate_app) const
+                                              const bool emit_size_move, const bool activates_before_show) const
     {
         this->data_.handle = win.handle;
         this->allocate_window_positions(win, visibility_flags);
@@ -71,20 +71,9 @@ namespace sogen
         }
         this->data_.message_queue.push_back({.message = WM_NCPAINT, .wParam = k_hrgn_window, .lParam = 0});
 
-        if (activate_window)
+        if (activate_window && !activates_before_show)
         {
-            this->data_.message_queue.push_back({.message = WM_SETFOCUS, .wParam = 0, .lParam = 0});
-            this->data_.message_queue.push_back({.message = WM_ACTIVATE, .wParam = 1, .lParam = 0});
-            this->data_.message_queue.push_back({.message = WM_NCACTIVATE, .wParam = TRUE, .lParam = 0});
-            if (emit_activate_app)
-            {
-                this->data_.message_queue.push_back({.message = WM_ACTIVATEAPP, .wParam = TRUE, .lParam = 0});
-            }
-            this->data_.message_queue.push_back({
-                .message = WM_WINDOWPOSCHANGING,
-                .wParam = 0,
-                .lParam = this->data_.activation_window_pos_alloc.address(),
-            });
+            this->data_.activation_queue_size = this->data_.message_queue.size();
         }
 
         this->data_.message_queue.push_back({
@@ -92,6 +81,12 @@ namespace sogen
             .wParam = 0,
             .lParam = this->data_.window_pos_alloc.address(),
         });
+
+        if (activate_window && activates_before_show)
+        {
+            this->data_.activation_queue_size = this->data_.message_queue.size();
+        }
+
         this->data_.message_queue.push_back({.message = WM_SHOWWINDOW, .wParam = TRUE, .lParam = 0});
     }
 

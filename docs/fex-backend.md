@@ -90,6 +90,37 @@ build or run at all): from an ARM64 Clang host (Apple Silicon macOS or ARM64 Lin
 `cmake --preset=release` picks this backend up automatically once `deps/FEX` is checked out (see the
 root `CMakeLists.txt` gate). Run with `EMULATOR_FEX=1`. Android currently requires a 4KB host page.
 
+For iOS, configure with `cmake --preset=ios-simulator-arm64` (Simulator) or `cmake --preset=ios-arm64`
+(device). iOS allows no shared libraries outside the app bundle, so FEXCore is linked statically there.
+Only building and linking is covered: FEXCore has no executable-memory mechanism for iOS devices, so
+the backend cannot run JIT code on a device.
+
+### Hardware TSO on Apple Silicon
+
+The in-process `--backend fex` can use hardware x86 memory ordering on macOS 26.5 or later.
+Create an explicit App ID with the **Cross-architecture Compatibility Framework** capability
+(`com.apple.developer.cross-architecture-support`) and a macOS development provisioning profile
+for that ID, your signing identity, and your Mac. Ad-hoc signing cannot grant this entitlement.
+
+```sh
+cmake --preset=release \
+  -DSOGEN_ANALYZER_PROVISIONING_PROFILE=/path/to/analyzer.provisionprofile \
+  -DSOGEN_ANALYZER_APPLICATION_ID=TEAMID.com.example.sogen.analyzer \
+  -DSOGEN_MACOS_SIGN_IDENTITY="Apple Development: Your Name (TEAMID)"
+cmake --build --preset=release --target analyzer
+build/release/artifacts/analyzer.app/Contents/MacOS/analyzer \
+  --backend fex -e /path/to/emulation-root /path/to/program.exe
+```
+
+Run the development bundle from the build tree. Single-vCPU in-process FEX automatically uses
+hardware TSO when macOS allows it, and otherwise uses software ordering. [`--backend hvf`](hvf-backend.md)
+has its own TSO path.
+
+To provision Sogen's `sandbox` executable, use `SOGEN_SANDBOX_PROVISIONING_PROFILE` and
+`SOGEN_SANDBOX_APPLICATION_ID` with its own App ID and profile, and build the `sandbox` target.
+Its executable is `build/release/artifacts/sandbox.app/Contents/MacOS/sandbox`. The entitlement
+does not enable Apple's App Sandbox or change FEX's guest isolation.
+
 ## Known limitations
 
 - **A read-modify-write to a `PAGE_NOACCESS` page is reported to the guest as a read.** Faults are
@@ -98,6 +129,14 @@ root `CMakeLists.txt` gate). Run with `EMULATOR_FEX=1`. Android currently requir
   no-access page raises `STATUS_ACCESS_VIOLATION` with `ExceptionInformation[0]` = 0, where Windows
   reports a write. Stores, including stores to read-only memory, are write faults. When no ESR
   describing a data abort is available, the `STLR`-only `decode_arm64_store` is still the fallback.
+- **On Linux, drivers that import only anonymous host pointers refuse the GPU bridge's imports.**
+  Guest memory is a shared mapping of a memfd. `allocate_imported_memory` in `gpu_bridge.cpp` hands
+  such pages to `vkAllocateMemory` through `VkImportMemoryHostPointerInfoEXT`
+  (`vulkan_host::import_host_memory`), and amdgpu's userptr import, which libdrm requests
+  with `AMDGPU_GEM_USERPTR_ANONONLY`, rejects file-backed pages with `EPERM`. The bridge then falls
+  back to driver-allocated memory, which for a 32-bit guest or a snapshot is not placed where the
+  guest needs it. This is unverified on hardware, and whether Mesa's RADV takes that path is not
+  confirmed.
 - **`sync_host_page_apple`'s permission union can strip `PROT_EXEC` or over-grant write access near
   PE section boundaries.** Guest permissions are tracked per-4KB shadow slot but applied per-16KB
   Apple host page (four slots share one host page); when slots sharing a host page disagree, the
@@ -138,21 +177,21 @@ builds 1 to 64 vCPUs (one processor group), each with its own FEXCore thread, GD
 stack, and on macOS its JIT write-protect retry slots and armed watchpoints; the backend selection
 always asks for one. Syscalls are served by the vCPU running on the calling thread, translated code
 is invalidated in every vCPU's FEXCore thread, and on macOS a memory call that changes the
-no-access pages stops the other vCPUs once so they arm the new watchpoints.
+no-access pages stops the other vCPUs once so they arm the new watchpoints. A snapshot keeps vCPU 0's
+registers and the thread it runs; the threads on the other vCPUs are saved with the process and handed out
+again after a restore, so a thread may come back on another vCPU.
 `supports_multiple_vcpus()` can only become true once these gaps are closed:
 
-- **Snapshots are refused.** `serialize_state`/`deserialize_state` throw "Multi-vCPU snapshots are
-  not supported yet", as in WHP.
-- **A host copy can widen protection for the whole process.** A host read or write of guest memory
-  that lacks the permission it needs changes the host protection while it copies, so another vCPU's
-  guest access to that memory during the copy does not fault.
-- **Linux tracked memory has a flush window.** The cache flush that brings a stale tracked chunk up to
-  date needs the chunk readable, so another vCPU can read its old cache lines between the protection
-  change and the flush.
-- **The backed `KUSER_SHARED_DATA` refresh races guest readers.** Inside a WoW64 process's low window
-  the page is backed by host memory that every vCPU refreshes before it enters the guest and after a
-  syscall, while other vCPUs' guest code may be reading it. The copy does not follow the kernel's
-  `KSYSTEM_TIME` write order.
+- **A snapshot can be restored into more vCPUs than it was saved with.** The snapshot does not
+  record the vCPU count and the GDT allocation covers only the saved vCPUs, so
+  `refresh_execution_context` points a vCPU past it at memory beyond that allocation, and a WoW64
+  thread writes its FS descriptor there.
+- **On Linux, a host copy to memory the guest maps from a driver can widen protection for the whole
+  process.** Guest memory is backed by one memfd, so a host read or write of guest memory that lacks
+  the permission it needs copies through a private alias of the same pages and never changes the guest's
+  protection, as on macOS. Memory a driver provides through host memory mapping is not part of that
+  backing and has no second view: a copy to or from it that needs more access changes the host
+  protection while it copies, so another vCPU's guest access during the copy does not fault.
 
 A misaligned `LDAR`/`STLR` that faults goes to FEXCore's `HandleUnalignedAccess`, which backpatches
 translated code and emulates host code with naturally aligned atomics. Neither keeps an access that
