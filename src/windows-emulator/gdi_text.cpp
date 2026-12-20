@@ -31,10 +31,10 @@ namespace sogen::gdi_text
             {
                 const auto high = static_cast<char32_t>(unit - 0xD800);
                 const auto low = static_cast<char32_t>(trail - 0xDC00);
-                return {0x10000 + ((high << 10) | low), 2};
+                return {.codepoint = 0x10000 + ((high << 10) | low), .units = 2};
             }
         }
-        return {static_cast<char32_t>(unit), 1};
+        return {.codepoint = static_cast<char32_t>(unit)};
     }
 
     namespace
@@ -127,7 +127,7 @@ namespace sogen::gdi_text
         for (size_t offset = 0; offset < text.size();)
         {
             const auto decoded = input == glyph_input::characters ? decode_character(text, offset)
-                                                                  : decoded_character{static_cast<char32_t>(text[offset]), 1};
+                                                                  : decoded_character{.codepoint = static_cast<char32_t>(text[offset])};
             auto& cell = result.cells.emplace_back();
             cell.origin = result.width;
             cell.unit_count = decoded.units;

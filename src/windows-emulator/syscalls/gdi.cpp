@@ -803,7 +803,10 @@ namespace sogen
 
             gdi_text::font_source make_font_source(const syscall_context& c)
             {
-                return {c.proc.gdi_font_resources, c.win_emu.file_sys, c.win_emu.registry, c.win_emu.version.get_system_root()};
+                return {.fonts = c.proc.gdi_font_resources,
+                        .files = c.win_emu.file_sys,
+                        .registry = c.win_emu.registry,
+                        .system_root = c.win_emu.version.get_system_root()};
             }
 
             std::optional<uint32_t> current_dc_font_handle(const syscall_context& c, const hdc dc)
@@ -2109,14 +2112,6 @@ namespace sogen
                 return result;
             }
 
-            gdi_text::run layout_for_dc(const syscall_context& c, const hdc dc, const std::optional<uint32_t> font_override,
-                                        const std::u16string_view text, const gdi_text::glyph_input input,
-                                        const std::span<const int32_t> advances, const bool advances_have_y)
-            {
-                const auto handle = font_override ? *font_override : current_dc_font_handle(c, dc).value_or(0);
-                return layout_for_logfont(c, logfont_for_handle(c, handle), text, input, advances, advances_have_y);
-            }
-
             struct measured_text
             {
                 int64_t width{};
@@ -2422,12 +2417,14 @@ namespace sogen
                             {
                                 // The record carries the font that was selected when the call was batched; only fall
                                 // back to the DC's current font when that handle no longer maps to a LOGFONT.
-                                const auto record_font = static_cast<uint32_t>(text_out->font);
-                                const auto font_override =
-                                    logfont_for_handle(c, record_font) ? std::optional<uint32_t>{record_font} : std::nullopt;
+                                auto logfont = logfont_for_handle(c, static_cast<uint32_t>(text_out->font));
+                                if (!logfont)
+                                {
+                                    logfont = logfont_for_dc(c, dc);
+                                }
                                 const auto input = (text_out->options & k_eto_glyph_index) != 0 ? gdi_text::glyph_input::indices
                                                                                                 : gdi_text::glyph_input::characters;
-                                const auto run = layout_for_dc(c, dc, font_override, text, input, advances, pdy);
+                                const auto run = layout_for_logfont(c, logfont, text, input, advances, pdy);
                                 const auto origin = align_text_origin(text_out->x + text_out->viewport_org.x + origin_x,
                                                                       text_out->y + text_out->viewport_org.y + origin_y,
                                                                       text_out->text_align, run.width, run.ascent, run.descent);
@@ -6942,7 +6939,7 @@ namespace sogen
             try
             {
                 const auto input = (options & k_eto_glyph_index) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::characters;
-                const auto run = layout_for_dc(c, dc, std::nullopt, glyphs, input, advances, pdy);
+                const auto run = layout_for_logfont(c, logfont_for_dc(c, dc), glyphs, input, advances, pdy);
                 run_width = run.width;
                 const auto origin = align_text_origin(ref_x + origin_x, ref_y + origin_y, text_align, run.width, run.ascent, run.descent);
                 draw_text_run(c, *surface, visible, run, glyphs, advances, pdy, origin, get_dc_text_color(c, dc),
@@ -9309,11 +9306,11 @@ namespace sogen
 
             if (!font)
             {
-                std::copy(characters.begin(), characters.end(), indices.begin());
+                std::ranges::copy(characters, indices.begin());
             }
             else
             {
-                const auto mark_missing = (flags & k_ggi_mark_nonexisting_glyphs) != 0;
+                const uint32_t missing_index = (flags & k_ggi_mark_nonexisting_glyphs) != 0 ? 0xFFFF : 0;
                 for (size_t offset = 0; offset < count; ++offset)
                 {
                     uint32_t index = 0;
@@ -9326,7 +9323,7 @@ namespace sogen
                         index = 0;
                     }
 
-                    indices[offset] = static_cast<uint16_t>(index != 0 ? index : (mark_missing ? 0xFFFF : 0));
+                    indices[offset] = static_cast<uint16_t>(index != 0 ? index : missing_index);
                 }
             }
 

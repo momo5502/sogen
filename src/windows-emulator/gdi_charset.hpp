@@ -20,20 +20,23 @@ namespace sogen::gdi
     constexpr charset_info resolve_charset(const uint8_t charset, const uint16_t ansi_code_page, const uint16_t oem_code_page)
     {
         constexpr std::array mappings{
-            charset_info{ANSI_CHARSET, 1252},   charset_info{EASTEUROPE_CHARSET, 1250}, charset_info{RUSSIAN_CHARSET, 1251},
-            charset_info{GREEK_CHARSET, 1253},  charset_info{TURKISH_CHARSET, 1254},    charset_info{HEBREW_CHARSET, 1255},
-            charset_info{ARABIC_CHARSET, 1256}, charset_info{BALTIC_CHARSET, 1257},     charset_info{VIETNAMESE_CHARSET, 1258},
-            charset_info{THAI_CHARSET, 874},    charset_info{SHIFTJIS_CHARSET, 932},    charset_info{HANGEUL_CHARSET, 949},
-            charset_info{JOHAB_CHARSET, 1361},  charset_info{GB2312_CHARSET, 936},      charset_info{CHINESEBIG5_CHARSET, 950},
-            charset_info{SYMBOL_CHARSET, 42},   charset_info{OEM_CHARSET, 437},         charset_info{OEM_CHARSET, 850},
+            charset_info{.charset = ANSI_CHARSET, .code_page = 1252},       charset_info{.charset = EASTEUROPE_CHARSET, .code_page = 1250},
+            charset_info{.charset = RUSSIAN_CHARSET, .code_page = 1251},    charset_info{.charset = GREEK_CHARSET, .code_page = 1253},
+            charset_info{.charset = TURKISH_CHARSET, .code_page = 1254},    charset_info{.charset = HEBREW_CHARSET, .code_page = 1255},
+            charset_info{.charset = ARABIC_CHARSET, .code_page = 1256},     charset_info{.charset = BALTIC_CHARSET, .code_page = 1257},
+            charset_info{.charset = VIETNAMESE_CHARSET, .code_page = 1258}, charset_info{.charset = THAI_CHARSET, .code_page = 874},
+            charset_info{.charset = SHIFTJIS_CHARSET, .code_page = 932},    charset_info{.charset = HANGEUL_CHARSET, .code_page = 949},
+            charset_info{.charset = JOHAB_CHARSET, .code_page = 1361},      charset_info{.charset = GB2312_CHARSET, .code_page = 936},
+            charset_info{.charset = CHINESEBIG5_CHARSET, .code_page = 950}, charset_info{.charset = SYMBOL_CHARSET, .code_page = 42},
+            charset_info{.charset = OEM_CHARSET, .code_page = 437},         charset_info{.charset = OEM_CHARSET, .code_page = 850},
         };
         if (charset == ANSI_CHARSET)
         {
-            return {ANSI_CHARSET, ansi_code_page};
+            return {.charset = ANSI_CHARSET, .code_page = ansi_code_page};
         }
         if (charset == OEM_CHARSET)
         {
-            return {OEM_CHARSET, oem_code_page};
+            return {.charset = OEM_CHARSET, .code_page = oem_code_page};
         }
         for (const auto& mapping : mappings)
         {
@@ -42,6 +45,6 @@ namespace sogen::gdi
                 return mapping;
             }
         }
-        return {ANSI_CHARSET, ansi_code_page};
+        return {.charset = ANSI_CHARSET, .code_page = ansi_code_page};
     }
 }

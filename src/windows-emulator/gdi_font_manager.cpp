@@ -324,22 +324,22 @@ namespace sogen
             {
                 throw std::invalid_argument("Scaled font size exceeds limit");
             }
-            return {file,
-                    index,
-                    static_cast<uint32_t>(em_width),
-                    static_cast<uint32_t>(em_height),
-                    request.lfWeight >= FW_BOLD && (face->style_flags & FT_STYLE_FLAG_BOLD) == 0,
-                    request.lfItalic != 0 && (face->style_flags & FT_STYLE_FLAG_ITALIC) == 0};
+            return {.file = file,
+                    .face = index,
+                    .pixel_width = static_cast<uint32_t>(em_width),
+                    .pixel_height = static_cast<uint32_t>(em_height),
+                    .embolden = request.lfWeight >= FW_BOLD && (face->style_flags & FT_STYLE_FLAG_BOLD) == 0,
+                    .oblique = request.lfItalic != 0 && (face->style_flags & FT_STYLE_FLAG_ITALIC) == 0};
         }
 
         gdi_glyph_metrics slot_metrics(FT_GlyphSlot slot)
         {
-            return {static_cast<int32_t>(slot->advance.x),
-                    static_cast<int32_t>(slot->advance.y),
-                    static_cast<int32_t>(slot->metrics.horiBearingX),
-                    static_cast<int32_t>(slot->metrics.horiBearingY),
-                    static_cast<int32_t>(slot->metrics.width),
-                    static_cast<int32_t>(slot->metrics.height)};
+            return {.advance_x_26_6 = static_cast<int32_t>(slot->advance.x),
+                    .advance_y_26_6 = static_cast<int32_t>(slot->advance.y),
+                    .bearing_x_26_6 = static_cast<int32_t>(slot->metrics.horiBearingX),
+                    .bearing_y_26_6 = static_cast<int32_t>(slot->metrics.horiBearingY),
+                    .width_26_6 = static_cast<int32_t>(slot->metrics.width),
+                    .height_26_6 = static_cast<int32_t>(slot->metrics.height)};
         }
 
         void write_text(utils::buffer_serializer& buffer, const std::u16string_view text)
@@ -461,14 +461,14 @@ namespace sogen
             {
                 throw std::invalid_argument("Invalid font reference");
             }
-            auto result = file->second->faces[ref.face].handle.get();
+            auto* result = file->second->faces[ref.face].handle.get();
             require_ft(FT_Set_Pixel_Sizes(result, ref.pixel_width, ref.pixel_height));
             return result;
         }
 
         FT_GlyphSlot load(const gdi_font_reference& ref, const uint32_t index)
         {
-            const auto current = this->face(ref);
+            auto* const current = this->face(ref);
             if (index >= static_cast<uint32_t>(current->num_glyphs))
             {
                 throw std::invalid_argument("Invalid glyph index");
@@ -503,8 +503,8 @@ namespace sogen
             return current->glyph;
         }
 
-        std::optional<gdi_font_reference> choose(font_file& file, const uint32_t id, const std::u16string& family,
-                                                 const EMU_LOGFONTW& request, const char32_t character, const bool exact)
+        static std::optional<gdi_font_reference> choose(const font_file& file, const uint32_t id, const std::u16string& family,
+                                                        const EMU_LOGFONTW& request, const char32_t character, const bool exact)
         {
             std::optional<gdi_font_reference> result{};
             unsigned best = std::numeric_limits<unsigned>::max();
@@ -535,7 +535,7 @@ namespace sogen
             {
                 if (file->path == path)
                 {
-                    return this->choose(*file, id, family, request, character, exact);
+                    return choose(*file, id, family, request, character, exact);
                 }
             }
             const auto path_key = path.u16string();
@@ -565,7 +565,7 @@ namespace sogen
                 return std::nullopt;
             }
             const auto id = static_cast<uint32_t>(this->files.size() + 1);
-            const auto selected = this->choose(*file, id, family, request, character, exact);
+            const auto selected = choose(*file, id, family, request, character, exact);
             if (!selected)
             {
                 if (probe == this->font_probes.end() && this->font_probes.size() < maximum_font_probes)
@@ -603,7 +603,7 @@ namespace sogen
         return *this->impl_;
     }
 
-    std::optional<gdi_font_reference> gdi_font_manager::resolve(file_system& source, registry_manager& registry,
+    std::optional<gdi_font_reference> gdi_font_manager::resolve(file_system& files, registry_manager& registry,
                                                                 const windows_path& system_root, const EMU_LOGFONTW& request,
                                                                 const char32_t required_character)
     {
@@ -617,10 +617,14 @@ namespace sogen
         auto& state = this->get();
         const auto requested = std::u16string{utils::string::to_string_view(std::span<const char16_t>{request.lfFaceName})};
         const auto family = normalized(substitute(registry, requested));
-        const implementation::selection_key key{system_root.u16string(), family,
-                                                request.lfHeight,        request.lfWidth,
-                                                request.lfWeight,        request.lfItalic != 0,
-                                                request.lfCharSet,       static_cast<uint32_t>(required_character)};
+        const implementation::selection_key key{.system_root = system_root.u16string(),
+                                                .family = family,
+                                                .height = request.lfHeight,
+                                                .width = request.lfWidth,
+                                                .weight = request.lfWeight,
+                                                .italic = request.lfItalic != 0,
+                                                .charset = request.lfCharSet,
+                                                .character = static_cast<uint32_t>(required_character)};
         if (const auto selected = state.selections.find(key); selected != state.selections.end())
         {
             return selected->second;
@@ -651,7 +655,8 @@ namespace sogen
         };
         for (const auto& [id, file] : state.files)
         {
-            if (auto selected = state.choose(*file, id, family, request, required_character, true); selected && consider(*selected))
+            if (auto selected = implementation::choose(*file, id, family, request, required_character, true);
+                selected && consider(*selected))
             {
                 return remember(selected);
             }
@@ -696,7 +701,7 @@ namespace sogen
         auto listing = state.directory_names.find(folder.u16string());
         if (listing == state.directory_names.end())
         {
-            auto names = source.list_directory_names(folder);
+            auto names = files.list_directory_names(folder);
             if (names.size() > 4096)
             {
                 throw std::length_error("Font directory limit exceeded");
@@ -716,7 +721,7 @@ namespace sogen
         {
             for (const auto& path : candidates)
             {
-                if (auto selected = state.candidate(source, path, family, request, required_character, true);
+                if (auto selected = state.candidate(files, path, family, request, required_character, true);
                     selected && consider(*selected))
                 {
                     return remember(selected);
@@ -727,13 +732,15 @@ namespace sogen
         {
             return remember(closest);
         }
-        const auto western = request.lfWeight >= FW_BOLD ? (request.lfItalic ? u"segoeuiz.ttf" : u"segoeuib.ttf")
-                                                         : (request.lfItalic ? u"segoeuii.ttf" : u"segoeui.ttf");
-        const auto cjk = request.lfWeight >= FW_BOLD ? u"msyhbd.ttc" : u"msyh.ttc";
+        const auto* const western_regular = request.lfItalic != 0 ? u"segoeuii.ttf" : u"segoeui.ttf";
+        const auto* const western_bold = request.lfItalic != 0 ? u"segoeuiz.ttf" : u"segoeuib.ttf";
+        const auto* const western = request.lfWeight >= FW_BOLD ? western_bold : western_regular;
+        const auto* const cjk = request.lfWeight >= FW_BOLD ? u"msyhbd.ttc" : u"msyh.ttc";
         const auto preferred = required_character >= 0x2E80 || request.lfCharSet == GB2312_CHARSET
                                    ? std::vector<std::u16string>{cjk, u"msyh.ttc", u"simsun.ttc", u"simhei.ttf", western}
                                    : std::vector<std::u16string>{western, u"segoeui.ttf", cjk, u"msyh.ttc", u"simsun.ttc", u"simhei.ttf"};
         std::vector<windows_path> fallback{};
+        fallback.reserve(preferred.size() + state.files.size() + candidates.size());
         for (const auto& name : preferred)
         {
             fallback.push_back(folder / windows_path{name});
@@ -749,7 +756,7 @@ namespace sogen
         {
             if (visited.insert(path.u16string()).second)
             {
-                if (auto selected = state.candidate(source, path, family, request, required_character, false))
+                if (auto selected = state.candidate(files, path, family, request, required_character, false))
                 {
                     return remember(selected);
                 }
@@ -773,12 +780,15 @@ namespace sogen
 
     gdi_font_metrics gdi_font_manager::metrics(const gdi_font_reference& font)
     {
-        const auto face = this->get().face(font);
+        auto* const face = this->get().face(font);
         const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, ft_sfnt_os2));
         const auto average = os2 && os2->xAvgCharWidth > 0 ? os2->xAvgCharWidth : face->max_advance_width;
-        return {pixels(face->size->metrics.ascender),    -pixels(face->size->metrics.descender),
-                pixels(face->size->metrics.height),      pixels(FT_MulFix(average, face->size->metrics.x_scale)),
-                pixels(face->size->metrics.max_advance), FT_IS_FIXED_WIDTH(face) != 0};
+        return {.ascent = pixels(face->size->metrics.ascender),
+                .descent = -pixels(face->size->metrics.descender),
+                .height = pixels(face->size->metrics.height),
+                .average_width = pixels(FT_MulFix(average, face->size->metrics.x_scale)),
+                .maximum_width = pixels(face->size->metrics.max_advance),
+                .fixed_pitch = FT_IS_FIXED_WIDTH(face) != 0};
     }
 
     gdi_glyph_metrics gdi_font_manager::glyph_metrics(const gdi_font_reference& font, const uint32_t index)
@@ -795,14 +805,14 @@ namespace sogen
             state.recent.splice(state.recent.end(), state.recent, cached->second.position);
             return cached->second.bitmap;
         }
-        const auto slot = state.load(font, index);
+        auto* const slot = state.load(font, index);
         auto result = std::make_shared<gdi_glyph_bitmap>();
         result->metrics = slot_metrics(slot);
         FT_BBox bounds{};
         FT_Outline_Get_CBox(&slot->outline, &bounds);
-        const auto bitmap_width = static_cast<uint64_t>((bounds.xMax - bounds.xMin + 63) / 64 + 2);
-        const auto bitmap_height = static_cast<uint64_t>((bounds.yMax - bounds.yMin + 63) / 64 + 2);
-        if (bitmap_width * bitmap_height > maximum_bitmap_bytes)
+        const auto bitmap_width = (static_cast<int64_t>(bounds.xMax) - bounds.xMin + 63) / 64 + 2;
+        const auto bitmap_height = (static_cast<int64_t>(bounds.yMax) - bounds.yMin + 63) / 64 + 2;
+        if (bitmap_width * bitmap_height > static_cast<int64_t>(maximum_bitmap_bytes))
         {
             throw std::length_error("Glyph bitmap limit exceeded");
         }
@@ -833,10 +843,15 @@ namespace sogen
                 const auto* row = bitmap.buffer + static_cast<std::ptrdiff_t>(y) * bitmap.pitch;
                 for (uint32_t x = 0; x < bitmap.width; ++x)
                 {
-                    result->coverage[static_cast<size_t>(y) * bitmap.width + x] =
-                        bitmap.pixel_mode == FT_PIXEL_MODE_MONO
-                            ? static_cast<uint8_t>((row[x / 8] & (0x80u >> (x % 8))) != 0 ? 255 : 0)
-                            : static_cast<uint8_t>(static_cast<uint32_t>(row[x]) * 255 / (bitmap.num_grays - 1));
+                    auto& coverage = result->coverage[static_cast<size_t>(y) * bitmap.width + x];
+                    if (bitmap.pixel_mode == FT_PIXEL_MODE_MONO)
+                    {
+                        coverage = (row[x / 8] & (0x80u >> (x % 8))) != 0 ? 255 : 0;
+                    }
+                    else
+                    {
+                        coverage = static_cast<uint8_t>(static_cast<uint32_t>(row[x]) * 255 / (bitmap.num_grays - 1));
+                    }
                 }
             }
         }
@@ -851,7 +866,7 @@ namespace sogen
         state.recent.push_back(key);
         try
         {
-            state.glyphs.emplace(key, implementation::cached_glyph{result, std::prev(state.recent.end())});
+            state.glyphs.emplace(key, implementation::cached_glyph{.bitmap = result, .position = std::prev(state.recent.end())});
         }
         catch (...)
         {
@@ -938,7 +953,7 @@ namespace sogen
             }
             const auto ref = read_reference(buffer);
             auto& state = restored.get();
-            const auto face = state.face(ref);
+            auto* const face = state.face(ref);
             EMU_LOGFONTW request{};
             request.lfHeight = key.height;
             request.lfWidth = key.width;
