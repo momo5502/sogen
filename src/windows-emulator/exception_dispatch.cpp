@@ -286,12 +286,17 @@ namespace sogen
             .info = parameters.size() > 1 ? static_cast<uint64_t>(parameters[1]) : 0,
         });
 
+        // An instruction-fetch fault can happen before the execution hook records the new instruction.
+        const bool fetch_fault = (status == STATUS_ACCESS_VIOLATION || status == STATUS_GUARD_PAGE_VIOLATION) && !parameters.empty() &&
+                                 parameters.front() == map_violation_operation_to_parameter(memory_operation::exec);
+        const bool use_cached_ip = win_emu.uses_instruction_precision() && !fetch_fault;
+
         if (auto* arm64 = dynamic_cast<arm64_cpu*>(&vcpu.cpu))
         {
             arm64_context ctx{};
             ctx.ContextFlags = arm64_context_all;
             cpu_context::save(*arm64, ctx);
-            ctx.Pc = win_emu.uses_instruction_precision() ? thread.current_ip : arm64->read_instruction_pointer();
+            ctx.Pc = use_cached_ip ? thread.current_ip : arm64->read_instruction_pointer();
 
             if (parameters.size() > 15)
             {
@@ -325,7 +330,7 @@ namespace sogen
         cpu_context::save(cpu, ctx);
 
         // A single step is a trap: it is raised after the instruction, which current_ip still names.
-        ctx.Rip = win_emu.uses_instruction_precision() && status != STATUS_SINGLE_STEP //
+        ctx.Rip = use_cached_ip && status != STATUS_SINGLE_STEP //
                       ? thread.current_ip
                       : vcpu.cpu.read_instruction_pointer();
 
