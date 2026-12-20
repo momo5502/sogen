@@ -29,6 +29,26 @@ namespace sogen
         }
     };
 
+    struct file_identity
+    {
+        std::u16string mount{};
+        file_number number{};
+
+        auto operator<=>(const file_identity&) const = default;
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->mount);
+            buffer.write(this->number);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->mount);
+            buffer.read(this->number);
+        }
+    };
+
     class file_system
     {
       public:
@@ -43,6 +63,8 @@ namespace sogen
         uint8_t drive_type(char drive) const;
 
         std::optional<struct compat_stat> stat(const windows_path& path) const;
+        std::optional<file_identity> get_file_identity(const windows_path& path, i_file& file) const;
+        std::optional<windows_path> find_by_file_id(char drive, uint64_t file_id) const;
         std::vector<directory_entry> list_directory(const windows_path& path) const;
         std::vector<std::u16string> list_directory_names(const windows_path& path) const;
         bool is_writable(const windows_path& path) const;
@@ -59,12 +81,11 @@ namespace sogen
 
         bool read_file(const windows_path& path, std::vector<std::byte>* data) const;
         std::vector<std::byte> read_file(const windows_path& path) const;
+        static bool read_file(i_file& file, std::vector<std::byte>* data);
+        std::optional<std::filesystem::path> translate(const windows_path& path) const;
 
       private:
         friend struct file_system_test_access;
-
-        // Returns an empty path if no mount resolves the guest path.
-        std::filesystem::path translate(const windows_path& path) const;
 
         struct mount_entry
         {

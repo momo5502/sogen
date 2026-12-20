@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include "windows_emulator.hpp"
 #include "arch/syscall_abi.hpp"
@@ -10,6 +10,30 @@
 
 namespace sogen
 {
+
+    template <typename Traits>
+    NTSTATUS validate_object_attributes(const emulator_object<OBJECT_ATTRIBUTES<Traits>>& object_attributes)
+    {
+        constexpr uint32_t valid_object_attributes = 0x00001FF2;
+        if (object_attributes && (object_attributes.read().Attributes & ~valid_object_attributes) != 0)
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        return STATUS_SUCCESS;
+    }
+
+    template <typename Traits>
+    handle_attributes get_handle_attributes(const emulator_object<OBJECT_ATTRIBUTES<Traits>>& object_attributes)
+    {
+        handle_attributes attributes{};
+        if (object_attributes)
+        {
+            attributes.inherit = (object_attributes.read().Attributes & OBJ_INHERIT) != 0;
+        }
+
+        return attributes;
+    }
 
     struct completion_state;
 
@@ -130,36 +154,83 @@ namespace sogen
         return highest_address_for_zero_bits(zero_bits) < highest_address_for_zero_bits(21) ? STATUS_INVALID_PARAMETER : STATUS_SUCCESS;
     }
 
-    inline bool is_accessible_range(memory_manager& memory, const uint64_t address, const uint64_t size, const memory_permission required)
+    // [address, address + size) as a kernel access to it from the thread (none: outside every stack) finds it, page by page in address
+    // order (19041's MiAccessCheck, then MiCheckForUserStackOverflow for a guard page): memory that is not committed or does not allow the
+    // access's first touch faults with STATUS_ACCESS_VIOLATION. A guard page then loses its guard and grows the thread's stack, which lets
+    // the access go on, overflows it (STATUS_STACK_OVERFLOW) or, outside its stacks, faults with STATUS_GUARD_PAGE_VIOLATION. The page
+    // must then allow the whole access. The code under try returns that status.
+    inline NTSTATUS access_range(memory_manager& memory, const emulator_thread* thread, const uint64_t address, const uint64_t size,
+                                 const memory_permission touch, const memory_permission access)
     {
         const auto end = address + size;
         if (address == 0 || end < address)
         {
-            return false;
+            return STATUS_ACCESS_VIOLATION;
         }
 
         for (auto current = address; current < end;)
         {
             const auto region = memory.get_region_info(current);
-            if (!region.is_committed || region.permissions.is_guarded() || (region.permissions.common & required) != required)
+            if (!region.is_committed || (region.permissions.common & touch) != touch)
             {
-                return false;
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            if (region.permissions.is_guarded())
+            {
+                const auto page = page_align_down(current);
+                if (!memory.release_guard_page(page))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                const auto fault = thread ? thread->handle_stack_guard_fault(page) : stack_guard_fault::outside_stack;
+                if (fault != stack_guard_fault::grown)
+                {
+                    return fault == stack_guard_fault::overflow ? STATUS_STACK_OVERFLOW : STATUS_GUARD_PAGE_VIOLATION;
+                }
+
+                continue;
+            }
+
+            if ((region.permissions.common & access) != access)
+            {
+                return STATUS_ACCESS_VIOLATION;
             }
 
             current = region.start + region.length;
         }
 
-        return true;
+        return STATUS_SUCCESS;
     }
 
-    inline bool is_readable_range(memory_manager& memory, const uint64_t address, const uint64_t size)
+    // A probe touches each page by reading it, also when it probes for writing, which writes the page back after that.
+    inline NTSTATUS probe_range(memory_manager& memory, const emulator_thread* thread, const uint64_t address, const uint64_t size,
+                                const memory_permission access)
     {
-        return is_accessible_range(memory, address, size, memory_permission::read);
+        return access_range(memory, thread, address, size, memory_permission::read, access);
     }
 
-    inline bool is_writable_range(memory_manager& memory, const uint64_t address, const uint64_t size)
+    // A plain store, as a copy-out under try makes one: a page the thread may not write faults before its guard is looked at.
+    inline NTSTATUS store_range(memory_manager& memory, const emulator_thread* thread, const uint64_t address, const uint64_t size)
     {
-        return is_accessible_range(memory, address, size, memory_permission::write);
+        return access_range(memory, thread, address, size, memory_permission::write, memory_permission::write);
+    }
+
+    // A probe from the calling thread.
+    inline NTSTATUS probe_range(windows_emulator& win_emu, const uint64_t address, const uint64_t size, const memory_permission access)
+    {
+        return probe_range(win_emu.memory, win_emu.active_thread(), address, size, access);
+    }
+
+    inline bool is_readable_range(windows_emulator& win_emu, const uint64_t address, const uint64_t size)
+    {
+        return probe_range(win_emu, address, size, memory_permission::read) == STATUS_SUCCESS;
+    }
+
+    inline bool is_writable_range(windows_emulator& win_emu, const uint64_t address, const uint64_t size)
+    {
+        return probe_range(win_emu, address, size, memory_permission::write) == STATUS_SUCCESS;
     }
 
     inline NTSTATUS check_handle_type(const handle h, const handle_types::type expected_type)
@@ -172,20 +243,36 @@ namespace sogen
         return h.value.type == handle_types::reserved ? STATUS_INVALID_HANDLE : STATUS_OBJECT_TYPE_MISMATCH;
     }
 
+    inline void attach_wow64_io_status_block(const syscall_context& c, io_device_context& context)
+    {
+        if (c.proc.is_wow64_process && context.io_status_block)
+        {
+            const auto native_iosb = context.io_status_block.read();
+            if (native_iosb.Pointer != 0)
+            {
+                context.wow64_io_status_block.set_address(static_cast<emulator_pointer>(native_iosb.Pointer));
+            }
+        }
+    }
+
     inline uint64_t get_syscall_argument(const syscall_context& context, const size_t index)
     {
-        return context.win_emu.abi().syscall_argument(context.emu, index);
+        const auto argument_stack_pointer = context.is_callback_completion ? std::optional{context.trap_stack_pointer} : std::nullopt;
+        return context.win_emu.abi().syscall_argument(context.emu, index, argument_stack_pointer);
+    }
+
+    inline void set_engine_last_error(const syscall_context& c, uint32_t last_error)
+    {
+        c.vcpu.active_thread->teb64->field<ULONG>(offsetof(TEB64, LastErrorValue)).write(static_cast<ULONG>(last_error));
     }
 
     inline void set_guest_last_error(const syscall_context& c, uint32_t last_error)
     {
-        c.vcpu.active_thread->teb64->access([&](TEB64& teb) {
-            teb.LastErrorValue = static_cast<ULONG>(last_error); //
-        });
+        set_engine_last_error(c, last_error);
 
         if (const auto& teb32 = c.vcpu.active_thread->teb32)
         {
-            teb32->access([&](TEB32& teb) { teb.LastErrorValue = static_cast<ULONG>(last_error); });
+            teb32->field<ULONG>(offsetof(TEB32, LastErrorValue)).write(static_cast<ULONG>(last_error));
         }
     }
 
@@ -285,6 +372,80 @@ namespace sogen
     T resolve_indexed_argument(const syscall_context& context, size_t& index)
     {
         return resolve_argument<T>(context, index++);
+    }
+
+    // The token object a handle names, which is the impersonated one for the thread's pseudo handles.
+    inline handle resolve_token_object(const syscall_context& c, const handle token)
+    {
+        if (token != CURRENT_THREAD_TOKEN && token != CURRENT_THREAD_EFFECTIVE_TOKEN)
+        {
+            return token;
+        }
+
+        const auto impersonation = c.vcpu.active_thread ? c.vcpu.active_thread->impersonation_token : handle{};
+        if (impersonation == 0 && token == CURRENT_THREAD_EFFECTIVE_TOKEN)
+        {
+            return CURRENT_PROCESS_TOKEN;
+        }
+
+        return impersonation;
+    }
+
+    inline handle resolve_token(const syscall_context& c, const handle token)
+    {
+        const auto requested = resolve_token_object(c, token);
+        if (const auto* opened = c.proc.tokens.get(requested))
+        {
+            return opened->identity;
+        }
+        return requested;
+    }
+
+    inline handle open_token(const syscall_context& c, const handle identity,
+                             std::optional<std::vector<token_privilege>> privileges = std::nullopt)
+    {
+        token_object token{};
+        token.identity = identity;
+        token.privileges = std::move(privileges);
+        return c.proc.tokens.store(std::move(token));
+    }
+
+    inline handle open_token(const syscall_context& c, const process_token& token)
+    {
+        std::optional<std::vector<token_privilege>> privileges{};
+        if (token.privileges)
+        {
+            auto& imported = privileges.emplace();
+            imported.reserve(token.privileges->size());
+            for (const auto& privilege : *token.privileges)
+            {
+                imported.push_back({.luid = privilege.luid, .attributes = privilege.attributes});
+            }
+        }
+
+        return open_token(c, handle{.bits = token.identity}, std::move(privileges));
+    }
+
+    inline NTSTATUS map_process_error(const process_error error)
+    {
+        switch (error)
+        {
+        case process_error::none:
+            return STATUS_SUCCESS;
+        case process_error::invalid_process:
+            return STATUS_INVALID_CID;
+        case process_error::permission_denied:
+            return STATUS_ACCESS_DENIED;
+        case process_error::resource_limit:
+            return STATUS_INSUFFICIENT_RESOURCES;
+        case process_error::unavailable:
+            return STATUS_NOT_SUPPORTED;
+        case process_error::communication_failure:
+        case process_error::internal_failure:
+            return STATUS_INTERNAL_ERROR;
+        }
+
+        return STATUS_INTERNAL_ERROR;
     }
 
     inline void write_syscall_result(const syscall_context& c, const uint64_t result, const uint64_t initial_ip)

@@ -678,7 +678,7 @@
 {
     build lockx;
     build spec_m8;
-    OF = sborrow(spec_m8,1);
+    AF = ((spec_m8 & 0xf) == 0); OF = sborrow(spec_m8,1);
     spec_m8 =  spec_m8 - 1;
     resultflags( spec_m8);
     build unlock; 
@@ -688,7 +688,7 @@
 {
     build lockx;
     build spec_m16;
-    OF = sborrow(spec_m16,1);
+    AF = ((spec_m16 & 0xf) == 0); OF = sborrow(spec_m16,1);
     spec_m16 = spec_m16 - 1;
     resultflags(spec_m16);
     build unlock; 
@@ -698,7 +698,7 @@
 {
     build lockx;
     build spec_m32;
-    OF = sborrow(spec_m32,1);
+    AF = ((spec_m32 & 0xf) == 0); OF = sborrow(spec_m32,1);
     spec_m32 = spec_m32 - 1;
     resultflags(spec_m32);
     build unlock; 
@@ -709,7 +709,7 @@
 {
     build lockx;
     build spec_m64;
-    OF = sborrow(spec_m64,1);
+    AF = ((spec_m64 & 0xf) == 0); OF = sborrow(spec_m64,1);
     spec_m64 = spec_m64 - 1;
     resultflags(spec_m64);
     build unlock; 
@@ -720,7 +720,7 @@
 {
     build lockx;
     build spec_m8;
-    OF = scarry(spec_m8,1);
+    AF = ((spec_m8 & 0xf) == 0xf); OF = scarry(spec_m8,1);
     spec_m8 =  spec_m8 + 1;
     resultflags( spec_m8);
     build unlock; 
@@ -730,7 +730,7 @@
 {
     build lockx;
     build spec_m16;
-    OF = scarry(spec_m16,1);
+    AF = ((spec_m16 & 0xf) == 0xf); OF = scarry(spec_m16,1);
     spec_m16 = spec_m16 + 1;
     resultflags(spec_m16);
     build unlock; 
@@ -740,7 +740,7 @@
 {
     build lockx;
     build spec_m32;
-    OF = scarry(spec_m32,1);
+    AF = ((spec_m32 & 0xf) == 0xf); OF = scarry(spec_m32,1);
     spec_m32 = spec_m32 + 1;
     resultflags(spec_m32);
     build unlock; 
@@ -751,7 +751,7 @@
 {
     build lockx;
     build spec_m64;
-    OF = scarry(spec_m64,1);
+    AF = ((spec_m64 & 0xf) == 0xf); OF = scarry(spec_m64,1);
     spec_m64 = spec_m64 + 1;
     resultflags(spec_m64);
     build unlock; 

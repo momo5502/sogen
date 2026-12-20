@@ -1,4 +1,4 @@
-﻿#pragma once
+#pragma once
 
 #include <arch_emulator.hpp>
 #include <function_calling_convention.hpp>
@@ -12,6 +12,7 @@
 #include <utils/time.hpp>
 #include <algorithm>
 #include <array>
+#include <optional>
 #include <type_traits>
 #include <vector>
 
@@ -191,6 +192,15 @@ namespace sogen
         emulator_object<T> shift(const int64_t offset) const
         {
             return emulator_object<T>(*this->memory_, this->address_ + offset);
+        }
+
+        // One field of the object at `offset`. Guest threads on other vCPUs update fields of shared structures such as
+        // the PEB and TEB while a syscall runs, so a runtime access must read and write only the field it means; access()
+        // would write the whole object back.
+        template <typename F>
+        emulator_object<F> field(const size_t offset) const
+        {
+            return emulator_object<F>(*this->memory_, this->address_ + offset);
         }
 
         memory_interface* get_memory_interface() const
@@ -433,6 +443,24 @@ namespace sogen
         return read_unicode_string(emu, emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>>{emu, uc_string}, index);
     }
 
+    inline void write_unicode_string(memory_interface& emu, const uint64_t guest_addr, std::u16string_view string)
+    {
+        const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> guest_string{emu, guest_addr};
+
+        guest_string.access([&](UNICODE_STRING<EmulatorTraits<Emu64>>& str) {
+            str.Length = static_cast<USHORT>(string.length() * sizeof(char16_t));
+            str.MaximumLength = str.Length + sizeof(char16_t);
+            str.MaximumLength = std::max(str.MaximumLength, str.Length);
+            str.Buffer = guest_addr + sizeof(str);
+
+            emu.write_memory(str.Buffer, string.data(), str.Length);
+            if (str.MaximumLength > str.Length)
+            {
+                emu.write_memory(str.Buffer + str.Length, u'\0');
+            }
+        });
+    }
+
     inline std::u16string read_large_string(const emulator_object<LARGE_STRING> str_obj, const size_t index = 0)
     {
         if (!str_obj)
@@ -450,7 +478,8 @@ namespace sogen
         return cp1252_to_u16(ansi_string);
     }
 
-    inline uint64_t get_function_argument_x64_fastcall(x86_64_cpu& emu, const size_t index)
+    inline uint64_t get_function_argument_x64_fastcall(x86_64_cpu& emu, const size_t index,
+                                                       const std::optional<uint64_t> argument_stack_pointer = std::nullopt)
     {
         switch (index)
         {
@@ -462,19 +491,22 @@ namespace sogen
             return emu.reg(x86_register::r8);
         case 3:
             return emu.reg(x86_register::r9);
-        default:
-            return emu.read_stack(index + 1);
+        default: {
+            const auto stack = argument_stack_pointer ? *argument_stack_pointer : emu.read_stack_pointer();
+            return emu.read_memory<uint64_t>(stack + (index + 1) * sizeof(uint64_t));
+        }
         }
     }
 
-    inline uint64_t get_function_argument_x64_syscall(x86_64_cpu& emu, const size_t index)
+    inline uint64_t get_function_argument_x64_syscall(x86_64_cpu& emu, const size_t index,
+                                                      const std::optional<uint64_t> argument_stack_pointer = std::nullopt)
     {
         if (index == 0)
         {
             return emu.reg(x86_register::r10);
         }
 
-        return get_function_argument_x64_fastcall(emu, index);
+        return get_function_argument_x64_fastcall(emu, index, argument_stack_pointer);
     }
 
     inline bool is_32bit_code_segment(x86_64_cpu& emu)

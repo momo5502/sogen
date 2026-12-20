@@ -1,8 +1,4 @@
-#include "emulation_test_utils.hpp"
-#include <syscall_utils.hpp>
-#include <utils/finally.hpp>
-
-#include <future>
+#include "std_include.hpp"
 
 namespace sogen::syscalls
 {
@@ -55,6 +51,29 @@ namespace sogen::test
                 this->thread = this->emu->process.threads.get(handle);
                 this->emu->vcpu(0).active_thread = this->thread;
                 this->thread->setup_if_necessary(this->emu->vcpu(0).cpu, this->emu->process);
+            }
+
+            bool check_ready()
+            {
+                return this->emu->synchronize([this] { return this->thread->is_thread_ready(*this->emu); });
+            }
+
+            bool check_parked(const std::chrono::steady_clock::time_point now)
+            {
+                return this->emu->synchronize([&] { return this->thread->is_parked(now, this->emu->process); });
+            }
+
+            bool check_parked()
+            {
+                return this->check_parked(this->emu->clock().steady_now());
+            }
+
+            handle store_event(const bool signaled)
+            {
+                event e{};
+                e.type = SynchronizationEvent;
+                e.set_signaled(signaled);
+                return this->emu->process.events.store(std::move(e));
             }
 
             void stop_after(std::chrono::milliseconds duration)
@@ -230,6 +249,175 @@ namespace sogen::test
         EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
         EXPECT_EQ(polls, "cab|ca");
         EXPECT_EQ(this->emu->vcpu(0).active_thread, second);
+    }
+
+    // A waiting thread keeps the objects it waits for between checks (handle_store::get_cached); each check still reads
+    // their state as it is then.
+    TEST_F(IdleSchedulerTest, ObjectWaitSeesAnEventSetAfterAnEarlierCheck)
+    {
+        this->create();
+        const auto event_handle = this->store_event(false);
+        this->thread->await_objects = {this->emu->process.reference_of(event_handle)};
+        this->thread->await_any = true;
+
+        EXPECT_FALSE(this->check_ready());
+        this->emu->process.events.get(event_handle)->set_signaled(true);
+        EXPECT_TRUE(this->check_ready());
+        EXPECT_EQ(std::optional<NTSTATUS>{STATUS_WAIT_0}, this->thread->pending_status);
+        EXPECT_FALSE(this->emu->process.events.get(event_handle)->is_signaled());
+    }
+
+    // What a wait keeps belongs to the handle it was found for: a wait that names another object in the same place reads
+    // that object.
+    TEST_F(IdleSchedulerTest, ObjectWaitOnAnotherHandleReadsItsObject)
+    {
+        this->create();
+        const auto unsignaled = this->store_event(false);
+        const auto signaled = this->store_event(true);
+        this->thread->await_objects = {this->emu->process.reference_of(unsignaled)};
+        this->thread->await_any = true;
+
+        EXPECT_FALSE(this->check_ready());
+        this->thread->await_objects = {this->emu->process.reference_of(signaled)};
+        EXPECT_TRUE(this->check_ready());
+        EXPECT_EQ(std::optional<NTSTATUS>{STATUS_WAIT_0}, this->thread->pending_status);
+    }
+
+    // A thread gone from its store terminated, so a wait for it ends, also when an earlier check found it running.
+    TEST_F(IdleSchedulerTest, ObjectWaitForAThreadEndsOnceTheThreadIsGone)
+    {
+        this->create();
+        auto& threads = this->emu->process.threads;
+        const auto other = threads.store(emulator_thread{this->emu->memory, this->emu->process, 0, 0, 0x100000, 0, 12, true});
+        this->thread->await_objects = {this->emu->process.reference_of(other)};
+        this->thread->await_any = true;
+
+        EXPECT_FALSE(this->check_ready());
+        threads.get(other)->exit_status = STATUS_SUCCESS;
+        threads.erase(other);
+        ASSERT_EQ(nullptr, threads.get(other));
+        EXPECT_TRUE(this->check_ready());
+        EXPECT_EQ(std::optional<NTSTATUS>{STATUS_WAIT_0}, this->thread->pending_status);
+    }
+
+    // The scheduler passes a parked thread by without checking it, so each cause that can end its wait unparks it, and the
+    // full check agrees that a parked thread is not ready.
+    TEST_F(IdleSchedulerTest, AlertWaitIsParkedUntilItsAlert)
+    {
+        this->create();
+        this->thread->waiting_for_alert = true;
+
+        EXPECT_TRUE(this->check_parked());
+        EXPECT_FALSE(this->check_ready());
+        this->thread->alerted = true;
+        EXPECT_FALSE(this->check_parked());
+        EXPECT_TRUE(this->check_ready());
+        EXPECT_EQ(std::optional<NTSTATUS>{STATUS_ALERTED}, this->thread->pending_status);
+    }
+
+    TEST_F(IdleSchedulerTest, DelayIsParkedUntilItIsDue)
+    {
+        this->create();
+        const auto now = this->emu->clock().steady_now();
+        this->thread->await_time = now + std::chrono::hours(1);
+
+        EXPECT_TRUE(this->check_parked(now));
+        EXPECT_FALSE(this->check_ready());
+        EXPECT_FALSE(this->check_parked(now + std::chrono::hours(2)));
+    }
+
+    TEST_F(IdleSchedulerTest, AlertableDelayIsNotParkedOnceAnApcIsQueued)
+    {
+        this->create();
+        this->thread->await_time = std::chrono::steady_clock::time_point::min();
+        this->thread->apc_alertable = true;
+
+        EXPECT_TRUE(this->check_parked());
+        this->thread->pending_apcs.push_back({});
+        EXPECT_FALSE(this->check_parked());
+    }
+
+    TEST_F(IdleSchedulerTest, PortWaitIsParkedUntilAPacketOrAClosedPort)
+    {
+        this->create();
+        auto& ports = this->emu->process.io_completions;
+        const auto port = ports.store(io_completion{});
+        this->thread->await_io_completion = pending_io_completion_wait{.io_completion = this->emu->process.reference_of(port)};
+
+        // Until a check has found the port, the wait is not parked.
+        EXPECT_FALSE(this->check_parked());
+        EXPECT_FALSE(this->check_ready());
+        EXPECT_TRUE(this->check_parked());
+
+        ports.get(port)->enqueue({});
+        EXPECT_FALSE(this->check_parked());
+        ports.get(port)->queue.clear();
+        EXPECT_TRUE(this->check_parked());
+
+        // Closing any port makes the next check look this one up again.
+        ports.erase(ports.store(io_completion{}));
+        EXPECT_FALSE(this->check_parked());
+        EXPECT_FALSE(this->check_ready());
+        EXPECT_TRUE(this->check_parked());
+    }
+
+    TEST_F(IdleSchedulerTest, ObjectWaitIsParkedOnItsObjectsListsUntilItsTimeIsUp)
+    {
+        this->create();
+        const auto now = this->emu->clock().steady_now();
+        this->thread->await_objects = {this->emu->process.reference_of(this->store_event(false))};
+        this->thread->await_time = now + std::chrono::hours(1);
+
+        EXPECT_FALSE(this->check_parked(now));
+        EXPECT_FALSE(this->check_ready());
+        EXPECT_TRUE(this->check_parked(now));
+        EXPECT_FALSE(this->check_parked(now + std::chrono::hours(2)));
+    }
+
+    TEST_F(IdleSchedulerTest, ObjectWaitsForMessagesOrUnlistedObjectsAreNotParked)
+    {
+        this->create();
+        const auto first = this->store_event(false);
+        const auto second = this->store_event(false);
+
+        this->thread->await_objects = {this->emu->process.reference_of(first), this->emu->process.reference_of(second)};
+        this->thread->await_any = false;
+        EXPECT_FALSE(this->check_ready());
+        EXPECT_TRUE(this->check_parked());
+
+        this->thread->await_any = true;
+        EXPECT_FALSE(this->check_ready());
+        EXPECT_TRUE(this->check_parked());
+
+        this->thread->await_msg_mask = QS_ALLINPUT;
+        EXPECT_FALSE(this->check_ready());
+        EXPECT_FALSE(this->check_parked());
+
+        this->thread->await_msg_mask.reset();
+        this->thread->await_objects = {this->emu->process.reference_of(first),
+                                       this->emu->process.reference_of(this->emu->process.timers.store(timer{}))};
+        EXPECT_FALSE(this->check_ready());
+        EXPECT_FALSE(this->check_parked());
+        EXPECT_EQ(1u, this->emu->process.events.get(first)->waiters.size());
+        EXPECT_TRUE(this->emu->process.events.get(second)->waiters.empty());
+    }
+
+    TEST_F(IdleSchedulerTest, AlertMakesParkedThreadRunnable)
+    {
+        this->create();
+        this->thread->waiting_for_alert = true;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        this->ui->on_pump = [this, deadline] {
+            this->thread->alerted = true;
+            if (std::chrono::steady_clock::now() >= deadline)
+            {
+                this->emu->stop();
+            }
+        };
+
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_FALSE(this->thread->waiting_for_alert);
+        EXPECT_EQ(STATUS_ALERTED, this->emu->vcpu(0).x64_cpu().reg<uint64_t>(x86_register::rax));
     }
 
     TEST_F(IdleSchedulerTest, ContextAccessWaitsForAnInFlightRegisterTransfer)

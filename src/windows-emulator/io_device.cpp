@@ -181,6 +181,8 @@ namespace sogen
         {
             throw std::runtime_error("Device factory returned no device");
         }
+
+        this->does_work = this->device->does_work();
     }
 
     io_device_container::io_device_container(std::u16string device, windows_emulator& win_emu, const io_device_creation_data& data)
@@ -221,12 +223,11 @@ namespace sogen
         // A synchronously-completing IOCTL must signal the optional completion event the caller passed, so a
         // thread that issues the request and then waits on the event is released. Asynchronous devices return
         // STATUS_PENDING and signal the event themselves once the delayed operation completes.
-        if (result != STATUS_PENDING && request.event.bits)
+        if (result != STATUS_PENDING && request.event)
         {
-            if (auto* e = win_emu.process.events.get(request.event); e)
+            if (auto* e = win_emu.process.get_object_as<sogen::event>(request.event); e)
             {
-                e->signaled = true;
-                win_emu.wake_idle_vcpu();
+                win_emu.signal_event(*e);
             }
         }
 
@@ -240,14 +241,15 @@ namespace sogen
         return result;
     }
 
-    void io_device::queue_io_completion(windows_emulator& win_emu, const io_device_context& context)
+    void io_device::queue_io_completion(windows_emulator& win_emu, const io_device_context& context,
+                                        const std::optional<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status)
     {
-        if (!context.completion_port.bits || !context.io_status_block || context.suppresses_completion_packet())
+        if (!context.completion_port || !context.io_status_block || context.suppresses_completion_packet())
         {
             return;
         }
 
-        auto* completion = win_emu.process.io_completions.get(context.completion_port);
+        auto* completion = win_emu.process.get_object_as<sogen::io_completion>(context.completion_port);
         if (!completion)
         {
             return;
@@ -256,7 +258,7 @@ namespace sogen
         io_completion_message message{};
         message.key_context = context.completion_key;
         message.apc_context = context.apc_context;
-        message.io_status_block = context.io_status_block.read();
+        message.io_status_block = io_status ? *io_status : context.io_status_block.read();
         io_completion_wait::insert(win_emu, context.completion_port, *completion, message);
         win_emu.wake_idle_vcpu();
     }
@@ -264,7 +266,7 @@ namespace sogen
     namespace
     {
         NTSTATUS retain_completion_port(process_context& process, const emulator_thread* active_thread, const handle completion_port,
-                                        handle& retained_port)
+                                        object_reference& retained_port)
         {
             const auto resolved_port = process.resolve_object_pseudo_handle(completion_port, active_thread);
             if (resolved_port.value.type != handle_types::io_completion || !process.io_completions.get(resolved_port))
@@ -273,7 +275,7 @@ namespace sogen
                 return store && store->get_object(resolved_port) ? STATUS_OBJECT_TYPE_MISMATCH : STATUS_INVALID_HANDLE;
             }
 
-            if (!io_completion_wait::retain_handle_reference(process, active_thread, resolved_port, retained_port))
+            if (!io_completion_wait::retain_reference(process, active_thread, resolved_port, retained_port))
             {
                 return STATUS_INVALID_HANDLE;
             }
@@ -291,7 +293,7 @@ namespace sogen
             return STATUS_INVALID_PARAMETER;
         }
 
-        handle retained_port{};
+        object_reference retained_port{};
         const auto status = retain_completion_port(process, active_thread, completion_port, retained_port);
         if (status == STATUS_SUCCESS)
         {
@@ -316,7 +318,7 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        handle retained_port{};
+        object_reference retained_port{};
         const auto status = retain_completion_port(process, active_thread, completion_port, retained_port);
         if (status != STATUS_SUCCESS)
         {
@@ -332,7 +334,7 @@ namespace sogen
     {
         if (association)
         {
-            io_completion_wait::release_handle_reference(process, association->completion_port);
+            io_completion_wait::release_reference(process, association->completion_port);
             association.reset();
         }
     }
@@ -366,6 +368,12 @@ namespace sogen
     {
         this->assert_validity();
         return this->file_->device->cancel_io(win_emu, io_status_block, issuing_thread_id);
+    }
+
+    void io_device_container::cleanup(windows_emulator& win_emu, const object_reference& self)
+    {
+        this->assert_validity();
+        this->file_->device->cleanup(win_emu, self);
     }
 
     bool io_device_container::has_pending_io(const uint32_t issuing_thread_id) const
@@ -407,10 +415,10 @@ namespace sogen
         release_completion_association(process, this->file_->completion_association);
     }
 
-    void io_device_container::work(windows_emulator& win_emu)
+    void io_device_container::prepare_for_state_restore(windows_emulator& win_emu)
     {
         this->assert_validity();
-        this->file_->device->work(win_emu);
+        this->file_->device->prepare_for_state_restore(win_emu);
     }
 
     void io_device_container::restore_after_state_restore(windows_emulator& win_emu)

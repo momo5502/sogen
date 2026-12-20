@@ -1,5 +1,5 @@
 #[repr(i32)]
-#[derive(PartialEq)]
+#[derive(Clone, Copy, PartialEq)]
 pub enum X86Register {
     Invalid = 0,
     Ah,
@@ -723,7 +723,7 @@ impl X86RegisterNodes {
             res |= (flag & 1) << index;
         }
 
-        res
+        res | 0x202
     }
 
     pub fn set_flags(&self, cpu: &mut icicle_cpu::Cpu, value: u64) {

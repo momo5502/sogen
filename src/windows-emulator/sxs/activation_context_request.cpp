@@ -59,14 +59,51 @@ namespace sogen::sxs
             {
                 return win_emu.memory.try_read_memory(stream.address, contents.data(), contents.size());
             }
-            auto* file = win_emu.process.files.get(stream.file_handle);
-            if (!file || !file->handle)
+            if (auto* file = win_emu.process.files.get(stream.file_handle); file && file->handle)
+            {
+                const auto position = file->handle.tell();
+                const auto restore = utils::finally([&] { file->handle.seek_to(position); });
+                return file->handle.seek_to(0) && file->handle.read(contents) == contents.size();
+            }
+            const auto* section = win_emu.process.sections.get(stream.section_handle);
+            if (!section)
             {
                 return false;
             }
-            const auto position = file->handle.tell();
-            const auto restore = utils::finally([&] { file->handle.seek_to(position); });
-            return file->handle.seek_to(0) && file->handle.read(contents) == contents.size();
+            if (section->maximum_size != 0 && contents.size() > section->maximum_size)
+            {
+                return false;
+            }
+            if (section->view_storage_id != 0)
+            {
+                const auto* storage = win_emu.process.section_views.storage_memory(section->view_storage_id);
+                if (!storage || contents.size() > storage->size())
+                {
+                    return false;
+                }
+                std::memcpy(contents.data(), storage->data(), contents.size());
+                return true;
+            }
+            if (section->backing_address != 0)
+            {
+                return section->maximum_size >= contents.size() &&
+                       win_emu.memory.try_read_memory(section->backing_address, contents.data(), contents.size());
+            }
+            if (section->file_name.empty())
+            {
+                return false;
+            }
+            auto opened = win_emu.file_sys.open(section->file_name, u"rb");
+            if (!opened.file)
+            {
+                return false;
+            }
+            const auto file_size = opened.file->size();
+            if (file_size < 0 || static_cast<uint64_t>(file_size) < contents.size())
+            {
+                return false;
+            }
+            return opened.file->read(contents) == contents.size();
         }
 
         bool read_string(const memory_manager& memory, const unicode_string& string, std::u16string& value)

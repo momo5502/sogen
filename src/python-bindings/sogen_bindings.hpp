@@ -109,7 +109,7 @@ namespace sogen::py
     nb::bytes read_memory_bytes(const memory_interface& memory, uint64_t address, size_t size);
     void write_memory_bytes(memory_interface& memory, uint64_t address, const nb::bytes& buffer);
 
-    nb::bytes serialize_state_bytes(const windows_emulator& emulator);
+    nb::bytes serialize_state_bytes(windows_emulator& emulator);
     void deserialize_state_bytes(windows_emulator& emulator, const nb::bytes& buffer);
 
     std::unique_ptr<windows_emulator> create_empty_emulator(const nb::kwargs& kwargs);

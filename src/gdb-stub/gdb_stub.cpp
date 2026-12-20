@@ -10,6 +10,7 @@
 
 #include "async_handler.hpp"
 #include "connection_handler.hpp"
+#include "command_parser.hpp"
 
 using namespace std::literals;
 
@@ -69,6 +70,8 @@ namespace sogen::gdb_stub
         struct debugging_state
         {
             std::optional<uint32_t> continuation_thread{};
+            bool reports_swbreak{};
+            bool reports_hwbreak{};
         };
 
         struct debugging_context
@@ -77,6 +80,7 @@ namespace sogen::gdb_stub
             debugging_handler& handler;
             debugging_state& state;
             async_handler& async;
+            command_parser& parser;
         };
 
         network::tcp_client_socket accept_client(const network::address& bind_address, const utils::optional_function<bool()>& should_stop)
@@ -182,6 +186,22 @@ namespace sogen::gdb_stub
             }
 
             return {name, args};
+        }
+
+        bool lists_feature(std::string_view features, const std::string_view feature)
+        {
+            while (!features.empty())
+            {
+                const auto [current, rest] = split_string(features, ';');
+                if (current == feature)
+                {
+                    return true;
+                }
+
+                features = rest;
+            }
+
+            return false;
         }
 
         void send_output(const debugging_context& c, const std::string_view output)
@@ -388,19 +408,37 @@ namespace sogen::gdb_stub
             }
         }
 
+        void process_rcmd(const debugging_context& c, const std::string_view cmd)
+        {
+            c.parser.parse(cmd);
+            const auto output = c.parser.get_output();
+            send_output(c, output);
+            if (!output.ends_with('\n'))
+            {
+                // force gdb to display the prompt on a new line
+                send_output(c, "\n");
+            }
+            c.connection.send_reply("OK");
+        }
+
         void process_query(const debugging_context& c, const std::string_view payload)
         {
             const auto [name, args] = split_string(payload, ':');
 
             if (name == "Supported")
             {
+                c.state.reports_swbreak = lists_feature(args, "swbreak+");
+                c.state.reports_hwbreak = lists_feature(args, "hwbreak+");
+
                 std::string reply = "PacketSize=";
                 reply.append(utils::string::to_hex_number(max_data_size));
                 reply.append(";qXfer:features:read+"
                              ";qXfer:libraries:read+"
                              ";qXfer:exec-file:read+"
                              ";qXfer:threads:read+"
-                             ";binary-upload+");
+                             ";binary-upload+"
+                             ";swbreak+"
+                             ";hwbreak+");
 
                 c.connection.send_reply(reply);
             }
@@ -445,6 +483,12 @@ namespace sogen::gdb_stub
 
                 const auto address = c.handler.get_thread_teb_addr(thread_id);
                 c.connection.send_reply(utils::string::to_hex_number(address));
+            }
+            else if (name.starts_with("Rcmd,"))
+            {
+                const auto& [_, hex_cmd] = split_string(name, ',');
+                const auto cmd = utils::string::from_hex_string<std::string>(hex_cmd);
+                process_rcmd(c, cmd);
             }
             else
             {
@@ -628,6 +672,27 @@ namespace sogen::gdb_stub
             c.connection.send_reply(res ? "OK" : "E01");
         }
 
+        std::string get_stop_reason(const debugging_state& state, const stop_reason& reason)
+        {
+            const auto address = utils::string::to_hex_number(reason.address);
+
+            switch (reason.type)
+            {
+            case breakpoint_type::software:
+                return state.reports_swbreak ? "swbreak:;" : "";
+            case breakpoint_type::hardware_exec:
+                return state.reports_hwbreak ? "hwbreak:;" : "";
+            case breakpoint_type::hardware_write:
+                return "watch:" + address + ";";
+            case breakpoint_type::hardware_read:
+                return "rwatch:" + address + ";";
+            case breakpoint_type::hardware_read_write:
+                return "awatch:" + address + ";";
+            default:
+                return {};
+            }
+        }
+
         void signal_stop(const debugging_context& c)
         {
             const auto exit_status = c.handler.get_exit_code();
@@ -641,6 +706,11 @@ namespace sogen::gdb_stub
             const auto hex_id = utils::string::to_hex_number(id);
 
             std::string reply = "T05";
+
+            if (const auto reason = c.handler.consume_stop_reason())
+            {
+                reply += get_stop_reason(c.state, *reason);
+            }
 
             if (c.handler.should_signal_library())
             {
@@ -1107,13 +1177,21 @@ namespace sogen::gdb_stub
 
         debugging_state state{};
         connection_handler connection{client, should_stop};
+        command_parser parser{"Remote gdb commands"};
 
         debugging_context c{
             .connection = connection,
             .handler = handler,
             .state = state,
             .async = async,
+            .parser = parser,
         };
+
+        parser.set_immediate_output_callback([&c](const std::string_view text) { //
+            send_output(c, text);
+        });
+
+        const auto registration = c.handler.add_remote_commands(c.parser);
 
         while (!should_stop())
         {

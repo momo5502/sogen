@@ -757,8 +757,16 @@ namespace sogen::android
         this->host_->on_window_title_changed(window, title);
     }
 
-    void android_ui_backend::present_surface(const hwnd window, const ui_surface_desc& surface)
+    void android_ui_backend::present_surface(const hwnd window, const ui_present_request& request)
     {
+        const auto complete = utils::finally([&] {
+            if (request.completion)
+            {
+                request.completion();
+            }
+        });
+
+        const auto& surface = request.surface;
         if (!surface.pixels || surface.width <= 0 || surface.height <= 0 || surface.stride <= 0)
         {
             return;
@@ -1018,11 +1026,9 @@ namespace sogen::android
         if (this->active_window_ != 0)
         {
             this->queue_event(this->active_window_, WM_ACTIVATE, WA_INACTIVE, 0);
-            this->queue_event(this->active_window_, WM_KILLFOCUS, 0, 0);
         }
 
         this->active_window_ = top_level;
-        this->queue_event(top_level, WM_SETFOCUS, 0, 0);
         this->queue_event(top_level, WM_ACTIVATE, WA_ACTIVE, 0);
         return true;
     }

@@ -118,13 +118,18 @@ namespace sogen
         bool use_relative_time{false};
         bool use_instruction_precision{true};
 
-        // Timing fidelity vs. speed. With interception on (the default, used by the analyzer) rdtsc reads
-        // and KUSER_SHARED_DATA accesses trap so the emulated clock stays exact and deterministic. Turning
-        // them off (as the sandbox does) lets the guest read the host TSC natively and KUSD from a plain
-        // mapped page, removing those VM exits. The cost is exact/reproducible timing, and KUSD's time
-        // fields then only advance in steps of the interrupt thread's 20 ms period.
-        bool intercept_rdtsc{true};
-        bool intercept_kusd{true};
+        // Timing fidelity vs. speed. With interception on (the default where supported), timestamp-counter reads
+        // and KUSER_SHARED_DATA accesses trap through the emulated clock for exact/reproducible timing. Turning
+        // them off (as the sandbox does) lets the guest read the host counter natively and KUSD from a plain
+        // mapped page, removing those VM exits. The cost is exact/reproducible timing; with KUSD interception
+        // off, the vCPUs rewrite its time fields once a clock interval has passed when they schedule a thread and
+        // at their system calls, and the interrupt thread at every clock interval in between where the backend
+        // lets it write guest memory while the vCPUs run, as Windows does at every clock interrupt.
+        // An unset counter-interception setting follows the backend's capability; explicitly enabling
+        // unsupported interception fails. An unset KUSD setting keeps the page plain only where the interrupt
+        // thread rewrites it so, and traps every read elsewhere.
+        std::optional<bool> intercept_rdtsc{};
+        std::optional<bool> intercept_kusd{true};
 
         // Whether snapshots keep the guest's time: its steady time (interrupt time, tick count, waits and timers) and
         // timestamp counter stand still while the process is saved, written or loaded, and continue from the save. A
@@ -150,6 +155,10 @@ namespace sogen
 
         network::network_mode network{network::network_mode::offline};
 
+        // Lets the guest obtain encrypted app tickets through the Steam bridge. They authenticate the host's Steam
+        // account to the game's publisher, which DRM such as Denuvo needs to activate. Requires live networking.
+        bool steam_app_tickets{false};
+
         // Report Vulkan features DXVK requires to games even where the host GPU lacks them (Mali, older Adreno), so
         // DXVK accepts the adapter. A game that really uses one of them renders incorrectly there.
         bool spoof_gpu_features{false};
@@ -157,6 +166,9 @@ namespace sogen
         // Gives the process an elevated administrator token. Windows then starts elevation requests such as
         // ShellExecute "runas" directly instead of going through the consent service, which is not emulated.
         bool elevated{false};
+
+        // When false, the process runs under Windows' child process policy (PROCESS_CREATION_CHILD_PROCESS_RESTRICTED).
+        bool allow_child_processes{true};
 
         // The largest display mode the guest sees, one of display_modes. The display starts in it and offers no larger
         // one, so games that size their rendering by the display draw fewer pixels.
@@ -271,14 +283,28 @@ namespace sogen
         const device_registry device_registry_;
         bool setup_completed_{false};
 
+        void initialize_process_manager();
+
         // Host threads owned by the process, such as audio streams, signal the guest through these, so they have to
         // outlive it.
         std::mutex idle_wakeup_mutex_{};
         std::condition_variable idle_wakeup_cv_{};
         uint32_t pending_idle_wakeups_{};
         std::atomic<uint32_t> idle_vcpus_{0};
-        std::mutex pending_event_signals_mutex_{};
+        std::mutex guest_completion_mutex_{};
         std::map<uint64_t, uint32_t> pending_event_signals_{};
+
+        struct guest_completion
+        {
+            std::function<void(process_context&)> apply;
+            bool ready{};
+        };
+
+        std::map<uint64_t, guest_completion> guest_completions_{};
+        uint64_t next_guest_completion_{};
+        void finish_guest_completion(uint64_t id);
+        void apply_guest_completions(bool finish_all);
+        void apply_pending_guest_event_signals();
 
       public:
         const std::filesystem::path emulation_root{};
@@ -466,6 +492,8 @@ namespace sogen
         void attach_debugger();
         // Runs on the process manager connection thread.
         void detach_debugger();
+        // Closes a handle the way NtClose does, for requests that arrive from outside the guest.
+        bool close_handle(handle h);
 
         // Stops the current thread until the debugger continues the event; returns the continue status. Needs the
         // kernel lock, and does nothing without a debugger.
@@ -490,7 +518,9 @@ namespace sogen
         ui_event resolve_injected_event(const ui_event& event) const;
         void apply_cursor_capture();
         void apply_cursor_shape();
-        void set_foreground_window(hwnd window);
+        void set_foreground_window(hwnd window, bool update_focus = true);
+        void apply_input_activation(emulator_thread& thread);
+        void cancel_input_activations();
 
         // The highest address the process's own code can reach: 32-bit code only reaches the low 2GB unless the
         // executable is large-address aware.
@@ -502,7 +532,7 @@ namespace sogen
         void finish_low_level_hook(emulator_thread& thread, bool swallow);
         bool has_low_level_hook_work(uint32_t thread_id);
         emulator_thread* drain_low_level_input();
-        void deliver_raw_input(const process_context::raw_input_payload& payload, hwnd explicit_target);
+        void deliver_raw_input(const raw_input_payload& payload, hwnd explicit_target);
         void deliver_raw_mouse_input(int32_t dx, int32_t dy, uint16_t button_flags, uint16_t button_data = 0);
         void deliver_raw_keyboard_input(uint16_t vkey, uint16_t scan_code, uint32_t message, bool extended);
 
@@ -514,6 +544,12 @@ namespace sogen
         emulator_thread& current_thread() const
         {
             return this->active_vcpu().thread();
+        }
+
+        // The same thread, or null where none runs (before process setup).
+        emulator_thread* active_thread() const
+        {
+            return this->active_vcpu().active_thread;
         }
 
         // The CPU of the vCPU currently dispatching a handler on the calling host thread (see
@@ -539,6 +575,14 @@ namespace sogen
             const std::scoped_lock lock(this->kernel_lock_);
             const scoped_dispatch dispatch(*this, this->vcpu(cpu.index()));
             return std::forward<Function>(fn)();
+        }
+
+        // A memory access hook callback that runs as dispatch_on_cpu runs fn.
+        memory_access_hook_callback dispatch_memory_access(memory_access_hook_callback callback)
+        {
+            return [this, callback = std::move(callback)](cpu_interface& cpu, const uint64_t address, const void* data, const size_t size) {
+                this->dispatch_on_cpu(cpu, [&] { callback(cpu, address, data, size); });
+            };
         }
 
         template <typename Function>
@@ -612,15 +656,23 @@ namespace sogen
         // one, so signals queued while the lock was busy don't coalesce in the event. At most maximum_pending
         // wakes are kept, for clients that stop waiting.
         void request_guest_event_signal(handle event_handle, uint32_t maximum_pending);
-        void apply_pending_guest_event_signals();
+        std::function<void()> defer_guest_completion(std::function<void(process_context&)> apply);
+        void apply_pending_guest_completions();
 
         // For state restored from outside (a minidump): the process already exists, so it is not bootstrapped.
         void mark_process_setup_completed()
         {
             this->setup_completed_ = true;
+            this->initialize_process_manager();
         }
 
         void wake_idle_vcpu();
+        void wake_idle_vcpus(size_t count);
+        // Completes the wait-any waits the signal satisfies right away, as KeSetEvent does, so that a reset following
+        // before the waiters run cannot take the wake back. Returns whether the event was signaled before.
+        bool signal_event(event& e);
+        void hand_over_mutant(mutant& m);
+        size_t ready_unlisted_waiters(const ref_counted_object& object);
         // Wakes an idle vCPU, or the next one to go idle, to look for threads that can run. For host threads that make a
         // parked guest thread runnable, such as one ending a GPU wait.
         void credit_idle_wakeup();
@@ -645,6 +697,11 @@ namespace sogen
             return this->spoof_gpu_features_;
         }
 
+        bool grants_steam_app_tickets() const
+        {
+            return this->steam_app_tickets_;
+        }
+
         const std::optional<display_mode>& max_display_mode() const
         {
             return this->max_display_mode_;
@@ -655,16 +712,28 @@ namespace sogen
             return this->elevated_;
         }
 
-        // The rate of the guest's own timestamp counter while the guest reads it natively, without RDTSC interception.
+        bool child_processes_allowed() const
+        {
+            return this->allow_child_processes_;
+        }
+
         std::optional<uint64_t> native_timestamp_counter_frequency() const
         {
-            if (this->intercept_rdtsc_ || !this->use_native_timestamp_counter_)
+            if (!this->use_native_timestamp_counter_)
             {
                 return std::nullopt;
             }
 
             return this->emu_->native_timestamp_counter_frequency();
         }
+
+        bool intercepts_timestamp_counter() const
+        {
+            return this->intercept_rdtsc_;
+        }
+
+        // Runs at construction; call it again after registering or clearing an on_rdtsc or on_rdtscp observer.
+        void update_timestamp_counter_hooks();
 
         uint32_t vcpu_count() const
         {
@@ -833,10 +902,11 @@ namespace sogen
         bool use_relative_time_{false}; // TODO: Get rid of that
         bool instruction_precision_{true};
         bool intercept_rdtsc_{true};
-        bool intercept_kusd_{true};
         bool keep_guest_time_across_snapshots_{false};
         bool spoof_gpu_features_{false};
+        bool steam_app_tickets_{false};
         bool elevated_{false};
+        bool allow_child_processes_{true};
         std::optional<display_mode> max_display_mode_{};
         uint32_t vcpu_count_{1};
         std::atomic_bool suspend_requested_{false};
@@ -877,8 +947,13 @@ namespace sogen
 
         std::map<uint64_t, std::vector<emulator_hook*>> section_first_execution_hooks_{};
 
+        emulator_hook* rdtsc_hook_{};
+        emulator_hook* rdtscp_hook_{};
+
         void setup_hooks();
         void setup_x64_hooks(x86_64_emulator& emu);
+        emulator_hook* hook_timestamp_counter(x86_64_emulator& emu, x86_hookable_instructions instruction,
+                                              const emulator_callbacks::opt_func<void()>& observer);
         void setup_arm64_hooks(arm64_emulator& emu);
         void handle_arm64_breakpoint(vcpu_context& vcpu);
         void setup_process();

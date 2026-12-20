@@ -53,6 +53,27 @@ table InheritedPipe {
     completion_notification_flags: uint;
 }
 
+enum SharedObjectKind : ubyte {
+    Section,
+    Event,
+    Mutant,
+}
+
+// A kernel object another process can open: a pagefile section's pages, or an event's or mutant's state, in named host
+// shared memory. Size, protection and attributes describe sections; event_type describes events.
+table SharedObject {
+    kind: SharedObjectKind;
+    guest_handle: ulong;
+    memory: string (required);
+    size: ulong;
+    protection: uint;
+    attributes: uint;
+    event_type: uint;
+    access: uint;
+    inherit: bool;
+    protect_from_close: bool;
+}
+
 table ProcessCreateRequest {
     application: string (required);
     argument0: string (required);
@@ -69,6 +90,9 @@ table ProcessCreateRequest {
     debugged: bool;
     parent_process_id: uint;
     registry_state: [ubyte];
+    inherited_objects: [SharedObject];
+    session_port: ushort;
+    session_token: string;
 }
 
 table ProcessStarted {
@@ -80,6 +104,7 @@ table ProcessStarted {
 
 table ProcessExited {
     exit_code: ulong;
+    cycles: ulong;
 }
 
 table ResumeProcessRequest {}
@@ -173,6 +198,61 @@ table DebugContinueRequest {
 table DebugDetachRequest {
 }
 
+table InstallObjectRequest {
+    object: SharedObject (required);
+}
+
+table InstallObjectResponse {
+    error: ProcessError = None;
+    handle: ulong;
+}
+
+table ExportObjectRequest {
+    handle: ulong;
+}
+
+table ExportObjectResponse {
+    error: ProcessError = None;
+    object: SharedObject;
+}
+
+table CloseHandleRequest {
+    handle: ulong;
+}
+
+struct TokenPrivilege {
+    luid: uint;
+    attributes: uint;
+}
+
+// Tokens travel as the pseudo-handle that identifies them: none, the impersonation token or the anonymous one. An
+// opened token has privileges of its own, which travel with it; without them the token has its process's.
+table SetThreadTokenRequest {
+    thread_id: uint;
+    token: ulong;
+    has_privileges: bool;
+    privileges: [TokenPrivilege];
+}
+
+table ThreadTokenRequest {
+    thread_id: uint;
+}
+
+table ThreadTokenResponse {
+    error: ProcessError = None;
+    token: ulong;
+    has_privileges: bool;
+    privileges: [TokenPrivilege];
+}
+
+table CycleTimeRequest {
+}
+
+table CycleTimeResponse {
+    error: ProcessError = None;
+    cycles: ulong;
+}
+
 table ThreadContextRequest {
     thread_id: uint;
     wow64: bool;
@@ -196,6 +276,7 @@ table ThreadInformationRequest {
 table ThreadInformationResponse {
     error: ProcessError = None;
     teb: ulong;
+    exited: bool;
 }
 
 table SuspendThreadRequest {
@@ -222,6 +303,38 @@ table QueryMemoryResponse {
     protect: uint;
     type: uint;
     mapped_file: string;
+}
+
+table SessionProcess {
+    process_id: uint;
+    parent_process_id: uint;
+    native_environment: ulong;
+    compatibility_environment: ulong;
+    exited: bool;
+    exit_code: ulong;
+    exit_kind: ubyte;
+    cycles: ulong;
+    command_line: string;
+}
+
+enum SessionOperation : ubyte { Lookup, Reserve, Publish, Discard, Exit, Refresh, AllocateThread }
+
+table SessionRequest {
+    token: string (required);
+    process_id: uint;
+    update: SessionProcess;
+    operation: SessionOperation;
+    process_ids: [uint];
+    thread_id: uint;
+}
+
+table SessionResponse {
+    process: SessionProcess;
+    process_id: uint;
+    thread_id: uint;
+    processes: [SessionProcess];
+    missing_process_ids: [uint];
+    error: ProcessError;
 }
 
 union MessagePayload {
@@ -252,6 +365,18 @@ union MessagePayload {
     ThreadInformationRequest,
     ThreadInformationResponse,
     DebugDetachRequest,
+    InstallObjectRequest,
+    InstallObjectResponse,
+    ExportObjectRequest,
+    ExportObjectResponse,
+    CloseHandleRequest,
+    SetThreadTokenRequest,
+    ThreadTokenRequest,
+    ThreadTokenResponse,
+    CycleTimeRequest,
+    CycleTimeResponse,
+    SessionRequest,
+    SessionResponse,
 }
 
 table Message {

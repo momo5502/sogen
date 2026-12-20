@@ -17,6 +17,21 @@ namespace sogen
     struct process_context;
     struct vcpu_context;
     struct windows_arch_abi;
+    class object_wait_list;
+
+    // A raw-input payload is keyed by the HRAWINPUT token posted in WM_INPUT's lParam.
+    struct raw_input_payload
+    {
+        bool keyboard{}; // false = mouse, true = keyboard
+        int32_t dx{};    // mouse relative motion
+        int32_t dy{};
+        uint16_t mouse_buttons{};     // RI_MOUSE_* button transition flags
+        uint16_t mouse_button_data{}; // wheel delta for RI_MOUSE_WHEEL/RI_MOUSE_HWHEEL
+        uint16_t vkey{};
+        uint16_t scan_code{};   // keyboard scan code
+        uint32_t key_message{}; // corresponding WM_KEY* or WM_SYSKEY* message
+        bool key_extended{};    // true when the key's scan code has an E0 prefix (lParam bit 24)
+    };
 
     struct user_timer_key
     {
@@ -62,21 +77,51 @@ namespace sogen
     struct user_thread_hook
     {
         uint64_t handle{};
+        int id{};
         uint64_t proc{};
         bool ansi{};
+        uint32_t installer{};
+        bool destroyed{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
             buffer.write(this->handle);
+            buffer.write(this->id);
             buffer.write(this->proc);
             buffer.write(this->ansi);
+            buffer.write(this->installer);
+            buffer.write(this->destroyed);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
         {
             buffer.read(this->handle);
+            buffer.read(this->id);
             buffer.read(this->proc);
             buffer.read(this->ansi);
+            buffer.read(this->installer);
+            buffer.read(this->destroyed);
+        }
+    };
+
+    struct running_hook
+    {
+        uint64_t handle{};
+        uint64_t previous_current{};
+        uint32_t previous_word{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->handle);
+            buffer.write(this->previous_current);
+            buffer.write(this->previous_word);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->handle);
+            buffer.read(this->previous_current);
+            buffer.read(this->previous_word);
         }
     };
 
@@ -178,15 +223,110 @@ namespace sogen
         }
     };
 
+    struct sent_window_message
+    {
+        uint32_t sender_thread_id{};
+        uint64_t sender_callback_depth{};
+        hwnd window{};
+        UINT message{};
+        uint64_t w_param{};
+        uint64_t l_param{};
+        uint64_t scratch_text{};
+        BOOL ansi{};
+        bool replied{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->sender_thread_id);
+            buffer.write(this->sender_callback_depth);
+            buffer.write(this->window);
+            buffer.write(this->message);
+            buffer.write(this->w_param);
+            buffer.write(this->l_param);
+            buffer.write(this->scratch_text);
+            buffer.write(this->ansi);
+            buffer.write(this->replied);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->sender_thread_id);
+            buffer.read(this->sender_callback_depth);
+            buffer.read(this->window);
+            buffer.read(this->message);
+            buffer.read(this->w_param);
+            buffer.read(this->l_param);
+            buffer.read(this->scratch_text);
+            buffer.read(this->ansi);
+            buffer.read(this->replied);
+        }
+    };
+
+    struct sent_message_wait
+    {
+        uint64_t callback_depth{};
+        uint64_t syscall_ip{};
+        uint64_t syscall_number{};
+        std::optional<uint64_t> result{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->callback_depth);
+            buffer.write(this->syscall_ip);
+            buffer.write(this->syscall_number);
+            buffer.write_optional(this->result);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->callback_depth);
+            buffer.read(this->syscall_ip);
+            buffer.read(this->syscall_number);
+            buffer.read_optional(this->result);
+        }
+    };
+
     enum class io_completion_wait_type : uint8_t
     {
         remove_single = 0,
         remove_multiple = 1,
     };
 
+    // An object a thread waits for, as its store gave it for reference (handle_store::get_cached).
+    struct cached_wait_object
+    {
+        object_reference reference{};
+        ref_counted_object* object{};
+        uint64_t generation{};
+    };
+
+    struct stepped_instruction
+    {
+        uint64_t address{};
+        std::array<uint8_t, 16> bytes{};
+        uint8_t length{};
+        bool is_32bit{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->address);
+            buffer.write(this->bytes);
+            buffer.write(this->length);
+            buffer.write(this->is_32bit);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->address);
+            buffer.read(this->bytes);
+            buffer.read(this->length);
+            buffer.read(this->is_32bit);
+        }
+    };
+
     struct pending_io_completion_wait
     {
-        handle io_completion_handle{};
+        object_reference io_completion{};
         io_completion_wait_type type{io_completion_wait_type::remove_single};
         emulator_pointer key_context_ptr{};
         emulator_pointer apc_context_ptr{};
@@ -195,14 +335,18 @@ namespace sogen
         emulator_pointer entries_removed_ptr{};
         ULONG max_entries{};
         std::optional<std::chrono::steady_clock::time_point> timeout{};
-        // The worker factory a NtWaitForWorkViaWorkerFactory wait takes work for; none for NtRemoveIoCompletion(Ex).
-        handle worker_factory_handle{};
+        // The worker factory a NtWaitForWorkViaWorkerFactory wait takes work for; none for NtRemoveIoCompletion(Ex). Keyed by
+        // object identity so the more-work check resolves it through whichever handle value the wait was entered with.
+        object_reference worker_factory{};
         bool timeout_absolute{};
+        // The port as last looked up (handle_store::get_cached). Not serialized; a restored wait looks it up again.
+        ref_counted_object* io_completion_object{};
+        uint64_t io_completion_generation{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
             buffer.write(static_cast<uint8_t>(this->type));
-            buffer.write(this->io_completion_handle);
+            buffer.write(this->io_completion);
             buffer.write(this->key_context_ptr);
             buffer.write(this->apc_context_ptr);
             buffer.write(this->io_status_block_ptr);
@@ -210,7 +354,7 @@ namespace sogen
             buffer.write(this->entries_removed_ptr);
             buffer.write(this->max_entries);
             buffer.write_optional(this->timeout);
-            buffer.write(this->worker_factory_handle);
+            buffer.write(this->worker_factory);
             buffer.write(this->timeout_absolute);
         }
 
@@ -218,7 +362,7 @@ namespace sogen
         {
             const auto raw_type = buffer.read<uint8_t>();
             this->type = static_cast<io_completion_wait_type>(raw_type);
-            buffer.read(this->io_completion_handle);
+            buffer.read(this->io_completion);
             buffer.read(this->key_context_ptr);
             buffer.read(this->apc_context_ptr);
             buffer.read(this->io_status_block_ptr);
@@ -226,14 +370,16 @@ namespace sogen
             buffer.read(this->entries_removed_ptr);
             buffer.read(this->max_entries);
             buffer.read_optional(this->timeout);
-            buffer.read(this->worker_factory_handle);
+            buffer.read(this->worker_factory);
             buffer.read(this->timeout_absolute);
         }
     };
 
     struct pending_debug_event_wait
     {
-        handle debug_object{};
+        // The waited debug object by identity, so closing the handle the wait was entered with (a duplicate keeps it alive)
+        // does not detach the wait.
+        object_reference debug_object{};
         emulator_pointer state_change{};
         std::optional<std::chrono::steady_clock::time_point> timeout{};
         bool timeout_absolute{};
@@ -252,6 +398,29 @@ namespace sogen
             buffer.read(this->state_change);
             buffer.read_optional(this->timeout);
             buffer.read(this->timeout_absolute);
+        }
+    };
+
+    // What a thread's trap frame holds of the registers the processor reads differently from how they were written:
+    // EFlags bit 1, DR6's reserved bits and DR7 bit 10 read as 1.
+    struct trap_frame_registers
+    {
+        uint32_t eflags{};
+        uint64_t dr6{};
+        uint64_t dr7{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->eflags);
+            buffer.write(this->dr6);
+            buffer.write(this->dr7);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->eflags);
+            buffer.read(this->dr6);
+            buffer.read(this->dr7);
         }
     };
 
@@ -278,6 +447,14 @@ namespace sogen
         NtUserGetControlBrush,
         NtUserGetControlColor,
         NtUserFillWindow,
+        NtUserCallNextHookEx,
+        NtUserCallMsgFilter,
+        NtUserMoveWindow,
+        NtUserEmptyClipboard,
+        NtUserCloseClipboard,
+        NtUserGetClipboardData,
+        NtUserSetClipboardViewer,
+        NtUserSetForegroundWindow,
     };
 
     struct callback_frame
@@ -334,29 +511,38 @@ namespace sogen
       public:
         managed_process process{};
         uint32_t id{};
+        uint32_t parent_id{};
         bool is_wow64_process{};
         uint64_t native_environment{};
         uint64_t compatibility_environment{};
+        // The command line the process was created with, as its process manager keeps it.
+        std::u16string command_line{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
             buffer.write(this->process.value);
             buffer.write(this->id);
+            buffer.write(this->parent_id);
             buffer.write(this->is_wow64_process);
             buffer.write(this->native_environment);
             buffer.write(this->compatibility_environment);
+            buffer.write_string(this->command_line);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
             buffer.read(this->process.value);
             buffer.read(this->id);
+            buffer.read(this->parent_id);
             buffer.read(this->is_wow64_process);
             buffer.read(this->native_environment);
             buffer.read(this->compatibility_environment);
+            buffer.read_string(this->command_line);
         }
     };
+
+    emulator_process make_emulator_process(const managed_process_identity& process);
 
     class managed_process_thread : public ref_counted_object
     {
@@ -391,6 +577,28 @@ namespace sogen
         overflow,
     };
 
+    enum class message_retrieval_mode
+    {
+        peek,
+        remove,
+        get,
+    };
+
+    // user32 caches the window a thread last worked with in Win32ClientInfo[8] (its handle) and [9] (its guest pointer).
+    inline std::pair<uint64_t, uint64_t> get_cached_window(const emulator_object<TEB64>& teb)
+    {
+        constexpr auto offset = offsetof(TEB64, Win32ClientInfo);
+        return {teb.field<std::uint64_t>(offset + 8 * sizeof(std::uint64_t)).read(),
+                teb.field<std::uint64_t>(offset + 9 * sizeof(std::uint64_t)).read()};
+    }
+
+    inline void set_cached_window(const emulator_object<TEB64>& teb, const uint64_t handle, const uint64_t window)
+    {
+        constexpr auto offset = offsetof(TEB64, Win32ClientInfo);
+        teb.field<std::uint64_t>(offset + 8 * sizeof(std::uint64_t)).write(handle);
+        teb.field<std::uint64_t>(offset + 9 * sizeof(std::uint64_t)).write(window);
+    }
+
     class emulator_thread : public ref_counted_object
     {
       public:
@@ -415,6 +623,7 @@ namespace sogen
 
         ~emulator_thread() override
         {
+            this->unlink_object_wait();
             this->release();
         }
 
@@ -442,7 +651,13 @@ namespace sogen
         ULONG io_priority{2};
 
         std::optional<NTSTATUS> exit_status{};
-        std::vector<handle> await_objects{};
+        // The waited objects by identity, resolved when the wait starts: closing or reusing the handle value a wait was
+        // entered with must not detach it from its object (a duplicate keeps the object alive).
+        std::vector<object_reference> await_objects{};
+        // await_objects' objects as last looked up, one per reference. Not serialized; a restored thread looks them up again.
+        std::vector<cached_wait_object> await_object_cache{};
+        // Not serialized: the objects keep their lists' order.
+        std::vector<object_wait_list*> await_object_lists{};
         bool await_any{false};
         bool waiting_for_alert{false};
         // Set while a vCPU moves this thread's registers in or out with the kernel lock released. The thread must not
@@ -457,6 +672,19 @@ namespace sogen
         // reported once.
         std::optional<uint64_t> retriggered_syscall_ip{};
         bool alerted{false};
+        // KTHREAD.Alerted[UserMode]: the alert NtAlertThread keeps for a thread that is not in an alertable wait
+        // (KeAlertThread), which its next alertable wait, NtTestAlert or NtContinue's test-alert takes. `alerted` above is
+        // NtAlertThreadByThreadId's own state.
+        bool user_alerted{false};
+        // KeAlertResumeThread sets KTHREAD.Alerted[KernelMode], which user-mode test-alert does not consume.
+        bool kernel_alerted{false};
+        // KTHREAD.Queue: the port the thread's last NtRemoveIoCompletion(Ex) or NtWaitForWorkViaWorkerFactory joined
+        // (KiSwitchQueue), which it stays with after the call. KeRemoveQueueEx gives such a thread what is queued before it
+        // tests for an alert.
+        object_reference associated_io_completion{};
+        // A user APC queued while the thread was in an alertable wait ended the wait at once (KiSignalThreadForApc): the wait
+        // returns STATUS_USER_APC once the APC runs, and an alert after the APC stays pending.
+        bool user_apc_ended_wait{false};
         uint32_t create_flags{0};
         uint32_t suspended{0};
         std::optional<std::chrono::steady_clock::time_point> await_time{};
@@ -464,9 +692,11 @@ namespace sogen
         bool await_time_absolute{};
         std::optional<pending_msg> await_msg{};
         std::optional<DWORD> await_msg_mask{};
+        std::optional<NTSTATUS> await_msg_ready_status{};
         std::optional<pending_io_completion_wait> await_io_completion{};
         std::optional<pending_debug_event_wait> await_debug_event{};
         std::optional<emulator_pointer> await_file_io{};
+        bool await_console_io{};
         uint64_t ended_waits{};
 
         // When set, the thread is parked until this host-side predicate returns true. Used by the GPU
@@ -482,6 +712,7 @@ namespace sogen
         std::vector<pending_apc> pending_apcs{};
 
         std::optional<NTSTATUS> pending_status{};
+        std::vector<sent_message_wait> sent_message_waits{};
 
         uint64_t win32k_thread_info{0};
         uint64_t win32k_thread_state{0};
@@ -498,8 +729,20 @@ namespace sogen
         std::optional<emulator_object<USER_CLIENTTHREADINFO>> client_thread_info;
         hwnd active_window{};
         hwnd focus_window{};
+        // TIF_ALLOWFOREGROUNDACTIVATE: the thread may bring the next window it activates to the foreground.
+        bool foreground_activation_allowed{};
+        // The same right, given back by hiding the last visible window: 10.0.26100's AllowForegroundActivateReason 16,
+        // which IncVisWindows leaves alone.
+        bool foreground_activation_allowed_by_hide{};
+        // QEVENT_ACTIVATE: the window the host activated, which the thread activates when it next reads its messages.
+        hwnd pending_input_activation{};
 
         std::vector<std::byte> last_registers{};
+        // Set while the thread has not run since it was created or a context was written to it: what KxContextToKframes
+        // left in its trap frame, which its context shows until it returns to user mode.
+        std::optional<trap_frame_registers> trap_frame{};
+        bool steps_on_branches{};
+        std::optional<stepped_instruction> next_branch_step{};
 
         bool debugger_hide{false};
 
@@ -508,8 +751,8 @@ namespace sogen
 
         std::vector<callback_frame> callback_stack;
         std::optional<uint64_t> callback_return_rax{};
-        std::optional<user_thread_hook> cbt_hook{};
-        std::optional<user_thread_hook> get_message_hook{};
+        std::vector<user_thread_hook> thread_hooks{};
+        std::vector<running_hook> running_hooks{};
         std::vector<user_low_level_hook> low_level_hooks{};
 
         std::optional<uint64_t> message_wait_return_register{};
@@ -519,6 +762,8 @@ namespace sogen
         std::map<user_timer_key, user_timer> user_timers{};
         uint64_t next_user_timer_id{1};
         std::vector<msg> message_queue;
+        std::vector<sent_window_message> pending_sent_messages;
+        std::vector<sent_window_message> active_sent_messages;
         DWORD current_message_time{};
         DWORD current_message_position{};
         std::array<uint32_t, 32> message_queue_status_bit_counts{};
@@ -526,9 +771,45 @@ namespace sogen
         uint32_t queue_status_changed_bits{};
 
         void mark_as_ready(NTSTATUS status);
+        // Ends the thread's alertable wait with STATUS_ALERTED, as KeAlertThread (KiSignalThread) or the alert test at the
+        // start of a wait does.
+        void end_wait_with_alert();
+
+        bool has_wait_alert() const
+        {
+            return this->user_alerted || (this->kernel_alerted && this->pending_apcs.empty());
+        }
+
+        void consume_wait_alert()
+        {
+            (this->user_alerted ? this->user_alerted : this->kernel_alerted) = false;
+        }
+
+        void set_impersonation_token(const handle token)
+        {
+            this->impersonation_token = token;
+            if (this->teb64)
+            {
+                this->teb64->field<ULONG>(offsetof(TEB64, IsImpersonating)).write(token != 0 ? 1 : 0);
+            }
+            if (this->teb32)
+            {
+                this->teb32->field<ULONG>(offsetof(TEB32, IsImpersonating)).write(token != 0 ? 1 : 0);
+            }
+        }
+
         void remember_message_wait(cpu_interface& emu, const windows_arch_abi& abi);
         void restart_message_wait(cpu_interface& emu, const windows_arch_abi& abi);
-        bool has_hooked_message(windows_emulator& win_emu);
+        bool needs_message_wait_restart(windows_emulator& win_emu);
+
+        const sent_message_wait* current_sent_message_wait() const
+        {
+            if (this->sent_message_waits.empty() || this->sent_message_waits.back().callback_depth != this->callback_stack.size())
+            {
+                return nullptr;
+            }
+            return &this->sent_message_waits.back();
+        }
 
         bool is_await_time_over(utils::clock& clock) const
         {
@@ -556,6 +837,30 @@ namespace sogen
             return this->apc_alertable && !this->pending_apcs.empty();
         }
 
+        // In an alertable wait KeAlertThread ends (KTHREAD.State Waiting, Alertable): one of the waits is_thread_ready checks,
+        // still in progress, that the thread yielded for alertably and is not suspended in.
+        bool is_in_alertable_wait() const
+        {
+            const auto waits = this->waiting_for_alert || this->await_msg_mask.has_value() || !this->await_objects.empty() ||
+                               this->await_file_io || this->await_time.has_value() || this->await_host_condition ||
+                               this->awaits_restored_host_condition || this->await_debug_event.has_value() ||
+                               this->await_io_completion.has_value() || this->await_msg.has_value();
+            return waits && this->apc_alertable && this->suspended == 0 && !this->is_terminated();
+        }
+
+        // KeInsertQueueApc of a user APC, as every way of queuing one ends in: KiSignalThreadForApc ends the thread's
+        // alertable wait at once, with STATUS_USER_APC once the APC runs, so an alert after it finds the thread no longer
+        // waiting (KeAlertThread).
+        void queue_user_apc(const pending_apc& apc)
+        {
+            this->pending_apcs.push_back(apc);
+            if (this->is_in_alertable_wait())
+            {
+                this->user_apc_ended_wait = true;
+                this->unlink_object_wait();
+            }
+        }
+
         void record_current_message(const msg& message)
         {
             this->current_message_time = message.time;
@@ -573,12 +878,24 @@ namespace sogen
 
         uint32_t get_message_queue_status(windows_emulator& win_emu);
         std::optional<msg> peek_pending_message(windows_emulator& win_emu, hwnd hwnd_filter = 0, UINT filter_min = 0, UINT filter_max = 0,
-                                                bool remove = false);
+                                                message_retrieval_mode mode = message_retrieval_mode::peek);
         void post_message(windows_emulator& win_emu, msg msg, bool try_coalesce = false);
+        void post_raw_input(windows_emulator& win_emu, hwnd window, uint32_t token, const raw_input_payload& payload);
+        const raw_input_payload* find_raw_input(emulator_pointer token) const;
+        void clear_raw_input();
         void remove_window_messages(hwnd window);
-        void set_active_window(hwnd window);
+        void set_active_window(hwnd window, bool update_focus = true);
         void set_focus_window(hwnd window);
         void forget_window(hwnd window);
+        const user_thread_hook* newest_hook(int hook_id) const;
+        bool chains_hooks(int hook_id) const;
+        const user_thread_hook* find_hook(uint64_t handle) const;
+        const user_thread_hook* next_older_hook(const user_thread_hook& hook) const;
+        bool runs_hook(uint64_t handle) const;
+        void destroy_hook(uint64_t handle);
+        void publish_hook_flags() const;
+        void erase_destroyed_hook(uint64_t handle);
+        void destroy_hooks_installed_by(uint32_t installer);
         void mark_queue_status_changed(uint32_t bits);
         void clear_queue_status_changed(uint32_t bits);
         void publish_client_thread_info() const;
@@ -586,6 +903,24 @@ namespace sogen
         bool is_terminated() const;
 
         bool is_thread_ready(windows_emulator& win_emu);
+        bool is_parked(std::chrono::steady_clock::time_point now, const process_context& process) const;
+
+        void link_object_wait(windows_emulator& win_emu);
+
+        bool ends_on_one_object() const
+        {
+            return this->await_any || (this->await_objects.size() == 1 && !this->await_msg_mask.has_value());
+        }
+
+        // KiTryUnwaitThread for an object this thread waits on without a wait list (a shared event or mutant, a thread, a
+        // file): a wait the object ends is ended, and a wait-all is readied to test its whole wait again, the signal staying
+        // for that test.
+        bool try_unwait(windows_emulator& win_emu, const ref_counted_object& object);
+
+        void unlink_object_wait();
+        void satisfy_object_wait(uint32_t index, bool abandoned);
+        // KiResumeThread: the wait goes back to the tails of its objects' lists.
+        void resume_object_wait(windows_emulator& win_emu);
 
         void save(cpu_interface& emu)
         {
@@ -639,6 +974,10 @@ namespace sogen
 
             buffer.write(this->waiting_for_alert);
             buffer.write(this->alerted);
+            buffer.write(this->user_alerted);
+            buffer.write(this->kernel_alerted);
+            buffer.write(this->associated_io_completion);
+            buffer.write(this->user_apc_ended_wait);
 
             buffer.write(this->create_flags);
             buffer.write(this->suspended);
@@ -647,9 +986,11 @@ namespace sogen
             buffer.write(this->await_time_absolute);
             buffer.write_optional(this->await_msg);
             buffer.write_optional(this->await_msg_mask);
+            buffer.write_optional(this->await_msg_ready_status);
             buffer.write_optional(this->await_io_completion);
             buffer.write_optional(this->await_debug_event);
             buffer.write_optional(this->await_file_io);
+            buffer.write(this->await_console_io);
             buffer.write(this->ended_waits);
             buffer.write(this->await_host_condition || this->awaits_restored_host_condition);
 
@@ -657,6 +998,7 @@ namespace sogen
             buffer.write_vector(this->pending_apcs);
 
             buffer.write_optional(this->pending_status);
+            buffer.write_vector(this->sent_message_waits);
             buffer.write(this->win32k_thread_info);
             buffer.write(this->win32k_thread_state);
             buffer.write(this->win32k_desktop);
@@ -672,15 +1014,21 @@ namespace sogen
             buffer.write_optional(this->client_thread_info);
             buffer.write(this->active_window);
             buffer.write(this->focus_window);
+            buffer.write(this->foreground_activation_allowed);
+            buffer.write(this->foreground_activation_allowed_by_hide);
+            buffer.write(this->pending_input_activation);
 
             buffer.write_vector(this->last_registers);
+            buffer.write_optional(this->trap_frame);
+            buffer.write(this->steps_on_branches);
+            buffer.write_optional(this->next_branch_step);
 
             buffer.write(this->debugger_hide);
 
             buffer.write_vector(this->callback_stack);
             buffer.write_optional(this->callback_return_rax);
-            buffer.write_optional(this->cbt_hook);
-            buffer.write_optional(this->get_message_hook);
+            buffer.write_vector(this->thread_hooks);
+            buffer.write_vector(this->running_hooks);
             buffer.write_vector(this->low_level_hooks);
             buffer.write_optional(this->message_wait_return_register);
             buffer.write_optional(this->message_wait_deadline);
@@ -689,6 +1037,10 @@ namespace sogen
             buffer.write_map(this->user_timers);
             buffer.write(this->next_user_timer_id);
             buffer.write_vector(this->message_queue);
+            buffer.write_map(this->queued_raw_inputs_);
+            buffer.write_optional(this->last_raw_input_);
+            buffer.write_vector(this->pending_sent_messages);
+            buffer.write_vector(this->active_sent_messages);
             buffer.write(this->current_message_time);
             buffer.write(this->current_message_position);
             buffer.write(this->message_queue_status_bit_counts);
@@ -726,6 +1078,10 @@ namespace sogen
 
             buffer.read(this->waiting_for_alert);
             buffer.read(this->alerted);
+            buffer.read(this->user_alerted);
+            buffer.read(this->kernel_alerted);
+            buffer.read(this->associated_io_completion);
+            buffer.read(this->user_apc_ended_wait);
 
             buffer.read(this->create_flags);
             buffer.read(this->suspended);
@@ -734,9 +1090,11 @@ namespace sogen
             buffer.read(this->await_time_absolute);
             buffer.read_optional(this->await_msg, [this] { return pending_msg{*this->memory_ptr}; });
             buffer.read_optional(this->await_msg_mask);
+            buffer.read_optional(this->await_msg_ready_status);
             buffer.read_optional(this->await_io_completion, [] { return pending_io_completion_wait{}; });
             buffer.read_optional(this->await_debug_event, [] { return pending_debug_event_wait{}; });
             buffer.read_optional(this->await_file_io);
+            buffer.read(this->await_console_io);
             buffer.read(this->ended_waits);
             buffer.read(this->awaits_restored_host_condition);
             this->await_host_condition = {};
@@ -745,6 +1103,7 @@ namespace sogen
             buffer.read_vector(this->pending_apcs);
 
             buffer.read_optional(this->pending_status);
+            buffer.read_vector(this->sent_message_waits);
             buffer.read(this->win32k_thread_info);
             buffer.read(this->win32k_thread_state);
             buffer.read(this->win32k_desktop);
@@ -760,15 +1119,21 @@ namespace sogen
             buffer.read_optional(this->client_thread_info, [this] { return emulator_object<USER_CLIENTTHREADINFO>(*this->memory_ptr); });
             buffer.read(this->active_window);
             buffer.read(this->focus_window);
+            buffer.read(this->foreground_activation_allowed);
+            buffer.read(this->foreground_activation_allowed_by_hide);
+            buffer.read(this->pending_input_activation);
 
             buffer.read_vector(this->last_registers);
+            buffer.read_optional(this->trap_frame);
+            buffer.read(this->steps_on_branches);
+            buffer.read_optional(this->next_branch_step);
 
             buffer.read(this->debugger_hide);
 
             buffer.read_vector(this->callback_stack);
             buffer.read_optional(this->callback_return_rax);
-            buffer.read_optional(this->cbt_hook);
-            buffer.read_optional(this->get_message_hook);
+            buffer.read_vector(this->thread_hooks);
+            buffer.read_vector(this->running_hooks);
             buffer.read_vector(this->low_level_hooks);
             buffer.read_optional(this->message_wait_return_register);
             buffer.read_optional(this->message_wait_deadline);
@@ -777,6 +1142,10 @@ namespace sogen
             buffer.read_map(this->user_timers);
             buffer.read(this->next_user_timer_id);
             buffer.read_vector(this->message_queue);
+            buffer.read_map(this->queued_raw_inputs_);
+            buffer.read_optional(this->last_raw_input_);
+            buffer.read_vector(this->pending_sent_messages);
+            buffer.read_vector(this->active_sent_messages);
             buffer.read(this->current_message_time);
             buffer.read(this->current_message_position);
             buffer.read(this->message_queue_status_bit_counts);
@@ -795,7 +1164,18 @@ namespace sogen
         static bool deleter(emulator_thread& t);
 
       private:
+        struct retrieved_raw_input
+        {
+            emulator_pointer token{};
+            raw_input_payload payload{};
+        };
+
+        std::map<emulator_pointer, raw_input_payload> queued_raw_inputs_{};
+        std::optional<retrieved_raw_input> last_raw_input_{};
+
         bool can_coalesce_message(const msg& msg) const;
+        std::optional<msg> select_pending_message(windows_emulator& win_emu, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
+                                                  bool remove);
         std::optional<msg> peek_queued_message(const process_context& process, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
                                                bool remove);
 

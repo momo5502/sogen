@@ -18,6 +18,7 @@ extern "C"
     using block_func = void(void*, uint64_t, uint64_t);
     using interrupt_func = void(void*, int32_t);
     using violation_func = int32_t(void*, uint64_t address, uint8_t operation, int32_t unmapped);
+    using timestamp_counter_func = int32_t(void*);
     using data_accessor_func = void(void* user, const void* data, size_t length);
     using memory_access_func = icicle_mmio_write_func;
 
@@ -42,6 +43,7 @@ extern "C"
     uint32_t icicle_create_snapshot(icicle_emulator*);
     void icicle_restore_snapshot(icicle_emulator*, uint32_t id);
     uint32_t icicle_add_syscall_hook(icicle_emulator*, raw_func* callback, void* data);
+    uint32_t icicle_add_timestamp_counter_hook(icicle_emulator*, int32_t rdtscp, timestamp_counter_func* callback, void* data);
     uint32_t icicle_add_interrupt_hook(icicle_emulator*, interrupt_func* callback, void* data);
     uint32_t icicle_add_block_hook(icicle_emulator*, block_func* callback, void* data);
     uint32_t icicle_add_execution_hook(icicle_emulator*, uint64_t address, ptr_func* callback, void* data);
@@ -331,7 +333,13 @@ namespace sogen::icicle
 
         emulator_hook* hook_instruction(int instruction_type, instruction_hook_callback callback) override
         {
-            if (static_cast<x86_hookable_instructions>(instruction_type) != x86_hookable_instructions::syscall)
+            const auto instruction = static_cast<x86_hookable_instructions>(instruction_type);
+            if (instruction == x86_hookable_instructions::rdtsc || instruction == x86_hookable_instructions::rdtscp)
+            {
+                return this->hook_timestamp_counter(instruction == x86_hookable_instructions::rdtscp, std::move(callback));
+            }
+
+            if (instruction != x86_hookable_instructions::syscall)
             {
                 // TODO
                 return nullptr;
@@ -346,6 +354,22 @@ namespace sogen::icicle
             };
 
             const auto id = icicle_add_syscall_hook(this->emu_, invoker, ptr);
+            this->hooks_[id] = std::move(obj);
+
+            return wrap_hook(id);
+        }
+
+        emulator_hook* hook_timestamp_counter(const bool rdtscp, instruction_hook_callback callback)
+        {
+            auto obj = make_function_object(this->bind_cpu(std::move(callback)), this->is_in_hook_);
+            auto* ptr = obj.get();
+
+            const auto invoker = +[](void* cb) -> int32_t {
+                const auto& func = *static_cast<decltype(ptr)>(cb);
+                return func(0) == instruction_hook_continuation::skip_instruction ? 1 : 0;
+            };
+
+            const auto id = icicle_add_timestamp_counter_hook(this->emu_, rdtscp ? 1 : 0, invoker, ptr);
             this->hooks_[id] = std::move(obj);
 
             return wrap_hook(id);

@@ -176,6 +176,7 @@ jobs:
           New-Item -ItemType Directory -Path shims -Force | Out-Null
           Copy-Item build/release/artifacts/vulkan-shim.dll shims/vulkan-shim-x86.dll -Force
           Copy-Item build/release/artifacts/steamclient.dll shims/steamclient.dll -Force
+          Copy-Item build/release/artifacts/activation-context-dump.exe shims/activation-context-dump-x86.exe -Force
           Remove-Item build/release -Recurse -Force
 
       - name: Enable Developer Command Prompt (x64)
@@ -192,6 +193,8 @@ jobs:
           Move-Item build/release/artifacts/vulkan-shim.dll build/release/artifacts/vulkan-shim-x64.dll -Force
           Copy-Item shims/vulkan-shim-x86.dll build/release/artifacts/vulkan-shim-x86.dll -Force
           Copy-Item shims/steamclient.dll build/release/artifacts/steamclient.dll -Force
+          Move-Item build/release/artifacts/activation-context-dump.exe build/release/artifacts/activation-context-dump-x64.exe -Force
+          Copy-Item shims/activation-context-dump-x86.exe build/release/artifacts/activation-context-dump-x86.exe -Force
 
       - name: Upload Artifacts
         uses: pyTooling/upload-artifact@v7
@@ -294,7 +297,7 @@ jobs:
           - Linux arm64 Clang
           - macOS arm64
           #- macOS x86_64
-          #- iOS arm64
+          - iOS arm64
           - Android x86_64
           - Emscripten Web
           - Emscripten Web Memory 64
@@ -332,10 +335,10 @@ jobs:
           - platform: Linux arm64 Clang
             runner: ubuntu-24.04-arm
             clang-version: 22
-          #- platform: iOS arm64
-          #  runner: macos-latest
-          #  rust-target: aarch64-apple-ios
-          #  cmake-options: "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/toolchain/ios.cmake"
+          - platform: iOS arm64
+            runner: macos-latest
+            rust-target: aarch64-apple-ios
+            cmake-options: "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/toolchain/ios.cmake"
           - platform: macOS arm64
             runner: macos-latest
           #- platform: macOS x86_64
@@ -975,10 +978,81 @@ jobs:
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
 
+  smoke-test-umi:
+    name: Smoke Test Umi (${{ matrix.host }})
+    runs-on: ${{ matrix.runner }}
+    needs: [create-emulation-root, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - host: Windows x86_64
+            runner: windows-latest
+            artifacts: Windows x86_64 Release Artifacts
+            suffix: .exe
+          - host: Linux x86_64
+            runner: ubuntu-24.04
+            artifacts: Linux x86_64 Clang Release Artifacts
+            suffix: ""
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Artifacts
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: ${{ matrix.artifacts }}
+          path: build/release/artifacts
+
+      - name: Download Test Sample
+        if: ${{ matrix.suffix == '' }}
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows x86_64 Release Artifacts
+          path: windows-artifacts
+
+      - name: Download Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows 2025 Emulation Root
+          path: build/release/artifacts/root
+
+      - name: Copy Test Sample
+        run: |
+          sample=build/release/artifacts/test-sample.exe
+          if [ -d windows-artifacts ]; then sample=windows-artifacts/test-sample.exe; fi
+          cp "$sample" build/release/artifacts/root/filesys/c/
+          chmod +x build/release/artifacts/analyzer${{ matrix.suffix }} build/release/artifacts/x86-64-backend-test${{ matrix.suffix }}
+
+      - name: Backend Test
+        run: cd build/release/artifacts && ./x86-64-backend-test${{ matrix.suffix }}
+        env:
+          EMULATOR_UMI: "1"
+
+      - name: Smoke Test
+        run: cd build/release/artifacts && ./analyzer${{ matrix.suffix }} --network live -e root --root-mode rw c:/test-sample.exe
+        env:
+          EMULATOR_UMI: "1"
+          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+
+      - name: Smoke Test (4 vCPUs)
+        run: cd build/release/artifacts && ./analyzer${{ matrix.suffix }} --vcpus 4 --network live -e root --root-mode rw c:/test-sample.exe
+        env:
+          EMULATOR_UMI: "1"
+          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+
   smoke-test-kvm:
-    name: Smoke Test KVM x86_64
+    name: Smoke Test KVM (${{ matrix.sample }})
     runs-on: ubuntu-24.04
     needs: [create-emulation-root, build]
+    strategy:
+      fail-fast: false
+      matrix:
+        sample:
+          - x86_64
+          - x86
     steps:
       - name: Enable KVM
         run: |
@@ -992,11 +1066,11 @@ jobs:
           name: Linux x86_64 Clang Release Artifacts
           path: build/release/artifacts
 
-      - name: Download Windows Artifacts
+      - name: Download Test Sample
         uses: pyTooling/download-artifact@v8
         with:
-          name: Windows x86_64 Release Artifacts
-          path: build/release/artifacts
+          name: Windows ${{ matrix.sample }} Release Artifacts
+          path: windows-artifacts
 
       - name: Download Emulation Root
         uses: pyTooling/download-artifact@v8
@@ -1005,7 +1079,7 @@ jobs:
           path: build/release/artifacts/root
 
       - name: Copy Test Sample
-        run: cp build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
+        run: cp windows-artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
 
       - name: Print KVM Diagnostics
         run: |
@@ -1129,6 +1203,39 @@ jobs:
           EMULATOR_FEX: "1"
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
+
+  smoke-test-seccomp:
+    name: Smoke Test Seccomp (Linux arm64)
+    runs-on: ubuntu-24.04-arm
+    needs: [create-arm64-emulation-root, build]
+    steps:
+      - name: Download Artifacts
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Linux arm64 Clang Release Artifacts
+          path: build/release/artifacts
+
+      - name: Download Test Sample
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows arm64 Release Artifacts
+          path: arm64-artifacts
+
+      - name: Download ARM64 Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows 11 arm64 Emulation Root
+          path: build/release/artifacts/root
+
+      - name: Copy Test Sample
+        run: cp arm64-artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
+
+      - name: Smoke Test
+        working-directory: build/release/artifacts
+        timeout-minutes: 5
+        run: |
+          chmod +x ./analyzer
+          ./analyzer --backend seccomp --network live -e root --root-mode rw c:/test-sample.exe
 
   smoke-test-mingw:
     name: Smoke Test MinGW x86_64
@@ -1320,6 +1427,7 @@ jobs:
   build-android-app:
     name: Build Android App
     runs-on: ubuntu-24.04
+    needs: [build-root-tools]
     steps:
       # The full history provides the commit count for the version code.
       - name: Checkout Source
@@ -1327,6 +1435,20 @@ jobs:
         with:
           fetch-depth: 0
           submodules: recursive
+
+      - name: Download Root Build Tools
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Temp Root Build Tools
+          path: build/root-tools
+
+      - name: Stage Matching Guest Shims
+        run: |
+          destination=app/android/app/src/main/assets/guest-shims
+          mkdir -p "$destination"
+          cp build/root-tools/{steamclient.dll,steamclient64.dll,vulkan-shim-x86.dll,vulkan-shim-x64.dll} "$destination/"
+          (cd "$destination" && sha256sum steamclient.dll steamclient64.dll vulkan-shim-x86.dll vulkan-shim-x64.dll) \
+            | sha256sum | cut -d' ' -f1 > "$destination/version"
 
       # Gradle installs a missing NDK itself, but only tries once and fails the build on a truncated download.
       - name: Install Android NDK
@@ -1373,10 +1495,20 @@ jobs:
           distribution: temurin
           java-version: "17"
 
+      # Flutter's Gradle tooling resolves kotlin-dsl from the Plugin Portal, which intermittently fails. Main builds
+      # save the downloaded dependencies and other branches only read them; the pinned Flutter release keeps that
+      # dependency set stable. Flutter generates the app's Gradle wrapper; the only committed wrapper JARs belong to
+      # submodules this job never runs, and SDL's is not one Gradle published, so wrapper validation stays off.
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v6
+        with:
+          validate-wrappers: false
+
       - name: Set up Flutter
         uses: subosito/flutter-action@v2
         with:
           channel: stable
+          flutter-version: 3.50.1
 
       # dart format reads the page width from analysis_options.yaml, which includes a package.
       - name: Fetch App Dependencies
@@ -1433,9 +1565,53 @@ jobs:
             echo "systemProp.org.gradle.internal.network.retry.initial.backOff=15000"
           } >> ~/.gradle/gradle.properties
 
+      # Flutter's included Gradle build declares no plugin repositories, so its plugins and their Kotlin dependencies
+      # resolve only through the Gradle Plugin Portal, whose Maven Central proxy intermittently answers 404. Gradle does
+      # not retry a 404, so resolve from Maven Central first in every build, included builds too. Maven Central itself
+      # sometimes reports artifacts missing; Google's mirror of it is tried first, with Central and the Portal behind it.
+      - name: Resolve Gradle Plugins From Maven Central
+        run: |
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/plugin-repositories.gradle << 'EOF'
+          // Gradle caches that a module was missing; a retried build must ask the repositories again.
+          if (System.getenv("SOGEN_GRADLE_REFRESH_DEPENDENCIES") == "1") {
+              gradle.startParameter.refreshDependencies = true
+          }
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories {
+                  maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          EOF
+
+      # Some plugin markers (org.gradle.kotlin.kotlin-dsl) are only on the Plugin Portal, which intermittently answers 404,
+      # often for minutes at a time. Only a failed resolution is retried, after a growing pause, and with refreshed
+      # dependencies, since Gradle otherwise reuses the cached miss.
       - name: Build APK
         working-directory: app
-        run: flutter build apk --release --build-number=${{ steps.version.outputs.build_number }} --dart-define=SOGEN_COMMIT=${{ github.sha }}
+        run: |
+          set -o pipefail
+          for pause in 30 60 120 240 none; do
+            flutter build apk --release --build-number=${{ steps.version.outputs.build_number }} --dart-define=SOGEN_COMMIT=${{ github.sha }} 2>&1 | tee "$RUNNER_TEMP/apk-build.log" && exit 0
+            grep -q -E "was not found in any of the following sources|Could not resolve" "$RUNNER_TEMP/apk-build.log" || exit 1
+            [ "$pause" = none ] && exit 1
+            sleep "$pause"
+            export SOGEN_GRADLE_REFRESH_DEPENDENCIES=1
+          done
+
+      - name: Verify Bundled Guest Shims
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          shims = Path("app/android/app/src/main/assets/guest-shims")
+          with ZipFile("app/build/app/outputs/flutter-apk/app-release.apk") as apk:
+              for shim in shims.iterdir():
+                  assert apk.read(f"assets/guest-shims/{shim.name}") == shim.read_bytes(), shim.name
+          PY
 
       # Building the APK generates the Gradle wrapper the native unit tests run with. The Android Gradle Plugin only
       # creates unit test tasks for the debug build type.
@@ -1463,7 +1639,7 @@ jobs:
           path: app/build/app/outputs/bundle/release/app-release.aab
 
   build-python-wheel:
-    name: Build Python Wheel (${{ matrix.display }})
+    name: Build Python Stable ABI Wheel (${{ matrix.display }})
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
@@ -1482,7 +1658,7 @@ jobs:
           - runner: macos-15-intel
             display: macOS x86_64
             artifact: macos-x86_64
-            macos-deployment-target: "10.13"
+            macos-deployment-target: "10.14"
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
@@ -1568,7 +1744,7 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: "3.14"
         env:
           PIP_NO_CACHE_DIR: 1
 
@@ -1580,7 +1756,7 @@ jobs:
 
       - name: Install wheel
         shell: bash
-        run: python -m pip install --upgrade pip && python -m pip install --force-reinstall --no-deps dist/*.whl
+        run: python -m pip install --upgrade pip && python -m pip install --force-reinstall dist/*.whl
 
       - name: Download Release Artifacts
         uses: pyTooling/download-artifact@v8
@@ -1683,14 +1859,24 @@ jobs:
           retention-days: 1
 
   test-python-sdist:
-    name: Test Python Sdist
-    runs-on: ubuntu-24.04
+    name: Test Python Sdist (${{ matrix.display }})
+    runs-on: ${{ matrix.runner }}
     needs: [build-python-sdist]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            display: Linux
+            python-version: "3.10"
+          - runner: windows-latest
+            display: Windows
+            python-version: "3.14"
     steps:
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
-          python-version: "3.10"
+          python-version: ${{ matrix.python-version }}
         env:
           PIP_NO_CACHE_DIR: 1
 
@@ -1704,9 +1890,11 @@ jobs:
       # proves that a source install builds headless. pyproject.toml sets
       # SDL_UNIX_CONSOLE_BUILD=ON so the bundled SDL3 builds without X11/Wayland.
       - name: Install sdist
+        shell: bash
         run: python -m pip install --upgrade pip && python -m pip install --force-reinstall dist/*.tar.gz
 
       - name: Verify import
+        shell: bash
         run: |
           python - <<'PY'
           import sogen
@@ -1731,9 +1919,11 @@ jobs:
         build-root-tools,
         smoke-test-whp,
         smoke-test-icicle,
+        smoke-test-umi,
         smoke-test-kvm,
         smoke-test-fex,
         smoke-test-fex-linux,
+        smoke-test-seccomp,
         smoke-test-node,
         smoke-test-mingw,
         smoke-test-win32,

@@ -52,6 +52,37 @@ namespace sogen
 
     bool signal_dispatcher::deliver_signal(linux_emulator& emu, const int signum, const uint64_t fault_addr, const int si_code)
     {
+        constexpr uint64_t page_fault_trap_number = 14;
+        return this->deliver(emu, signum, fault_addr, si_code, signum == LINUX_SIGSEGV ? page_fault_trap_number : 0);
+    }
+
+    bool signal_dispatcher::force_fault_signal(linux_emulator& emu, const int signum, const uint64_t fault_addr, const int si_code,
+                                               const uint64_t trap_number)
+    {
+        if (signum < 1 || signum > LINUX_NSIG)
+        {
+            return false;
+        }
+
+        auto& action = this->actions.at(static_cast<size_t>(signum));
+        auto* thread = emu.process.active_thread;
+        const auto signal_bit = 1ULL << (signum - 1);
+        const bool blocked = thread && (thread->signal_mask & signal_bit);
+        if (blocked || action.linux_sa_handler == LINUX_SIG_IGN)
+        {
+            action.linux_sa_handler = LINUX_SIG_DFL;
+            if (blocked)
+            {
+                thread->signal_mask &= ~signal_bit;
+            }
+        }
+
+        return this->deliver(emu, signum, fault_addr, si_code, trap_number);
+    }
+
+    bool signal_dispatcher::deliver(linux_emulator& emu, const int signum, const uint64_t fault_addr, const int si_code,
+                                    const uint64_t trap_number)
+    {
         if (signum < 1 || signum > LINUX_NSIG)
         {
             return false;
@@ -159,7 +190,7 @@ namespace sogen
         sc.cs = 0x33;
         sc.ss = 0x2B;
         sc.err = 0;
-        sc.trapno = (signum == LINUX_SIGSEGV) ? 14 : 0; // page fault trap number
+        sc.trapno = trap_number;
         sc.oldmask = emu.process.active_thread ? emu.process.active_thread->signal_mask : 0;
         sc.cr2 = fault_addr;
         sc.fpstate_ptr = 0; // no FPU state for now

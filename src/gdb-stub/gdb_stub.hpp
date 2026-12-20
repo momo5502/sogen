@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "filesystem_interface.hpp"
+#include "command_parser.hpp"
 
 namespace sogen::gdb_stub
 {
@@ -37,6 +38,12 @@ namespace sogen::gdb_stub
         std::string name;
     };
 
+    struct stop_reason
+    {
+        breakpoint_type type;
+        uint64_t address;
+    };
+
     class binding_error : public std::runtime_error
     {
       public:
@@ -45,6 +52,8 @@ namespace sogen::gdb_stub
         {
         }
     };
+
+    using remote_commands_registration = std::unique_ptr<void, std::function<void(void*)>>;
 
     struct debugging_handler
     {
@@ -116,20 +125,25 @@ namespace sogen::gdb_stub
             return {};
         }
 
-        virtual std::string get_os_abi()
+        virtual std::optional<stop_reason> consume_stop_reason()
         {
-            return {};
+            return std::nullopt;
         }
 
-        virtual std::string translate_path(std::string_view emulated_path) const
+        virtual std::string get_os_abi()
         {
-            (void)emulated_path;
             return {};
         }
 
         virtual filesystem_interface* get_filesystem()
         {
             return nullptr;
+        }
+
+        virtual remote_commands_registration add_remote_commands(command_parser& parser)
+        {
+            (void)parser;
+            return {};
         }
     };
 

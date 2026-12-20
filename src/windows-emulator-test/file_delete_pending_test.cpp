@@ -1,8 +1,4 @@
-#include "emulation_test_utils.hpp"
-#include <syscall_utils.hpp>
-
-#include <fstream>
-#include <random>
+#include "std_include.hpp"
 
 namespace sogen::syscalls
 {
@@ -146,6 +142,25 @@ namespace sogen::test
                 ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), file));
             }
         };
+    }
+
+    // Copying the disposition from a guard page takes its guard and fails with STATUS_GUARD_PAGE_VIOLATION, and the file is
+    // not marked for deletion (19041 on the host).
+    TEST_F(FileDeletePendingTest, DispositionOnAGuardPageFailsWithItsGuard)
+    {
+        const auto file = this->open(u"guarded.txt", delete_access, FILE_CREATE).file;
+        const auto guarded = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto guard = [&] {
+            return this->emu.memory.protect_memory(guarded, 0x1000,
+                                                   nt_memory_permission(memory_permission::read_write, memory_permission_ext::guard));
+        };
+        this->emu.memory.write_memory(guarded, FILE_DISPOSITION_INFORMATION{.DeleteFile = TRUE});
+
+        ASSERT_TRUE(guard());
+        EXPECT_EQ(STATUS_GUARD_PAGE_VIOLATION,
+                  this->set_information_at(file, FileDispositionInformation, guarded, sizeof(FILE_DISPOSITION_INFORMATION)));
+        EXPECT_FALSE(this->emu.memory.is_guard_page(guarded));
+        EXPECT_EQ(STATUS_SUCCESS, this->open(u"guarded.txt", attribute_access).status);
     }
 
     TEST_F(FileDeletePendingTest, FilesAndDirectoriesFollowTheCapturedWindowsDeleteLifecycle)

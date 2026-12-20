@@ -16,7 +16,7 @@ namespace sogen::gpu_bridge
     // Identifies a valid bridge and lets the guest detect a host that speaks a different
     // protocol revision before issuing any further commands.
     inline constexpr uint32_t protocol_magic = 0x55504753; // 'SGPU'
-    inline constexpr uint32_t protocol_version = 44;
+    inline constexpr uint32_t protocol_version = 51;
 
     // Windows IOCTL encoding: CTL_CODE(DeviceType, Function, Method, Access).
     //   value = (DeviceType << 16) | (Access << 14) | (Function << 2) | Method
@@ -168,8 +168,8 @@ namespace sogen::gpu_bridge
         invalidate_mapped_memory_direct = 0x883,
         cmd_copy_image = 0x884,
         get_physical_device_memory_budget = 0x885,
-        // Coalesced vkUpdateDescriptorSets: payload is a concatenation of update_descriptor_sets_request blobs
-        // (each a header + its descriptor_write[] + inline-uniform data), applied in issue order.
+        // The shim's coalesced descriptor work: a sequence of descriptor_batch_record-led records (vkUpdateDescriptorSets
+        // blobs and the vkAllocateDescriptorSets calls the shim answered itself), applied in issue order.
         update_descriptor_sets_batch = 0x886,
         cmd_blit_image = 0x887,
         reset_descriptor_pool = 0x888,
@@ -207,9 +207,10 @@ namespace sogen::gpu_bridge
         cmd_push_descriptor_set = 0x8A8,
         get_render_area_granularity = 0x8A9,
         cmd_dispatch_base = 0x8AA,
-        // The pending coalesced vkUpdateDescriptorSets records, then a vkAllocateDescriptorSets request, applied in that
-        // order in one round trip: descriptor_updates_prefix, updates_bytes of update_descriptor_sets_request blobs, then
-        // the allocate_descriptor_sets_request with its arrays. Answers as allocate_descriptor_sets does.
+        // The pending coalesced descriptor records, then a vkAllocateDescriptorSets request, applied in that order in one
+        // round trip: descriptor_updates_prefix, updates_bytes of descriptor_batch_record-led records (as in
+        // update_descriptor_sets_batch), then the allocate_descriptor_sets_request with its arrays. Answers as
+        // allocate_descriptor_sets does.
         allocate_descriptor_sets_with_updates = 0x8AB,
         // vkGetDeviceImageMemoryRequirements: what get_image_memory_requirements would answer for the image a
         // create_image_request makes, without making it. Takes a create_image_request, answers a memory_requirements_response.
@@ -217,6 +218,19 @@ namespace sogen::gpu_bridge
         // destroy_image for an image the guest destroyed earlier, then create_image, in one round trip: a
         // create_image_after_destroy_request. Answers as create_image does.
         create_image_after_destroy = 0x8AD,
+        // Maps this handle's command ring (command_ring_header) into the guest, once. No input; answers a
+        // create_command_ring_response, with VK_ERROR_FEATURE_NOT_PRESENT where the backend cannot map host memory into the
+        // guest, and the shim then keeps making every call.
+        create_command_ring = 0x8AE,
+        // Runs the command ring to its head, as every other call does before itself; the shim sends it when the ring is
+        // full. No input; answers a result_response with the ring's first_error.
+        drain_command_ring = 0x8AF,
+        // Recorded: vkCmdSetEvent(2), a cmd_set_event_request.
+        cmd_set_event = 0x8B0,
+        // Recorded: vkCmdResetEvent(2), a cmd_reset_event_request.
+        cmd_reset_event = 0x8B1,
+        // Recorded: vkCmdWaitEvents(2), a cmd_wait_events_request.
+        cmd_wait_events = 0x8B2,
     };
 
     // Discriminator for cmd_set_dynamic_u32: the family of extended-dynamic-state setters that all take a
@@ -336,6 +350,8 @@ namespace sogen::gpu_bridge
     inline constexpr uint32_t ioctl_get_device_image_memory_requirements =
         make_ioctl(static_cast<uint32_t>(command::get_device_image_memory_requirements));
     inline constexpr uint32_t ioctl_create_image_after_destroy = make_ioctl(static_cast<uint32_t>(command::create_image_after_destroy));
+    inline constexpr uint32_t ioctl_create_command_ring = make_ioctl(static_cast<uint32_t>(command::create_command_ring));
+    inline constexpr uint32_t ioctl_drain_command_ring = make_ioctl(static_cast<uint32_t>(command::drain_command_ring));
     inline constexpr uint32_t ioctl_create_sampler = make_ioctl(static_cast<uint32_t>(command::create_sampler));
     inline constexpr uint32_t ioctl_destroy_sampler = make_ioctl(static_cast<uint32_t>(command::destroy_sampler));
     inline constexpr uint32_t ioctl_enumerate_device_extension_properties =
@@ -1161,19 +1177,82 @@ namespace sogen::gpu_bridge
         uint64_t offset; // VkDeviceSize
     };
 
-    struct cmd_pipeline_barrier_request
+    // VkMemoryBarrier2, and the masks of the buffer and image barriers.
+    struct barrier_masks
     {
-        object_id command_buffer;
-        object_id image;
-        image_subresource_range subresource;
-        uint32_t src_stage_mask; // VkPipelineStageFlags
-        uint32_t dst_stage_mask;
-        uint32_t src_access_mask; // VkAccessFlags
-        uint32_t dst_access_mask;
+        uint64_t src_stage_mask;  // VkPipelineStageFlags2
+        uint64_t src_access_mask; // VkAccessFlags2
+        uint64_t dst_stage_mask;  // VkPipelineStageFlags2
+        uint64_t dst_access_mask; // VkAccessFlags2
+    };
+
+    struct buffer_memory_barrier
+    {
+        barrier_masks masks;
+        uint32_t src_queue_family_index;
+        uint32_t dst_queue_family_index;
+        object_id buffer;
+        uint64_t offset; // VkDeviceSize
+        uint64_t size;   // VkDeviceSize (VK_WHOLE_SIZE allowed)
+    };
+
+    struct image_memory_barrier
+    {
+        barrier_masks masks;
         uint32_t old_layout; // VkImageLayout
         uint32_t new_layout;
         uint32_t src_queue_family_index;
         uint32_t dst_queue_family_index;
+        object_id image;
+        image_subresource_range subresource;
+        uint32_t reserved;
+    };
+
+    // A VkDependencyInfo. Its barriers follow it: memory_barrier_count barrier_masks, then buffer_barrier_count
+    // buffer_memory_barrier, then image_barrier_count image_memory_barrier.
+    struct dependency_info_header
+    {
+        uint32_t dependency_flags; // VkDependencyFlags
+        uint32_t memory_barrier_count;
+        uint32_t buffer_barrier_count;
+        uint32_t image_barrier_count;
+    };
+
+    // Followed by one dependency_info_header with its barriers.
+    struct cmd_pipeline_barrier_request
+    {
+        object_id command_buffer;
+        dependency_info_header dependency;
+    };
+
+    // vkCmdSetEvent carries legacy_stage_mask; vkCmdSetEvent2 is followed by one dependency_info_header with its barriers.
+    struct cmd_set_event_request
+    {
+        object_id command_buffer;
+        object_id event;
+        uint32_t legacy;
+        uint32_t reserved;
+        uint64_t legacy_stage_mask; // VkPipelineStageFlags
+    };
+
+    struct cmd_reset_event_request
+    {
+        object_id command_buffer;
+        object_id event;
+        uint32_t legacy;
+        uint32_t reserved;
+        uint64_t stage_mask; // VkPipelineStageFlags, or VkPipelineStageFlags2 unless legacy
+    };
+
+    // Followed by event_count object_id events, then a dependency_info_header with its barriers per event for
+    // vkCmdWaitEvents2, or one for vkCmdWaitEvents, whose barriers all use the legacy stage masks.
+    struct cmd_wait_events_request
+    {
+        object_id command_buffer;
+        uint32_t event_count;
+        uint32_t legacy;
+        uint64_t legacy_src_stage_mask; // VkPipelineStageFlags
+        uint64_t legacy_dst_stage_mask; // VkPipelineStageFlags
     };
 
     struct cmd_clear_color_image_request
@@ -1559,6 +1638,7 @@ namespace sogen::gpu_bridge
         uint32_t reserved;
         uint64_t offset; // VkDeviceSize
         uint64_t range;  // VkDeviceSize (VK_WHOLE_SIZE allowed)
+        uint64_t usage;  // VkBufferUsageFlags2 the view is limited to; 0 = the buffer's usage
     };
 
     // One source/destination/size triple of a buffer-to-buffer copy (trailing element of cmd_copy_buffer).
@@ -1894,8 +1974,8 @@ namespace sogen::gpu_bridge
         uint32_t push_constant_stages; // VkShaderStageFlags (0 = no push constants)
         uint32_t push_constant_size;   // bytes, from offset 0
         uint32_t set_layout_count;     // number of object_id set-layout ids that follow
-        uint32_t reserved;
-        // object_id set_layouts[set_layout_count];
+        uint32_t flags;                // VkPipelineLayoutCreateFlags
+        // object_id set_layouts[set_layout_count]; null_object where an independent-sets layout leaves a set out
     };
 
     // A VkVertexInputBindingDescription flattened to plain integers.
@@ -1980,20 +2060,67 @@ namespace sogen::gpu_bridge
         std::array<uint8_t, max_shader_module_identifier_size> identifier{};
     };
 
+    struct pipeline_stencil_op_state
+    {
+        uint32_t fail_op;       // VkStencilOp
+        uint32_t pass_op;       // VkStencilOp
+        uint32_t depth_fail_op; // VkStencilOp
+        uint32_t compare_op;    // VkCompareOp
+        uint32_t compare_mask;
+        uint32_t write_mask;
+        uint32_t reference;
+    };
+
+    // VkPipelineDepthStencilStateCreateInfo; `present` is 0 when the guest passed none.
+    struct pipeline_depth_stencil_state
+    {
+        uint32_t present;
+        uint32_t flags; // VkPipelineDepthStencilStateCreateFlags
+        uint32_t depth_test_enable;
+        uint32_t depth_write_enable;
+        uint32_t depth_compare_op; // VkCompareOp
+        uint32_t depth_bounds_test_enable;
+        uint32_t stencil_test_enable;
+        pipeline_stencil_op_state front;
+        pipeline_stencil_op_state back;
+        float min_depth_bounds;
+        float max_depth_bounds;
+    };
+
+    // One shader stage of a graphics pipeline (trailing element of create_graphics_pipeline).
+    struct pipeline_shader_stage
+    {
+        uint32_t stage; // VkShaderStageFlagBits
+        uint32_t spec_entry_count;
+        uint32_t spec_data_size;
+        uint32_t reserved;
+        shader_stage_source source;
+    };
+
+    // VkPipelineTessellationStateCreateInfo with its optional VkPipelineTessellationDomainOriginStateCreateInfo.
+    struct pipeline_tessellation_state
+    {
+        uint32_t present;
+        uint32_t flags; // VkPipelineTessellationStateCreateFlags
+        uint32_t patch_control_points;
+        uint32_t domain_origin_present;
+        uint32_t domain_origin; // VkTessellationDomainOrigin
+        uint32_t reserved;
+    };
+
     struct create_graphics_pipeline_request
     {
         object_id device;
         object_id pipeline_cache; // null_object => VK_NULL_HANDLE
         object_id render_pass;    // 0 => dynamic rendering: use the attachment formats below, and viewport/scissor are dynamic
         object_id pipeline_layout;
-        shader_stage_source vertex_shader;
-        shader_stage_source fragment_shader;
-        uint32_t flags; // VkPipelineCreateFlags
+        uint32_t stage_count; // number of pipeline_shader_stage entries that follow the dynamic states
+        uint32_t reserved_stage_count;
+        pipeline_tessellation_state tessellation;
+        uint32_t library_parts; // VkGraphicsPipelineLibraryFlagsEXT this call defines; all of them for a complete pipeline
         uint32_t width;
         uint32_t height;
-        uint32_t depth_test_enable;  // VkBool32 (0 => no depth-stencil state, as before)
-        uint32_t depth_write_enable; // VkBool32
-        uint32_t depth_compare_op;   // VkCompareOp (used when depth_test_enable != 0)
+        pipeline_depth_stencil_state depth_stencil;
         // Dynamic-rendering attachment formats (used when render_pass == 0). DXVK 2.x builds pipelines with
         // VK_KHR_dynamic_rendering (renderPass = VK_NULL_HANDLE + VkPipelineRenderingCreateInfo) instead of a
         // render-pass object, so the host rebuilds that info from these formats.
@@ -2009,11 +2136,6 @@ namespace sogen::gpu_bridge
         uint32_t primitive_restart_enable;
         uint32_t rasterization_stream;
         uint32_t rasterization_stream_flags;
-        // Per-stage specialization constants (DXVK bakes d3d9 render state into the shaders this way).
-        uint32_t vs_spec_entry_count;
-        uint32_t vs_spec_data_size;
-        uint32_t fs_spec_entry_count;
-        uint32_t fs_spec_data_size;
         // Per-color-attachment blend state (DXVK bakes D3D9 alpha blending statically). blend_attachment_count
         // entries are valid; the rest are zero. When blend_attachment_count == 0 the host disables blending.
         uint32_t blend_attachment_count;
@@ -2021,14 +2143,16 @@ namespace sogen::gpu_bridge
         uint32_t subpass;
         uint32_t reserved_subpass;
         std::array<pipeline_blend_attachment, max_color_attachments> blend_attachments{};
+        uint64_t flags;         // VkPipelineCreateFlags2
+        uint32_t library_count; // number of object_id pipeline libraries that trail the specialization data
+        uint32_t reserved_library_count;
         // vertex_input_binding bindings[binding_count];
         // vertex_input_attribute attributes[attribute_count];
         // vertex_input_divisor divisors[divisor_count];
         // uint32_t dynamic_states[dynamic_state_count]; // VkDynamicState values DXVK declared on the pipeline
-        // specialization_map_entry vs_spec_entries[vs_spec_entry_count];
-        // uint8_t vs_spec_data[vs_spec_data_size];
-        // specialization_map_entry fs_spec_entries[fs_spec_entry_count];
-        // uint8_t fs_spec_data[fs_spec_data_size];
+        // pipeline_shader_stage stages[stage_count];
+        // per stage, in order: specialization_map_entry spec_entries[spec_entry_count]; uint8_t spec_data[spec_data_size];
+        // object_id libraries[library_count];
     };
 
     struct create_compute_pipeline_request
@@ -2037,8 +2161,7 @@ namespace sogen::gpu_bridge
         object_id pipeline_cache; // null_object => VK_NULL_HANDLE
         object_id pipeline_layout;
         shader_stage_source shader;
-        uint32_t flags; // VkPipelineCreateFlags
-        uint32_t reserved;
+        uint64_t flags; // VkPipelineCreateFlags2
     };
 
     struct create_compute_pipeline_response
@@ -2370,13 +2493,24 @@ namespace sogen::gpu_bridge
         uint32_t binding_flags;    // VkDescriptorBindingFlags
     };
 
+    // VkMutableDescriptorTypeCreateInfoEXT trails the request's own array: one type count per list, then all lists'
+    // VkDescriptorTypes back to back.
+    struct mutable_descriptor_type_lists
+    {
+        uint32_t list_count;
+        uint32_t type_count;
+        // uint32_t type_counts[list_count];
+        // uint32_t types[type_count];
+    };
+
     // ioctl_create_descriptor_set_layout: in header immediately followed by `binding_count`
-    // descriptor_set_layout_binding entries; out = object_response
+    // descriptor_set_layout_binding entries and the mutable type lists; out = object_response
     struct create_descriptor_set_layout_request
     {
         object_id device;
         uint32_t binding_count;
         uint32_t flags; // VkDescriptorSetLayoutCreateFlags
+        mutable_descriptor_type_lists mutable_types;
         // descriptor_set_layout_binding bindings[binding_count];
     };
 
@@ -2385,6 +2519,7 @@ namespace sogen::gpu_bridge
         object_id device;
         uint32_t binding_count;
         uint32_t flags; // VkDescriptorSetLayoutCreateFlags
+        mutable_descriptor_type_lists mutable_types;
         // descriptor_set_layout_binding bindings[binding_count];
     };
 
@@ -2403,7 +2538,7 @@ namespace sogen::gpu_bridge
     };
 
     // ioctl_create_descriptor_pool: in header immediately followed by `pool_size_count`
-    // descriptor_pool_size entries; out = object_response
+    // descriptor_pool_size entries and the mutable type lists; out = object_response
     struct create_descriptor_pool_request
     {
         object_id device;
@@ -2411,6 +2546,7 @@ namespace sogen::gpu_bridge
         uint32_t pool_size_count;
         uint32_t flags; // VkDescriptorPoolCreateFlags
         uint32_t max_inline_uniform_block_bindings;
+        mutable_descriptor_type_lists mutable_types;
         // descriptor_pool_size pool_sizes[pool_size_count];
     };
 
@@ -2469,6 +2605,40 @@ namespace sogen::gpu_bridge
         uint32_t inline_uniform_data_size;
     };
 
+    // What follows a descriptor_batch_record in a coalesced descriptor batch.
+    enum class descriptor_batch_record_kind : uint32_t
+    {
+        update = 1,   // an update_descriptor_sets_request blob (header, writes, copies, inline-uniform data)
+        allocate = 2, // an allocate_descriptor_sets_deferred record with its set layouts and set ids
+    };
+
+    // Leads every record of a coalesced descriptor batch.
+    struct descriptor_batch_record
+    {
+        uint32_t kind; // descriptor_batch_record_kind
+        uint32_t reserved;
+    };
+
+    static_assert(sizeof(descriptor_batch_record) == 8);
+
+    // Ids a guest picks itself for objects the host creates later. The host's own ids count up from 1 and never reach
+    // this bit.
+    inline constexpr object_id guest_chosen_object_id = object_id{1} << 63;
+
+    // A vkAllocateDescriptorSets the shim answered itself: the pool cannot free single sets and had room by its maxSets,
+    // so the call succeeded with ids the shim chose (guest_chosen_object_id set). The host allocates the sets when it
+    // applies the batch, before any later command can use them, and keeps them under those ids. Followed by
+    // `set_count` object_id set layouts, then `set_count` object_id set ids.
+    struct allocate_descriptor_sets_deferred
+    {
+        object_id device;
+        object_id descriptor_pool;
+        uint32_t set_count;
+        uint32_t thread_id; // the guest thread that allocated
+        // object_id set_layouts[set_count];
+        // object_id sets[set_count];
+    };
+
     // Leads an allocate_descriptor_sets_with_updates request: the size of the update records that follow it.
     struct descriptor_updates_prefix
     {
@@ -2477,6 +2647,56 @@ namespace sogen::gpu_bridge
     };
 
     static_assert(sizeof(descriptor_updates_prefix) == 8);
+
+    // The command ring (create_command_ring): host memory the bridge maps into the guest, a header page and then data_size
+    // bytes of records. It carries the calls whose answer nobody waits for (update_descriptor_sets_batch, record_commands,
+    // reset_query_pool, reset_command_pool, reset_descriptor_pool, destroy_image_view, destroy_buffer_view), each with the
+    // input its IOCTL would take. The guest writes records and moves head; the host runs them in order without the kernel
+    // lock and moves tail, and every other call on the handle runs the ring to head before itself. head and tail are byte
+    // counters that wrap at 2^32; data_size is a power of two.
+    struct command_ring_header
+    {
+        uint32_t head; // written by the guest (release) once the records before it are complete
+        std::array<uint32_t, 15> reserved0;
+        uint32_t tail; // written by the host (release) once the records before it have run
+        std::array<uint32_t, 15> reserved1;
+        // The first failure the app is told of at its next vkQueueSubmit/vkQueueSubmit2: of a record whose call returns a
+        // result (record_commands, reset_command_pool, reset_descriptor_pool), or of the ring itself; 0 until then. The
+        // shim sets it back to 0 when it reports it, and the host sets it only while it is 0.
+        int32_t first_error;
+        uint32_t failed_records; // how many records failed, of any kind
+        std::array<uint32_t, 14> reserved2;
+    };
+
+    static_assert(sizeof(command_ring_header) == 192);
+
+    inline constexpr uint32_t command_ring_data_offset = 0x1000; // records start one page after the header
+    inline constexpr uint32_t command_ring_alignment = 16;       // every record starts on this boundary
+    inline constexpr uint32_t command_ring_wrap = 0;             // a record with this command fills the end of the data
+
+    // Leads every record; `size` payload bytes follow, and the record takes command_ring_record_bytes(size).
+    struct command_ring_record
+    {
+        uint32_t size;
+        uint32_t command;   // the command its IOCTL would carry, or command_ring_wrap
+        uint32_t thread_id; // the guest thread that wrote it
+        uint32_t sequence;  // the ring's records counted from 1
+    };
+
+    static_assert(sizeof(command_ring_record) == command_ring_alignment);
+
+    constexpr uint32_t command_ring_record_bytes(const uint32_t payload_size)
+    {
+        return (static_cast<uint32_t>(sizeof(command_ring_record)) + payload_size + command_ring_alignment - 1) &
+               ~(command_ring_alignment - 1);
+    }
+
+    struct create_command_ring_response
+    {
+        int32_t vk_result;
+        uint32_t data_size;     // record bytes after the header page
+        uint64_t guest_address; // the header page
+    };
 
     // ioctl_update_descriptor_sets: header, descriptor_write[write_count], descriptor_copy[copy_count], then inline data.
     struct update_descriptor_sets_request
@@ -2625,11 +2845,18 @@ namespace sogen::gpu_bridge
     static_assert(sizeof(queue_present_request) == 24, "wire layout drift");
     static_assert(sizeof(create_surface_request) == 16, "wire layout drift");
     static_assert(sizeof(create_swapchain_request) == 80, "wire layout drift");
-    static_assert(sizeof(cmd_pipeline_barrier_request) == 72, "wire layout drift");
+    static_assert(sizeof(barrier_masks) == 32, "wire layout drift");
+    static_assert(sizeof(buffer_memory_barrier) == 64, "wire layout drift");
+    static_assert(sizeof(image_memory_barrier) == 80, "wire layout drift");
+    static_assert(sizeof(dependency_info_header) == 16, "wire layout drift");
+    static_assert(sizeof(cmd_pipeline_barrier_request) == 24, "wire layout drift");
+    static_assert(sizeof(cmd_set_event_request) == 32, "wire layout drift");
+    static_assert(sizeof(cmd_reset_event_request) == 32, "wire layout drift");
+    static_assert(sizeof(cmd_wait_events_request) == 32, "wire layout drift");
     static_assert(sizeof(acquire_next_image_request) == 32, "wire layout drift");
     static_assert(sizeof(get_surface_support_request) == 24, "wire layout drift");
     static_assert(sizeof(surface_format) == 8, "wire layout drift");
-    static_assert(sizeof(create_buffer_view_request) == 40, "wire layout drift");
+    static_assert(sizeof(create_buffer_view_request) == 48, "wire layout drift");
     static_assert(sizeof(create_shader_module_request) == 16, "wire layout drift");
     static_assert(sizeof(vertex_input_divisor) == 8, "wire layout drift");
     static_assert(sizeof(shader_module_identifier_response) == 40, "wire layout drift");
@@ -2639,7 +2866,9 @@ namespace sogen::gpu_bridge
     static_assert(sizeof(get_pipeline_cache_data_response) == 16, "wire layout drift");
     static_assert(sizeof(merge_pipeline_caches_request) == 24, "wire layout drift");
     static_assert(sizeof(create_compute_pipeline_request) == 80, "wire layout drift");
-    static_assert(sizeof(create_graphics_pipeline_request) == 520, "wire layout drift");
+    static_assert(sizeof(pipeline_shader_stage) == 64, "wire layout drift");
+    static_assert(sizeof(pipeline_tessellation_state) == 24, "wire layout drift");
+    static_assert(sizeof(create_graphics_pipeline_request) == 536, "wire layout drift");
     static_assert(sizeof(buffer_copy_region) == 24, "wire layout drift");
     static_assert(sizeof(cmd_copy_buffer_request) == 32, "wire layout drift");
     static_assert(sizeof(create_query_pool_request) == 24, "wire layout drift");
@@ -2658,7 +2887,7 @@ namespace sogen::gpu_bridge
     static_assert(sizeof(cmd_write_timestamp2_request) == 32, "wire layout drift");
     static_assert(sizeof(cmd_write_timestamp_request) == 24, "wire layout drift");
     static_assert(sizeof(cmd_copy_query_pool_results_request) == 56, "wire layout drift");
-    static_assert(sizeof(create_descriptor_pool_request) == 24, "wire layout drift");
+    static_assert(sizeof(create_descriptor_pool_request) == 32, "wire layout drift");
     static_assert(sizeof(allocate_descriptor_sets_request) == 24, "wire layout drift");
     static_assert(sizeof(cmd_draw_indexed_indirect_request) == 32, "wire layout drift");
     static_assert(sizeof(cmd_draw_indexed_indirect_count_request) == 48, "wire layout drift");
@@ -2698,7 +2927,8 @@ namespace sogen::gpu_bridge
     static_assert(sizeof(cmd_set_dynamic_u32_request) == 16, "wire layout drift");
     static_assert(sizeof(cmd_set_sample_mask_request) == 24, "wire layout drift");
     static_assert(sizeof(descriptor_set_layout_binding) == 20, "wire layout drift");
-    static_assert(sizeof(get_descriptor_set_layout_support_request) == 16, "wire layout drift");
+    static_assert(sizeof(create_descriptor_set_layout_request) == 24, "wire layout drift");
+    static_assert(sizeof(get_descriptor_set_layout_support_request) == 24, "wire layout drift");
     static_assert(sizeof(descriptor_set_layout_support_response) == 12, "wire layout drift");
     static_assert(sizeof(cmd_bind_descriptor_sets_request) == 32, "wire layout drift");
     static_assert(sizeof(cmd_push_descriptor_set_request) == 32, "wire layout drift");

@@ -3,11 +3,12 @@
 
 #include <linux_emulator.hpp>
 #include <utils/function.hpp>
+#include <shared_commands.hpp>
 
 namespace sogen
 {
 
-    class linux_x64_gdb_stub_handler : public x64_gdb_stub_handler
+    class linux_x64_gdb_stub_handler : public x64_gdb_stub_handler, public command_interface
     {
       public:
         linux_x64_gdb_stub_handler(linux_emulator& linux_emu, utils::optional_function<bool()> should_stop = {})
@@ -143,9 +144,33 @@ namespace sogen
             return this->linux_emu_->mod_manager.get_executable_path().string();
         }
 
+        gdb_stub::remote_commands_registration add_remote_commands(gdb_stub::command_parser& parser) override
+        {
+            gdb_stub::debugging_handler& handler = *this;
+            command_interface& commands = *this;
+            commands_ = std::make_unique<shared_commands>(handler, commands, parser);
+            return {this, [](void* p) { //
+                        static_cast<linux_x64_gdb_stub_handler*>(p)->commands_.reset();
+                    }};
+        }
+
+        std::vector<std::byte> create_snapshot() const override
+        {
+            utils::buffer_serializer buffer{};
+            this->linux_emu_->serialize(buffer, false);
+            return buffer.get_buffer();
+        }
+
+        void restore_snapshot(std::span<const std::byte> snapshot) override
+        {
+            utils::buffer_deserializer buffer{snapshot};
+            this->linux_emu_->deserialize(buffer, false);
+        }
+
       private:
         linux_emulator* linux_emu_{};
         utils::optional_function<bool()> should_stop_{};
+        std::unique_ptr<shared_commands> commands_{};
     };
 
 } // namespace sogen

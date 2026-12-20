@@ -59,6 +59,13 @@ namespace sogen
         uint8_t constant_alpha{255};
     };
 
+    struct ui_present_request
+    {
+        ui_surface_desc surface{};
+        std::optional<bool> vsync{};
+        std::function<void()> completion{};
+    };
+
     struct ui_extent
     {
         uint32_t width{};
@@ -154,8 +161,17 @@ namespace sogen
         {
         }
 
-        virtual void present_surface(const hwnd /*window*/, const ui_surface_desc& /*surface*/)
+        void present_surface(const hwnd window, const ui_surface_desc& surface)
         {
+            this->present_surface(window, ui_present_request{.surface = surface});
+        }
+
+        virtual void present_surface(const hwnd /*window*/, const ui_present_request& request)
+        {
+            if (request.completion)
+            {
+                request.completion();
+            }
         }
 
         // These two wait for the UI thread, which takes the emulator's kernel lock to deliver input. Callers must not
@@ -205,7 +221,8 @@ namespace sogen
 
         // Confine the host cursor to a guest ClipCursor rectangle (emulated screen coordinates), or release it.
         // With relative set, the host reports raw motion instead, which a hidden cursor needs: mouse-look keeps
-        // receiving deltas at the edge of the clip rectangle, as raw input does on Windows.
+        // receiving deltas at the edge of the clip rectangle, as raw input does on Windows. Relative without a
+        // rectangle captures the cursor in the window.
         virtual void set_cursor_clip(const hwnd /*window*/, const std::optional<ui_rect>& /*screen_rect*/, const bool /*relative*/)
         {
         }

@@ -259,6 +259,10 @@ namespace sogen
         bool has_device(uint64_t device) const;
         bool has_swapchains() const;
         uint64_t host_import_alignment(uint64_t device) const;
+        // Whether imported host memory can back this image or buffer: the device imports host allocations for its
+        // parameters, so binding imported memory re-creates it for that.
+        bool image_takes_host_import(uint64_t device, uint64_t image) const;
+        bool buffer_takes_host_import(uint64_t device, uint64_t buffer) const;
         bool is_host_visible_memory_type(uint64_t device, uint32_t memory_type_index) const;
         int32_t import_host_memory(uint64_t device, uint64_t size, uint32_t memory_type_index, uint32_t flags, uint32_t device_mask,
                                    void* host_pointer, uint64_t& out_memory);
@@ -345,10 +349,50 @@ namespace sogen
                                                      uint64_t& out_alignment, uint32_t& out_memory_type_bits);
         int32_t bind_image_memory(uint64_t device, uint64_t image, uint64_t memory, uint64_t offset);
 
-        // Records a single image memory barrier into the (recording) command buffer.
-        int32_t cmd_pipeline_barrier(uint64_t command_buffer, uint64_t image, uint32_t src_stage_mask, uint32_t dst_stage_mask,
-                                     uint32_t src_access_mask, uint32_t dst_access_mask, uint32_t old_layout, uint32_t new_layout,
-                                     uint32_t src_queue_family_index, uint32_t dst_queue_family_index, const subresource_range& range);
+        struct barrier_masks
+        {
+            uint64_t src_stage_mask;
+            uint64_t src_access_mask;
+            uint64_t dst_stage_mask;
+            uint64_t dst_access_mask;
+        };
+
+        struct buffer_barrier
+        {
+            barrier_masks masks;
+            uint32_t src_queue_family_index;
+            uint32_t dst_queue_family_index;
+            uint64_t buffer;
+            uint64_t offset;
+            uint64_t size;
+        };
+
+        struct image_barrier
+        {
+            barrier_masks masks;
+            uint32_t old_layout;
+            uint32_t new_layout;
+            uint32_t src_queue_family_index;
+            uint32_t dst_queue_family_index;
+            uint64_t image;
+            subresource_range range;
+        };
+
+        struct dependency_info
+        {
+            uint32_t flags;
+            std::span<const barrier_masks> memory_barriers;
+            std::span<const buffer_barrier> buffer_barriers;
+            std::span<const image_barrier> image_barriers;
+        };
+
+        int32_t cmd_pipeline_barrier(uint64_t command_buffer, const dependency_info& dependency);
+        // A legacy vkCmdSetEvent has only a stage mask and no dependency.
+        int32_t cmd_set_event(uint64_t command_buffer, uint64_t event, const dependency_info* dependency, uint64_t legacy_stage_mask);
+        int32_t cmd_reset_event(uint64_t command_buffer, uint64_t event, uint64_t stage_mask, bool legacy);
+        // A legacy vkCmdWaitEvents has one dependency for all events, whose barriers use the given stage masks.
+        int32_t cmd_wait_events(uint64_t command_buffer, std::span<const uint64_t> events, std::span<const dependency_info> dependencies,
+                                bool legacy, uint64_t legacy_src_stage_mask, uint64_t legacy_dst_stage_mask);
         // Records vkCmdClearColorImage with an RGBA float clear color.
         int32_t cmd_clear_color_image(uint64_t command_buffer, uint64_t image, uint32_t image_layout, float r, float g, float b, float a,
                                       const subresource_range& range);
@@ -505,7 +549,8 @@ namespace sogen
                                   uint32_t base_mip_level, uint32_t level_count, uint32_t base_array_layer, uint32_t layer_count,
                                   uint32_t swizzle_r, uint32_t swizzle_g, uint32_t swizzle_b, uint32_t swizzle_a, uint64_t& out_view);
         void destroy_image_view(uint64_t device, uint64_t image_view);
-        int32_t create_buffer_view(uint64_t device, uint64_t buffer, uint32_t format, uint64_t offset, uint64_t range, uint64_t& out_view);
+        int32_t create_buffer_view(uint64_t device, uint64_t buffer, uint32_t format, uint64_t offset, uint64_t range, uint64_t usage,
+                                   uint64_t& out_view);
         void destroy_buffer_view(uint64_t device, uint64_t buffer_view);
         int32_t cmd_copy_buffer(uint64_t command_buffer, uint64_t src_buffer, uint64_t dst_buffer, std::span<const buffer_copy> regions);
         int32_t create_query_pool(uint64_t device, uint32_t query_type, uint32_t query_count, uint32_t pipeline_statistics,
@@ -634,6 +679,9 @@ namespace sogen
             uint32_t binding_flags;
         };
 
+        // The VkDescriptorTypes of one VkMutableDescriptorTypeListEXT.
+        using mutable_descriptor_type_list = std::vector<uint32_t>;
+
         // VkDescriptorPoolSize as plain integers.
         struct descriptor_pool_size
         {
@@ -670,12 +718,14 @@ namespace sogen
         };
 
         int32_t create_descriptor_set_layout(uint64_t device, uint32_t flags, std::span<const descriptor_binding> bindings,
-                                             uint64_t& out_layout);
+                                             std::span<const mutable_descriptor_type_list> mutable_types, uint64_t& out_layout);
         int32_t get_descriptor_set_layout_support(uint64_t device, uint32_t flags, std::span<const descriptor_binding> bindings,
-                                                  uint32_t& supported, uint32_t& max_variable_descriptor_count);
+                                                  std::span<const mutable_descriptor_type_list> mutable_types, uint32_t& supported,
+                                                  uint32_t& max_variable_descriptor_count);
         void destroy_descriptor_set_layout(uint64_t device, uint64_t layout);
         int32_t create_descriptor_pool(uint64_t device, uint32_t max_sets, uint32_t flags, uint32_t max_inline_uniform_block_bindings,
-                                       std::span<const descriptor_pool_size> sizes, uint64_t& out_pool);
+                                       std::span<const descriptor_pool_size> sizes,
+                                       std::span<const mutable_descriptor_type_list> mutable_types, uint64_t& out_pool);
         int32_t reset_descriptor_pool(uint64_t device, uint64_t pool, uint32_t flags);
         void destroy_descriptor_pool(uint64_t device, uint64_t pool);
         // Allocates one set per layout id; writes the allocated set ids into out_sets, out_count gets the
@@ -683,12 +733,17 @@ namespace sogen
         int32_t allocate_descriptor_sets(uint64_t device, uint64_t pool, std::span<const uint64_t> set_layouts,
                                          std::span<const uint32_t> variable_descriptor_counts, std::span<uint64_t> out_sets,
                                          uint32_t& out_count);
+        // Allocates one set per layout id and keeps them under `ids`, which the guest already handed out: if the host
+        // pool refuses although the guest's own count allowed the sets, they come from extra host pools made like it,
+        // which are reset and destroyed with it.
+        int32_t allocate_descriptor_sets_as(uint64_t device, uint64_t pool, std::span<const uint64_t> set_layouts,
+                                            std::span<const uint32_t> variable_descriptor_counts, std::span<const uint64_t> ids);
         int32_t free_descriptor_sets(uint64_t device, uint64_t pool, std::span<const uint64_t> sets);
         int32_t update_descriptor_sets(uint64_t device, std::span<const descriptor_write> writes, std::span<const descriptor_copy> copies);
 
         // Optionally one push-constant range from offset 0 (push_constant_size == 0 means none), plus a
         // list of descriptor-set layouts (empty for none).
-        int32_t create_pipeline_layout(uint64_t device, uint32_t push_constant_stages, uint32_t push_constant_size,
+        int32_t create_pipeline_layout(uint64_t device, uint32_t flags, uint32_t push_constant_stages, uint32_t push_constant_size,
                                        std::span<const uint64_t> set_layouts, uint64_t& out_layout);
         void destroy_pipeline_layout(uint64_t device, uint64_t pipeline_layout);
 
@@ -716,11 +771,30 @@ namespace sogen
         };
 
         // Optional depth-stencil state for a pipeline (test_enable == 0 => none, as before).
-        struct depth_state
+        struct stencil_op_state
         {
-            uint32_t test_enable;
-            uint32_t write_enable;
+            uint32_t fail_op;
+            uint32_t pass_op;
+            uint32_t depth_fail_op;
             uint32_t compare_op;
+            uint32_t compare_mask;
+            uint32_t write_mask;
+            uint32_t reference;
+        };
+
+        struct depth_stencil_state
+        {
+            bool present;
+            uint32_t flags;
+            uint32_t depth_test_enable;
+            uint32_t depth_write_enable;
+            uint32_t depth_compare_op;
+            uint32_t depth_bounds_test_enable;
+            uint32_t stencil_test_enable;
+            stencil_op_state front;
+            stencil_op_state back;
+            float min_depth_bounds;
+            float max_depth_bounds;
         };
 
         struct spec_entry
@@ -759,6 +833,22 @@ namespace sogen
             std::span<const uint8_t> identifier;
         };
 
+        struct pipeline_stage
+        {
+            uint32_t stage; // VkShaderStageFlagBits
+            shader_stage_source source;
+            specialization spec;
+        };
+
+        struct tessellation_state
+        {
+            bool present;
+            uint32_t flags;
+            uint32_t patch_control_points;
+            bool domain_origin_present;
+            uint32_t domain_origin;
+        };
+
         int32_t create_pipeline_cache(uint64_t device, uint32_t flags, std::span<const uint8_t> initial_data, uint64_t& out_pipeline_cache);
         void destroy_pipeline_cache(uint64_t device, uint64_t pipeline_cache);
         int32_t get_pipeline_cache_data(uint64_t device, uint64_t pipeline_cache, void* out, size_t out_size, bool has_data,
@@ -769,19 +859,43 @@ namespace sogen
         // depth test. Empty vertex input (no bindings/attributes) leaves vertices to be baked into the shader.
         // When render_pass == 0 the pipeline is built for dynamic rendering (VK_KHR_dynamic_rendering) using
         // color_formats/depth_format/stencil_format, with viewport and scissor as dynamic state.
-        int32_t create_graphics_pipeline(uint64_t device, uint64_t pipeline_cache, uint64_t render_pass, uint32_t subpass,
-                                         uint64_t pipeline_layout, const shader_stage_source& vertex_shader,
-                                         const shader_stage_source& fragment_shader, uint32_t flags, uint32_t width, uint32_t height,
-                                         std::span<const vertex_binding> bindings, std::span<const vertex_attribute> attributes,
-                                         std::span<const vertex_divisor> divisors, const depth_state& depth,
-                                         std::span<const uint32_t> color_formats, uint32_t depth_format, uint32_t stencil_format,
-                                         uint32_t rasterization_samples, uint32_t primitive_topology, uint32_t primitive_restart_enable,
-                                         uint32_t rasterization_stream, uint32_t rasterization_stream_flags,
-                                         std::span<const uint32_t> dynamic_states, const specialization& vs_spec,
-                                         const specialization& fs_spec, std::span<const color_blend_attachment> blend_attachments,
+        struct graphics_pipeline_desc
+        {
+            uint64_t device{};
+            uint64_t pipeline_cache{};
+            uint64_t render_pass{};
+            uint32_t subpass{};
+            uint64_t pipeline_layout{};
+            std::span<const pipeline_stage> stages{};
+            tessellation_state tessellation{};
+            uint64_t flags{};         // VkPipelineCreateFlags2
+            uint32_t library_parts{}; // VkGraphicsPipelineLibraryFlagsEXT this pipeline defines
+            std::span<const uint64_t> libraries{};
+            uint32_t width{};
+            uint32_t height{};
+            std::span<const vertex_binding> bindings{};
+            std::span<const vertex_attribute> attributes{};
+            std::span<const vertex_divisor> divisors{};
+            depth_stencil_state depth_stencil{};
+            std::span<const uint32_t> color_formats{};
+            uint32_t depth_format{};
+            uint32_t stencil_format{};
+            uint32_t rasterization_samples{};
+            uint32_t primitive_topology{};
+            uint32_t primitive_restart_enable{};
+            uint32_t rasterization_stream{};
+            uint32_t rasterization_stream_flags{};
+            std::span<const uint32_t> dynamic_states{};
+            std::span<const color_blend_attachment> blend_attachments{};
+        };
+
+        // The driver compiles the pipeline through run_unlocked, which may run it without the caller's locks: it touches no
+        // other vulkan_host state, and the device is kept alive until it returns.
+        int32_t create_graphics_pipeline(const graphics_pipeline_desc& desc,
+                                         const std::function<int32_t(const std::function<int32_t()>&)>& run_unlocked,
                                          uint64_t& out_pipeline);
         int32_t create_compute_pipeline(uint64_t device, uint64_t pipeline_cache, uint64_t pipeline_layout,
-                                        const shader_stage_source& shader, uint32_t flags, uint64_t& out_pipeline);
+                                        const shader_stage_source& shader, uint64_t flags, uint64_t& out_pipeline);
         void destroy_pipeline(uint64_t device, uint64_t pipeline);
 
         struct render_area

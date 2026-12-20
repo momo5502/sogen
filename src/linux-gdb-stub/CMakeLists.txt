@@ -11,6 +11,7 @@ sogen_assign_source_group(${SRC_FILES})
 
 target_link_libraries(linux-gdb-stub PUBLIC
   gdb-stub
+  platform-shared
   linux-emulator
 )
 

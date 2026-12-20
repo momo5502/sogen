@@ -1,11 +1,7 @@
-#include "emulation_test_utils.hpp"
-#include <devices/named_pipe.hpp>
-#include <emulator_utils.hpp>
+#include "std_include.hpp"
+
 #include <io_completion_wait.hpp>
 #include <inherited_pipes.hpp>
-#include <syscall_utils.hpp>
-#include <chrono>
-#include <gtest/gtest.h>
 
 namespace sogen::syscalls
 {
@@ -36,6 +32,9 @@ namespace sogen::syscalls
                                emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, ULONG share_access,
                                ULONG open_options);
+    NTSTATUS handle_NtQueryInformationFile(const syscall_context& c, handle file_handle,
+                                           emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
+                                           uint64_t file_information, uint32_t length, uint32_t info_class);
 }
 
 namespace sogen::test
@@ -267,18 +266,18 @@ namespace sogen::test
                                       ->set_completion_association(this->emu->process, this->emu->vcpu(0).active_thread, completion, 42));
         auto context = this->request(this->reader, 0);
         context.io_control_code = FSCTL_PIPE_LISTEN;
-        context.event = event_handle;
+        context.event = this->emu->process.events.reference_of(event_handle).value_or(object_reference{});
         context.apc_context = 123;
         EXPECT_EQ(STATUS_PENDING, this->emu->process.devices.get(this->reader)->execute_ioctl(*this->emu, context));
         server.work(*this->emu);
         EXPECT_EQ(STATUS_PENDING, context.io_status_block.read().Status);
-        EXPECT_FALSE(this->emu->process.events.get(event_handle)->signaled);
+        EXPECT_FALSE(this->emu->process.events.get(event_handle)->is_signaled());
         io_completion_message message{};
         EXPECT_FALSE(io_completion_wait::dequeue_io_completion_message(*this->emu, completion, message));
         auto client = std::move(server.unopened_peer);
         server.work(*this->emu);
         EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
-        EXPECT_TRUE(this->emu->process.events.get(event_handle)->signaled);
+        EXPECT_TRUE(this->emu->process.events.get(event_handle)->is_signaled());
         ASSERT_TRUE(io_completion_wait::dequeue_io_completion_message(*this->emu, completion, message));
         EXPECT_EQ(42u, message.key_context);
         EXPECT_EQ(123u, message.apc_context);
@@ -294,11 +293,11 @@ namespace sogen::test
         auto context = this->request(this->reader, 0);
         context.io_control_code = FSCTL_PIPE_LISTEN;
         const auto event_handle = this->emu->process.events.store(event{});
-        context.event = event_handle;
+        context.event = this->emu->process.events.reference_of(event_handle).value_or(object_reference{});
         ASSERT_EQ(STATUS_PENDING, server.io_control(*this->emu, context));
         EXPECT_TRUE(server.cancel_io(*this->emu, context.io_status_block.value()));
         EXPECT_EQ(STATUS_CANCELLED, context.io_status_block.read().Status);
-        EXPECT_TRUE(this->emu->process.events.get(event_handle)->signaled);
+        EXPECT_TRUE(this->emu->process.events.get(event_handle)->is_signaled());
         server.work(*this->emu);
         EXPECT_EQ(STATUS_CANCELLED, context.io_status_block.read().Status);
     }
@@ -334,6 +333,69 @@ namespace sogen::test
         EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
     }
 
+    TEST_F(NamedPipeTest, SchedulerPassCompletesPendingListen)
+    {
+        auto& server = this->pipe(this->reader);
+        server.unopened_peer = this->pipe(this->writer).endpoint;
+        auto context = this->request(this->reader, 0);
+        context.io_control_code = FSCTL_PIPE_LISTEN;
+        ASSERT_EQ(STATUS_PENDING, server.io_control(*this->emu, context));
+        auto client = std::move(server.unopened_peer);
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
+    }
+
+    TEST_F(NamedPipeTest, SchedulerPassCompletesPendingListenAfterRestore)
+    {
+        this->pipe(this->reader).unopened_peer = this->pipe(this->writer).endpoint;
+        auto context = this->request(this->reader, 0);
+        context.io_control_code = FSCTL_PIPE_LISTEN;
+        ASSERT_EQ(STATUS_PENDING, this->pipe(this->reader).io_control(*this->emu, context));
+        utils::buffer_serializer snapshot;
+        this->emu->process.devices.get(this->reader)->serialize(snapshot);
+        utils::buffer_deserializer input{snapshot};
+        input.register_factory<guest_machine_wrapper>([&] { return guest_machine_wrapper{this->emu->emu()}; });
+        input.register_factory<windows_emulator_wrapper>([&] { return windows_emulator_wrapper{*this->emu}; });
+        this->emu->process.devices.get(this->reader)->deserialize(input);
+        auto client = std::move(this->pipe(this->reader).unopened_peer);
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
+    }
+
+    TEST_F(NamedPipeTest, SchedulerPassCompletesPendingListenOfAPipeOpenedAfterAPass)
+    {
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        auto endpoints = utils::host_pipe::create_pair(false, 4096);
+        const auto server_handle = this->store_pipe(std::move(endpoints.first), FILE_READ_DATA);
+        auto& server = this->pipe(server_handle);
+        server.unopened_peer = std::move(endpoints.second);
+        auto context = this->request(server_handle, 0);
+        context.io_control_code = FSCTL_PIPE_LISTEN;
+        ASSERT_EQ(STATUS_PENDING, server.io_control(*this->emu, context));
+        auto client = std::move(server.unopened_peer);
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
+    }
+
+    TEST_F(NamedPipeTest, SchedulerPassCompletesPendingListenOfAPipeOpenedBeforeAnotherIsClosed)
+    {
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        const auto devices = this->emu->process.devices.size();
+        // Stored before the other pipe closes, so that it can't take the closed one's place at the same address.
+        auto endpoints = utils::host_pipe::create_pair(false, 4096);
+        const auto server_handle = this->store_pipe(std::move(endpoints.first), FILE_READ_DATA);
+        EXPECT_EQ(STATUS_SUCCESS, this->close(this->writer));
+        ASSERT_EQ(devices, this->emu->process.devices.size());
+        auto& server = this->pipe(server_handle);
+        server.unopened_peer = std::move(endpoints.second);
+        auto context = this->request(server_handle, 0);
+        context.io_control_code = FSCTL_PIPE_LISTEN;
+        ASSERT_EQ(STATUS_PENDING, server.io_control(*this->emu, context));
+        auto client = std::move(server.unopened_peer);
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
+    }
+
     TEST_F(NamedPipeTest, PendingReadCompletesWithEventAndCompletionPort)
     {
         const auto completion = this->emu->process.io_completions.store(io_completion{});
@@ -342,15 +404,15 @@ namespace sogen::test
                       ->set_completion_association(this->emu->process, this->emu->vcpu(0).active_thread, completion, 0x1234),
                   STATUS_SUCCESS);
         auto context = this->request(this->reader, 128);
-        context.event = event;
+        context.event = this->emu->process.events.reference_of(event).value_or(object_reference{});
         context.apc_context = 0x5678;
         ASSERT_EQ(this->pipe(this->reader).start_io(*this->emu, context, true), STATUS_PENDING);
-        EXPECT_FALSE(this->emu->process.events.get(event)->signaled);
+        EXPECT_FALSE(this->emu->process.events.get(event)->is_signaled());
         ASSERT_EQ(this->write("hello pipe"), STATUS_SUCCESS);
         this->pipe(this->reader).work(*this->emu);
         EXPECT_EQ(context.io_status_block.read().Status, STATUS_SUCCESS);
         EXPECT_EQ(context.io_status_block.read().Information, 10u);
-        EXPECT_TRUE(this->emu->process.events.get(event)->signaled);
+        EXPECT_TRUE(this->emu->process.events.get(event)->is_signaled());
         EXPECT_EQ(this->read_output(10), "hello pipe");
         io_completion_message message{};
         ASSERT_TRUE(io_completion_wait::dequeue_io_completion_message(*this->emu, completion, message));
@@ -372,12 +434,12 @@ namespace sogen::test
         ASSERT_EQ(this->write("hello pipe"), STATUS_SUCCESS);
 
         auto context = this->request(this->reader, 16);
-        context.event = event;
-        context.event.bits |= 1;
+        context.event = this->emu->process.events.reference_of(event).value_or(object_reference{});
+        context.event_low_bit = true;
         context.apc_context = 0x5678;
         ASSERT_EQ(this->pipe(this->reader).start_io(*this->emu, context, true), STATUS_SUCCESS);
 
-        EXPECT_TRUE(this->emu->process.events.get(event)->signaled);
+        EXPECT_TRUE(this->emu->process.events.get(event)->is_signaled());
 
         io_completion_message message{};
         EXPECT_FALSE(io_completion_wait::dequeue_io_completion_message(*this->emu, completion, message));
@@ -486,11 +548,11 @@ namespace sogen::test
     {
         const auto event = this->emu->process.events.store(sogen::event{});
         auto context = this->request(this->reader, 16);
-        context.event = event;
+        context.event = this->emu->process.events.reference_of(event).value_or(object_reference{});
         ASSERT_EQ(this->pipe(this->reader).start_io(*this->emu, context, true), STATUS_PENDING);
         ASSERT_TRUE(this->pipe(this->reader).cancel_io(*this->emu, context.io_status_block.value()));
         EXPECT_EQ(context.io_status_block.read().Status, STATUS_CANCELLED);
-        EXPECT_TRUE(this->emu->process.events.get(event)->signaled);
+        EXPECT_TRUE(this->emu->process.events.get(event)->is_signaled());
     }
 
     TEST_F(NamedPipeTest, SynchronousReadParksOnlyItsIssuingGuestThread)
@@ -543,6 +605,30 @@ namespace sogen::test
         }
     }
 
+    TEST_F(NamedPipeTest, FileNameInformationReturnsTheNameRelativeToNpfs)
+    {
+        this->pipe(this->reader).name = u"\\Device\\NamedPipe\\msys-1234-pty0-from-master";
+        constexpr std::u16string_view expected = u"\\msys-1234-pty0-from-master";
+        constexpr auto name_offset = offsetof(FILE_NAME_INFORMATION, FileName);
+        const syscall_context syscall{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> iosb{this->emu->memory, this->storage};
+        const auto output = this->storage + 0x100;
+
+        for (const size_t chars_to_copy : {size_t{8}, expected.size()})
+        {
+            const auto length = static_cast<ULONG>(name_offset + chars_to_copy * sizeof(char16_t));
+            const auto status = chars_to_copy == expected.size() ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+            ASSERT_EQ(status, syscalls::handle_NtQueryInformationFile(syscall, this->reader, iosb, output, length, FileNameInformation));
+            EXPECT_EQ(status, iosb.read().Status);
+            EXPECT_EQ(length, iosb.read().Information);
+            EXPECT_EQ(expected.size() * sizeof(char16_t), this->emu->memory.read_memory<ULONG>(output));
+            std::array<char16_t, expected.size()> name{};
+            this->emu->memory.read_memory(output + name_offset, name.data(), length - name_offset);
+            EXPECT_EQ(expected.substr(0, chars_to_copy), std::u16string_view(name.data(), chars_to_copy));
+        }
+    }
+
     TEST_F(NamedPipeTest, DuplicateSharesSignalingAndCompletionAssociation)
     {
         const auto duplicate = this->duplicate(this->reader);
@@ -555,7 +641,7 @@ namespace sogen::test
         original->set_completion_notification_flags(1);
         auto context = this->request(duplicate, 16);
         context.apc_context = 0x5678;
-        EXPECT_EQ(context.completion_port, completion);
+        EXPECT_EQ(context.completion_port, this->emu->process.io_completions.reference_of(completion).value_or(object_reference{}));
         EXPECT_EQ(context.completion_key, 42u);
         EXPECT_EQ(context.completion_notification_flags, 1u);
         ASSERT_EQ(this->pipe(duplicate).start_io(*this->emu, context, true), STATUS_PENDING);
@@ -582,11 +668,11 @@ namespace sogen::test
         EXPECT_EQ(copy->granted_access, FILE_WRITE_DATA);
         EXPECT_FALSE(original->inherit);
         EXPECT_TRUE(copy->inherit);
-        copy->protect_from_close = true;
+        this->emu->process.devices.set_attributes(duplicate, {.inherit = true, .protect_from_close = true});
         EXPECT_EQ(this->close(duplicate), STATUS_HANDLE_NOT_CLOSABLE);
         EXPECT_EQ(this->pipe(duplicate).start_io(*this->emu, this->request(duplicate, 1), true), STATUS_ACCESS_DENIED);
         EXPECT_EQ(this->close(this->reader), STATUS_SUCCESS);
-        copy->protect_from_close = false;
+        this->emu->process.devices.set_attributes(duplicate, {.inherit = true, .protect_from_close = false});
         EXPECT_EQ(this->close(duplicate), STATUS_SUCCESS);
     }
 
@@ -626,7 +712,7 @@ namespace sogen::test
     {
         ASSERT_EQ(this->write("untouched"), STATUS_SUCCESS);
         auto context = this->request(this->reader, 16);
-        context.event = make_handle(0x7fffffff, handle_types::event, false);
+        context.event = object_reference{.type = handle_types::event, .index = 0x7fffffff};
         EXPECT_EQ(this->pipe(this->reader).start_io(*this->emu, context, true), STATUS_INVALID_HANDLE);
         EXPECT_TRUE(this->pipe(this->reader).signaled);
         context = this->request(this->reader, 16);
@@ -639,11 +725,14 @@ namespace sogen::test
         for (const uint32_t size : {1u, 8192u})
         {
             auto context = this->request(this->writer, size);
-            context.event = this->emu->process.events.store(sogen::event{});
-            context.completion_port = make_handle(0x7fffffff, handle_types::io_completion, false);
-            const auto references = this->emu->process.events.get(context.event)->ref_count;
+            {
+                const auto event_handle = this->emu->process.events.store(sogen::event{});
+                context.event = this->emu->process.events.reference_of(event_handle).value_or(object_reference{});
+            }
+            context.completion_port = object_reference{.type = handle_types::io_completion, .index = 0x7fffffff};
+            const auto references = this->emu->process.get_object_as<sogen::event>(context.event)->ref_count;
             EXPECT_EQ(this->pipe(this->writer).start_io(*this->emu, context, false), STATUS_INVALID_HANDLE);
-            EXPECT_EQ(this->emu->process.events.get(context.event)->ref_count, references);
+            EXPECT_EQ(this->emu->process.get_object_as<sogen::event>(context.event)->ref_count, references);
             EXPECT_TRUE(this->pipe(this->writer).signaled);
             std::string data;
             uint32_t available{};
@@ -742,7 +831,7 @@ namespace sogen::test
     {
         const auto event = this->emu->process.events.store(sogen::event{});
         auto pending = this->request(this->reader, 4);
-        pending.event = event;
+        pending.event = this->emu->process.events.reference_of(event).value_or(object_reference{});
         ASSERT_EQ(this->pipe(this->reader).start_io(*this->emu, pending, true), STATUS_PENDING);
         utils::buffer_serializer snapshot;
         this->emu->process.devices.get(this->reader)->serialize(snapshot);
@@ -757,14 +846,14 @@ namespace sogen::test
         this->pipe(this->reader).work(*this->emu);
         EXPECT_EQ(pending.io_status_block.read().Status, STATUS_SUCCESS);
         EXPECT_EQ(this->read_output(2), "ok");
-        EXPECT_TRUE(this->emu->process.events.get(event)->signaled);
+        EXPECT_TRUE(this->emu->process.events.get(event)->is_signaled());
         EXPECT_EQ(this->emu->process.events.get(event)->ref_count, 1u);
     }
 
     TEST_F(NamedPipeTest, StdioDoesNotBypassDisabledInheritance)
     {
-        this->emu->process.devices.get(this->reader)->inherit = true;
-        this->emu->process.devices.get(this->writer)->inherit = true;
+        this->emu->process.devices.set_attributes(this->reader, {.inherit = true});
+        this->emu->process.devices.set_attributes(this->writer, {.inherit = true});
         this->create_child(0);
         EXPECT_TRUE(this->manager.request->inherited_pipes.empty());
         EXPECT_EQ(this->manager.request->standard_input, 0u);
@@ -774,7 +863,7 @@ namespace sogen::test
 
     TEST_F(InheritedPipeTest, GeneralInheritanceSelectsOnlyInheritableHandles)
     {
-        this->emu->process.devices.get(this->writer)->inherit = true;
+        this->emu->process.devices.set_attributes(this->writer, {.inherit = true});
         this->create_child(4);
         ASSERT_EQ(this->manager.request->inherited_pipes.size(), 1u);
         EXPECT_EQ(this->manager.request->inherited_pipes.front().guest_handle, this->writer.bits);
@@ -785,8 +874,8 @@ namespace sogen::test
 
     TEST_F(InheritedPipeTest, ExplicitHandleListExcludesOtherStdio)
     {
-        this->emu->process.devices.get(this->reader)->inherit = true;
-        this->emu->process.devices.get(this->writer)->inherit = true;
+        this->emu->process.devices.set_attributes(this->reader, {.inherit = true});
+        this->emu->process.devices.set_attributes(this->writer, {.inherit = true});
         this->create_child(4, std::vector{this->reader});
         ASSERT_EQ(this->manager.request->inherited_pipes.size(), 1u);
         EXPECT_EQ(this->manager.request->inherited_pipes.front().guest_handle, this->reader.bits);
@@ -797,7 +886,7 @@ namespace sogen::test
 
     TEST_F(NamedPipeTest, ExplicitHandleListCannotEnableInheritance)
     {
-        this->emu->process.devices.get(this->reader)->inherit = true;
+        this->emu->process.devices.set_attributes(this->reader, {.inherit = true});
         this->create_child(0, std::vector{this->reader});
         EXPECT_TRUE(this->manager.request->inherited_pipes.empty());
         EXPECT_EQ(this->manager.request->standard_input, 0u);
@@ -805,7 +894,7 @@ namespace sogen::test
 
     TEST_F(NamedPipeTest, EmptyExplicitHandleListDoesNotInheritStdio)
     {
-        this->emu->process.devices.get(this->writer)->inherit = true;
+        this->emu->process.devices.set_attributes(this->writer, {.inherit = true});
         this->create_child(4, std::vector<handle>{});
         EXPECT_TRUE(this->manager.request->inherited_pipes.empty());
         EXPECT_EQ(this->manager.request->standard_output, 0u);
@@ -815,7 +904,7 @@ namespace sogen::test
     {
         this->pipe(this->reader).pipe_type = 1;
         this->pipe(this->reader).read_mode = 1;
-        this->emu->process.devices.get(this->reader)->inherit = true;
+        this->emu->process.devices.set_attributes(this->reader, {.inherit = true});
         EXPECT_EQ(this->pipe(this->reader).start_io(*this->emu, this->request(this->reader, 16), true), STATUS_NOT_SUPPORTED);
         this->create_child(4, {}, false);
     }
@@ -849,8 +938,8 @@ namespace sogen::test
     TEST_F(NamedPipeTest, WrongObjectTypeCannotBeUsedAsCompletionEvent)
     {
         auto context = this->request(this->writer, 1);
-        context.event = this->reader;
-        EXPECT_EQ(this->pipe(this->writer).start_io(*this->emu, context, false), STATUS_INVALID_HANDLE);
+        context.event = this->emu->process.reference_of(this->reader);
+        EXPECT_EQ(this->pipe(this->writer).start_io(*this->emu, context, false), STATUS_OBJECT_TYPE_MISMATCH);
         EXPECT_TRUE(this->pipe(this->writer).signaled);
     }
 }

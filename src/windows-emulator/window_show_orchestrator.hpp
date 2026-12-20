@@ -21,7 +21,7 @@ namespace sogen
         window_show_orchestrator(window_show_data& data, const syscall_context& c);
 
         void start_show(const window& win, uint32_t visibility_flags, bool activate_window, bool emit_size_move,
-                        bool emit_activate_app) const;
+                        bool activates_before_show) const;
         void start_hide(const window& win, uint32_t visibility_flags) const;
         void set_parent_erase_window(hwnd parent) const;
         void window_position_completed(bool activation_position) const;

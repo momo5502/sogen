@@ -2,6 +2,7 @@
 
 #include "mount_provider.hpp"
 
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -58,10 +59,13 @@ namespace sogen
         bool is_hidden(const windows_path& path) const;
         bool hides_lower_children(const windows_path& path) const;
         uint64_t generation(const windows_path& path) const;
+        std::optional<file_number> get_lower_number(const file_number& upper) const;
 
         bool hide(const windows_path& path);
         bool hide_lower_children(const windows_path& path);
         bool advance_generations(std::initializer_list<windows_path> paths);
+        bool keep_lower_number(const file_number& upper, const file_number& lower);
+        bool forget_lower_number(const file_number& upper);
 
       private:
         bool append(const std::string& records);
@@ -72,6 +76,7 @@ namespace sogen
         std::unordered_set<windows_path> hidden_{};
         std::unordered_set<windows_path> opaque_{};
         std::unordered_map<windows_path, uint64_t> generations_{};
+        std::map<file_number, file_number> lower_numbers_{};
     };
 
     // Presents a read-only lower provider with a writable upper directory on top. Writes, creates and renames land in
@@ -107,6 +112,7 @@ namespace sogen
         std::optional<struct compat_stat> stat(const windows_path& path) const override;
         std::vector<directory_entry> list(const windows_path& path) const override;
         std::vector<std::u16string> list_names(const windows_path& path) const override;
+        std::optional<windows_path> find_path_by_file_id(uint64_t file_id) const override;
         open_result open(const windows_path& path, const std::u16string& mode) override;
         NTSTATUS create_directory(const windows_path& path) override;
         NTSTATUS rename(const windows_path& from, const windows_path& to) override;
@@ -116,6 +122,7 @@ namespace sogen
         friend class cow_file;
 
         std::optional<std::filesystem::path> get_host_path(const windows_path& path) const override;
+        std::optional<file_number> get_file_number(const windows_path& path, i_file& file) const override;
 
         open_result open_for_write(const windows_path& path, const std::u16string& mode);
         NTSTATUS create_directory_unchecked(const windows_path& path);

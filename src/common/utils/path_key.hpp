@@ -49,7 +49,7 @@ namespace sogen
             static std::filesystem::path canonicalize_path(const std::filesystem::path& key)
             {
                 auto key_string = key.u16string();
-                std::ranges::replace(key_string, u'\\', '/');
+                std::ranges::replace(key_string, u'\\', u'/');
 
                 // lexically_normal keeps a trailing separator, which would make "a\b\" and "a\b" different keys.
                 auto normal = std::filesystem::path(key_string).lexically_normal();

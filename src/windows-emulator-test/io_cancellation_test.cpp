@@ -1,7 +1,7 @@
-#include "emulation_test_utils.hpp"
+#include "std_include.hpp"
+
 #include <devices/afd_types.hpp>
 #include <filesystem/host_directory_provider.hpp>
-#include <syscall_utils.hpp>
 
 namespace sogen::syscalls
 {
@@ -13,6 +13,13 @@ namespace sogen::syscalls
     NTSTATUS handle_NtCancelIoFileEx(const syscall_context& c, handle file_handle,
                                      emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_request_to_cancel,
                                      emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block);
+    NTSTATUS handle_NtNotifyChangeDirectoryFile(const syscall_context& c, handle file_handle, handle event_handle, uint64_t apc_routine,
+                                                uint64_t apc_context, uint64_t io_status_block);
+    NTSTATUS handle_NtDeviceIoControlFile(const syscall_context& c, handle file_handle, handle event, emulator_pointer apc_routine,
+                                          emulator_pointer apc_context,
+                                          emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, ULONG io_control_code,
+                                          emulator_pointer input_buffer, ULONG input_buffer_length, emulator_pointer output_buffer,
+                                          ULONG output_buffer_length);
 }
 
 namespace sogen::test
@@ -150,6 +157,45 @@ namespace sogen::test
         this->expect_io_pending(this->first, false);
     }
 
+    TEST_F(IoCancellationTest, ImmediateAfdPollWithoutEventsReturnsHeader)
+    {
+        struct endpoint_creation_data
+        {
+            uint64_t flags{};
+            std::array<char, 16> packet{};
+            uint64_t group{};
+            int32_t address_family{2};
+            int32_t type{1};
+            int32_t protocol{6};
+        };
+
+        const endpoint_creation_data creation{};
+        this->emu->memory.write_memory(this->storage + 0xD00, &creation, sizeof(creation));
+        this->endpoint = this->emu->process.devices.store(
+            io_device_container{u"Afd\\Endpoint", *this->emu, {.buffer = this->storage + 0xD00, .length = sizeof(creation)}});
+
+        AFD_POLL_INFO<EmulatorTraits<Emu64>> info{};
+        info.NumberOfHandles = 1;
+        info.Handles[0].Handle = this->endpoint.bits;
+        info.Handles[0].PollEvents = AFD_POLL_CONNECT_FAIL;
+        this->emu->memory.write_memory(this->storage + 0x40, &info, sizeof(info));
+
+        io_device_context request{this->emu->memory};
+        request.source_handle = this->endpoint;
+        request.io_control_code = 0x12024;
+        request.io_status_block = this->status(0);
+        request.input_buffer = this->storage + 0x40;
+        request.output_buffer = request.input_buffer;
+        request.input_buffer_length = sizeof(info);
+        request.output_buffer_length = sizeof(info);
+        request.vcpu = &this->emu->vcpu(0);
+
+        EXPECT_EQ(STATUS_SUCCESS, this->emu->process.devices.get(this->endpoint)->execute_ioctl(*this->emu, request));
+        EXPECT_EQ(STATUS_SUCCESS, this->status(0).read().Status);
+        EXPECT_EQ(offsetof(AFD_POLL_INFO<EmulatorTraits<Emu64>>, Handles), this->status(0).read().Information);
+        EXPECT_EQ(0u, this->emu->memory.read_memory<AFD_POLL_INFO<EmulatorTraits<Emu64>>>(this->storage + 0x40).NumberOfHandles);
+    }
+
     TEST_F(IoCancellationTest, PendingIoQueryRequiresExactUlongLength)
     {
         for (const uint32_t length : {0, 1, 3, 5, 8})
@@ -251,5 +297,56 @@ namespace sogen::test
         io_device_context restored{this->emu->memory};
         restored.deserialize(reader);
         EXPECT_EQ(12u, restored.issuing_thread_id);
+    }
+
+    TEST_F(IoCancellationTest, CancellingADirectoryWatchSignalsTheEventThroughADuplicate)
+    {
+        const syscall_context context{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+
+        const auto directory = this->emu->process.files.store(file{});
+        const auto event_handle = this->emu->process.events.store(event{});
+        const auto duplicate = this->emu->process.events.duplicate(event_handle);
+        ASSERT_TRUE(duplicate);
+
+        ASSERT_EQ(STATUS_PENDING,
+                  syscalls::handle_NtNotifyChangeDirectoryFile(context, directory, event_handle, 0, 0, this->storage + 0x100));
+
+        // The guest closes the handle the watch was armed with; the duplicate keeps the event alive, and the cancel must
+        // still signal it.
+        ASSERT_TRUE(this->emu->process.events.erase(event_handle));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtCancelIoFile(context, directory, this->status(0xF00)));
+
+        EXPECT_TRUE(this->emu->process.events.get(*duplicate)->is_signaled());
+        EXPECT_EQ(STATUS_CANCELLED, this->emu->memory.read_memory<NTSTATUS>(this->storage + 0x100));
+    }
+
+    TEST_F(IoCancellationTest, IoctlValidatesTheEventHandleBeforeItsType)
+    {
+        const syscall_context context{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+
+        const auto ioctl = [&](const handle event) {
+            return syscalls::handle_NtDeviceIoControlFile(context, this->endpoint, event, 0, 0, this->status(0x100), 0, 0, 0, 0, 0);
+        };
+
+        // A nonzero event that no longer resolves is invalid, not "no event": the request must not run as if Event were NULL.
+        const auto event_handle = this->emu->process.events.store(event{});
+        ASSERT_TRUE(this->emu->process.events.erase(event_handle));
+        EXPECT_EQ(STATUS_INVALID_HANDLE, ioctl(event_handle));
+
+        // A closed handle of another type has no table entry either, so it is invalid before its type is compared.
+        const auto closed_mutant = this->emu->process.mutants.store(mutant{});
+        ASSERT_TRUE(this->emu->process.mutants.erase(closed_mutant));
+        EXPECT_EQ(STATUS_INVALID_HANDLE, ioctl(closed_mutant));
+
+        // A live handle of another type is a type mismatch.
+        const auto live_mutant = this->emu->process.mutants.store(mutant{});
+        EXPECT_EQ(STATUS_OBJECT_TYPE_MISMATCH, ioctl(live_mutant));
+
+        // The file handle is referenced first (IopReferenceFileObject), so an invalid one is invalid even with a bad event.
+        const auto invalid_file = make_handle(0x1234, handle_types::device, false);
+        EXPECT_EQ(STATUS_INVALID_HANDLE,
+                  syscalls::handle_NtDeviceIoControlFile(context, invalid_file, live_mutant, 0, 0, this->status(0x100), 0, 0, 0, 0, 0));
     }
 }

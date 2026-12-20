@@ -134,6 +134,11 @@ namespace sogen
         NTSTATUS handle_NtOpenKey(const syscall_context& c, const emulator_object<handle> key_handle, const ACCESS_MASK /*desired_access*/,
                                   const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             const auto attributes = object_attributes.read();
             auto key = read_unicode_string(c.emu, attributes.ObjectName);
 
@@ -148,8 +153,9 @@ namespace sogen
                 }
 
                 relative_key = std::move(key);
-                const std::filesystem::path full_path = parent_handle->hive.get() / parent_handle->path.get() / relative_key;
-                key = full_path.u16string();
+                auto full_path = (parent_handle->hive.get() / parent_handle->path.get() / relative_key).u16string();
+                std::ranges::replace(full_path, u'/', u'\\');
+                key = std::move(full_path);
             }
 
             c.win_emu.callbacks.on_generic_access("Registry key", key);
@@ -171,6 +177,11 @@ namespace sogen
                                     const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                     ULONG /*open_options*/)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             return handle_NtOpenKey(c, key_handle, desired_access, object_attributes);
         }
 
@@ -209,16 +220,12 @@ namespace sogen
                             std::max(max_sub_key_name_length, static_cast<ULONG>(u8_to_u16(*name).size() * sizeof(char16_t)));
                     }
                 }
-                for (size_t index = 0; index < c.win_emu.registry.get_value_count(*key); ++index)
-                {
-                    const auto value = c.win_emu.registry.get_value(*key, index);
-                    if (value)
-                    {
-                        max_value_name_length =
-                            std::max(max_value_name_length, static_cast<ULONG>(u8_to_u16(value->name).size() * sizeof(char16_t)));
-                        max_value_data_length = std::max(max_value_data_length, static_cast<ULONG>(value->data.size()));
-                    }
-                }
+                c.win_emu.registry.for_each_value(*key, [&](const registry_value& value) {
+                    max_value_name_length =
+                        std::max(max_value_name_length, static_cast<ULONG>(u8_to_u16(value.name).size() * sizeof(char16_t)));
+                    max_value_data_length = std::max(max_value_data_length, static_cast<ULONG>(value.data.size()));
+                    return true;
+                });
                 return std::tuple{max_sub_key_name_length, max_value_name_length, max_value_data_length};
             };
 
@@ -257,7 +264,7 @@ namespace sogen
             if (key_information_class == KeyNameInformation)
             {
                 auto key_name = (key->hive.get() / key->path.get()).u16string();
-                std::ranges::replace(key_name, u'/', '\\');
+                std::ranges::replace(key_name, u'/', u'\\');
 
                 while (key_name.ends_with(u'\\'))
                 {
@@ -322,7 +329,7 @@ namespace sogen
             if (key_information_class == KeyCachedInformation)
             {
                 auto key_name = (key->hive.get() / key->path.get()).u16string();
-                std::ranges::replace(key_name, u'/', '\\');
+                std::ranges::replace(key_name, u'/', u'\\');
 
                 while (key_name.ends_with(u'\\'))
                 {
@@ -583,6 +590,11 @@ namespace sogen
                                     const ULONG /*title_index*/, const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> /*class*/,
                                     const ULONG /*create_options*/, const emulator_object<ULONG> disposition)
         {
+            if (const auto status = validate_object_attributes(object_attributes); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
             const auto result = handle_NtOpenKey(c, key_handle, desired_access, object_attributes);
 
             if (result == STATUS_SUCCESS)
@@ -665,19 +677,7 @@ namespace sogen
                 name = u16_to_u8(read_unicode_string(c.emu, value_name));
             }
 
-            auto reports_change = registry_notification::has_watchers(c);
-            if (reports_change)
-            {
-                const auto previous = c.win_emu.registry.get_value(*key, name);
-                reports_change = !previous || previous->type != type || !std::ranges::equal(previous->data, data_buffer);
-            }
-
-            c.win_emu.registry.set_value(*key, std::move(name), type, std::span<const std::byte>{data_buffer});
-            if (reports_change)
-            {
-                registry_notification::report_value_change(c, *key);
-            }
-
+            registry_notification::set_value(c, *key, std::move(name), type, data_buffer);
             return STATUS_SUCCESS;
         }
 
@@ -808,7 +808,7 @@ namespace sogen
                 const registry_notify_request request{
                     .thread_id = c.thread().id,
                     .thread_ended_waits = c.thread().ended_waits,
-                    .event = asynchronous ? event : handle{},
+                    .event = asynchronous ? c.proc.reference_of(event) : object_reference{},
                     .apc_routine = asynchronous ? apc_routine : 0,
                     .apc_context = asynchronous ? apc_context : 0,
                     .io_status_block = thread_agnostic ? 0 : io_status_block,
