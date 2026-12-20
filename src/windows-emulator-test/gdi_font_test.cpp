@@ -198,10 +198,14 @@ namespace sogen::test
         EXPECT_EQ(bitmap->metrics.advance_x_26_6, original->metrics.advance_x_26_6);
     }
 
-    TEST_F(GdiFontTest, RejectsBadFontsReferencesAndRecoveryWithoutLosingState)
+    TEST_F(GdiFontTest, RejectsCorruptFontFile)
     {
         this->store("broken.ttf", font_fixture::bytes(32));
         EXPECT_FALSE(this->resolve(this->request()));
+    }
+
+    TEST_F(GdiFontTest, RejectsInvalidReferencesAndPreservesStateOnFailedRestore)
+    {
         this->store("fixture.ttf", font_fixture::make_font());
         const auto font = this->resolve(this->request());
         ASSERT_TRUE(font);
