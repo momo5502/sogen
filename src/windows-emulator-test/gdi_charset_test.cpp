@@ -158,7 +158,8 @@ namespace sogen::test
         };
     }
 
-    // Windows 11 build 26100 results for a temporary DC, with shared attributes and font-selection batch records checked on native and WoW64.
+    // Windows 11 build 26100 results for a temporary DC, with shared attributes and font-selection batch records checked on native and
+    // WoW64.
     TEST_P(GdiCharsetTest, ReportsSelectedCharsetAndUpdatesClientCodePageCache)
     {
         const std::array rows{
