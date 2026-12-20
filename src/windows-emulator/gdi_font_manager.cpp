@@ -27,6 +27,8 @@ namespace sogen
         constexpr size_t maximum_cache_bytes = 16u << 20;
         constexpr size_t maximum_cache_entries = 2048;
         constexpr size_t maximum_selections = 65536;
+        constexpr size_t maximum_font_probes = 512;
+        constexpr size_t maximum_probe_ranges = 2048;
         constexpr std::u16string_view substitutes_key =
             uR"(\Registry\Machine\Software\Microsoft\Windows NT\CurrentVersion\FontSubstitutes)";
         constexpr std::u16string_view fonts_key = uR"(\Registry\Machine\Software\Microsoft\Windows NT\CurrentVersion\Fonts)";
@@ -121,6 +123,57 @@ namespace sogen
             std::vector<std::byte> bytes{};
             std::vector<physical_face> faces{};
         };
+
+        struct font_probe_face
+        {
+            std::set<std::u16string> names{};
+            std::vector<std::pair<FT_ULong, FT_ULong>> ranges{};
+            bool complete{};
+
+            bool may_cover(const char32_t character) const
+            {
+                if (!this->complete || character == 0)
+                {
+                    return true;
+                }
+                const auto next =
+                    std::ranges::upper_bound(this->ranges, static_cast<FT_ULong>(character), {}, &std::pair<FT_ULong, FT_ULong>::first);
+                return next != this->ranges.begin() && std::prev(next)->second >= character;
+            }
+        };
+
+        std::vector<font_probe_face> probe_font(font_file& file)
+        {
+            std::vector<font_probe_face> result{};
+            result.reserve(file.faces.size());
+            size_t remaining_ranges = maximum_probe_ranges;
+            for (auto& face : file.faces)
+            {
+                auto& info = result.emplace_back();
+                info.names = std::move(face.names);
+                FT_UInt glyph = 0;
+                auto character = FT_Get_First_Char(face.handle.get(), &glyph);
+                while (glyph != 0)
+                {
+                    if (!info.ranges.empty() && character - info.ranges.back().second == 1)
+                    {
+                        info.ranges.back().second = character;
+                    }
+                    else if (remaining_ranges != 0)
+                    {
+                        info.ranges.emplace_back(character, character);
+                        --remaining_ranges;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                    character = FT_Get_Next_Char(face.handle.get(), character, &glyph);
+                }
+                info.complete = glyph == 0;
+            }
+            return result;
+        }
 
         std::unique_ptr<font_file> parse_file(FT_Library library, windows_path path, std::vector<std::byte> bytes)
         {
@@ -387,6 +440,7 @@ namespace sogen
         std::map<selection_key, gdi_font_reference> selections{};
         std::set<selection_key> selection_misses{};
         std::map<std::u16string, std::vector<std::u16string>> directory_names{};
+        std::map<std::u16string, std::vector<font_probe_face>> font_probes{};
         std::list<glyph_key> recent{};
         std::map<glyph_key, cached_glyph> glyphs{};
         size_t file_bytes{};
@@ -484,6 +538,14 @@ namespace sogen
                     return this->choose(*file, id, family, request, character, exact);
                 }
             }
+            const auto path_key = path.u16string();
+            const auto probe = this->font_probes.find(path_key);
+            if (probe != this->font_probes.end() && std::ranges::none_of(probe->second, [&](const font_probe_face& face) {
+                    return (!exact || face.names.contains(family)) && face.may_cover(character);
+                }))
+            {
+                return std::nullopt;
+            }
             auto bytes = read_font(source, path);
             if (bytes.empty())
             {
@@ -504,13 +566,21 @@ namespace sogen
             }
             const auto id = static_cast<uint32_t>(this->files.size() + 1);
             const auto selected = this->choose(*file, id, family, request, character, exact);
+            if (!selected)
+            {
+                if (probe == this->font_probes.end() && this->font_probes.size() < maximum_font_probes)
+                {
+                    this->font_probes.emplace(path_key, probe_font(*file));
+                }
+                return std::nullopt;
+            }
             if (this->files.size() >= maximum_files || file->bytes.size() > maximum_total_bytes - this->file_bytes)
             {
-                if (!selected)
-                {
-                    return std::nullopt;
-                }
                 throw std::length_error("Font resource limit exceeded");
+            }
+            if (probe != this->font_probes.end())
+            {
+                this->font_probes.erase(probe);
             }
             const auto size = file->bytes.size();
             this->files.emplace(id, std::move(file));

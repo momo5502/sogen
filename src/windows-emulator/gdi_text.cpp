@@ -4,6 +4,7 @@
 #include "registry/registry_manager.hpp"
 #include "windows_path.hpp"
 
+#include <limits>
 #include <map>
 
 namespace sogen::gdi_text
@@ -132,15 +133,18 @@ namespace sogen::gdi_text
             cell.unit_count = decoded.units;
 
             cell.shift_y = shift;
+            int64_t advance = 0;
             for (size_t unit = 0; unit < decoded.units; ++unit)
             {
                 const auto index = offset + unit;
                 if (!advances.empty())
                 {
-                    cell.advance += advance_at(index);
+                    advance += advance_at(index);
                 }
                 shift += shift_at(index);
             }
+            cell.advance = static_cast<int32_t>(
+                std::clamp<int64_t>(advance, std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()));
 
             if (input == glyph_input::indices)
             {

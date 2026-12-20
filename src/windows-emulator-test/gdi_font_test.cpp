@@ -159,6 +159,23 @@ namespace sogen::test
         EXPECT_EQ(this->fonts.family_name(*fallback), chinese_name);
     }
 
+    TEST_F(GdiFontTest, UnmatchedFontsAreNotFrozenIntoSnapshots)
+    {
+        this->store("fixture.ttf", font_fixture::make_font(u"Sogen Fixture", false));
+        utils::buffer_serializer before{};
+        this->fonts.serialize(before);
+
+        EXPECT_FALSE(this->resolve(this->request(), U'\U0010FFFF'));
+        EXPECT_FALSE(this->resolve(this->request(), U'\U0010FFFE'));
+        utils::buffer_serializer after{};
+        this->fonts.serialize(after);
+        EXPECT_EQ(before.get_buffer(), after.get_buffer());
+
+        const auto font = this->resolve(this->request(), U'A');
+        ASSERT_TRUE(font);
+        EXPECT_NE(this->fonts.glyph_index(*font, U'A'), 0u);
+    }
+
     TEST_F(GdiFontTest, RestoresFrozenCollectionAndSelectionWithoutOriginalFiles)
     {
         this->store("fixture.ttc",

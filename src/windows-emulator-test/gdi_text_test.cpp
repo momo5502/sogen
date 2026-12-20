@@ -199,6 +199,24 @@ namespace sogen::test
             EXPECT_EQ(units.width, 32);
         }
 
+        TEST_F(GdiTextTest, ClampsCombinedSurrogateAdvances)
+        {
+            this->store("fixture.ttf", font_fixture::make_font());
+            const auto logfont = this->request();
+            const std::u16string_view text = u"\U00010000A";
+            for (const auto limit : {std::numeric_limits<int32_t>::min(), std::numeric_limits<int32_t>::max()})
+            {
+                for (const bool pdy : {false, true})
+                {
+                    const std::array advances{limit, pdy ? 2 : limit, pdy ? limit : 1, 0, 1, 0};
+                    const auto run = gdi_text::layout(this->source(), logfont, text, gdi_text::glyph_input::characters, advances, pdy, 8);
+                    ASSERT_EQ(run.cells.size(), 2);
+                    EXPECT_EQ(run.cells[1].origin, limit);
+                    EXPECT_EQ(run.width, static_cast<int64_t>(limit) + 1);
+                }
+            }
+        }
+
         TEST_F(GdiTextTest, AppliesSignedAdvancesAndPdyShifts)
         {
             this->store("fixture.ttf", font_fixture::make_font());
