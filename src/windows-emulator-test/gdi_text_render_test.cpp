@@ -292,7 +292,7 @@ namespace sogen::test
         {
             const auto reference = this->fixture_reference();
             this->select_fixture_font();
-            this->draw_text(2, 2, u"中文");
+            this->draw_text(2, 2, u"\u4E2D\u6587");
 
             const auto ascent = this->ascent_of(reference);
             const auto first = this->box_of(reference, 2, 2, 2 + ascent);
@@ -314,7 +314,7 @@ namespace sogen::test
             const auto metrics = this->emu->process.gdi_font_resources.metrics(reference);
             this->emu->memory.write_memory(this->dc_attr() + k_background_offset, &orange, sizeof(orange));
             this->select_fixture_font();
-            this->draw_text(2, 2, u"中");
+            this->draw_text(2, 2, u"\u4E2D");
 
             EXPECT_EQ(orange, this->pixel(2, 2));
             EXPECT_EQ(orange, this->pixel(2 + advance - 1, 2 + metrics.ascent + metrics.descent - 1));
@@ -347,7 +347,7 @@ namespace sogen::test
         {
             const auto reference = this->fixture_reference();
             const auto font = this->select_fixture_font();
-            this->queue_text_out(font, 2, 2, u"中", false);
+            this->queue_text_out(font, 2, 2, u"\u4E2D", false);
 
             ASSERT_TRUE(syscalls::handle_NtGdiFlush(this->context()));
 
@@ -367,7 +367,7 @@ namespace sogen::test
 
             const auto reference = this->fixture_reference();
             const auto font = this->select_fixture_font();
-            this->queue_text_out(font, 2, 2, u"中", true);
+            this->queue_text_out(font, 2, 2, u"\u4E2D", true);
 
             ASSERT_TRUE(syscalls::handle_NtGdiFlush(this->context()));
 
@@ -381,7 +381,7 @@ namespace sogen::test
         {
             const auto reference = this->fixture_reference();
             const auto font = this->select_fixture_font();
-            this->queue_text_out(font, 2, 2, u"中", false);
+            this->queue_text_out(font, 2, 2, u"\u4E2D", false);
             auto& thread = *this->emu->vcpu(0).active_thread;
             thread.teb64->access([&](TEB64& teb) {
                 auto* record = reinterpret_cast<batched_text_out*>(teb.GdiTebBatch.Buffer);
@@ -414,7 +414,7 @@ namespace sogen::test
             const auto actual_face = this->emu->memory.read_memory<std::array<char16_t, 13>>(face);
             EXPECT_EQ(expected_face, actual_face);
 
-            const std::u16string text = u"中文Z";
+            const std::u16string text = u"\u4E2D\u6587Z";
             this->emu->memory.write_memory(this->scratch, text.data(), text.size() * sizeof(char16_t));
             const auto indices = this->scratch + 0x300;
             ASSERT_EQ(3u, syscalls::handle_NtGdiGetGlyphIndicesW(this->context(), this->dc, this->scratch,
@@ -426,7 +426,7 @@ namespace sogen::test
             const auto expected_marked = std::array<uint16_t, 3>{2, 3, 0xFFFF};
             EXPECT_EQ(expected_marked, (this->emu->memory.read_memory<std::array<uint16_t, 3>>(indices)));
 
-            const std::array<char16_t, 2> width_text{u'A', u'中'};
+            const std::array<char16_t, 2> width_text{u'A', u'\u4E2D'};
             const auto width_text_buffer = this->scratch + 0x700;
             this->emu->memory.write_memory(width_text_buffer, width_text);
             const auto width_buffer = this->scratch + 0x400;
@@ -476,7 +476,7 @@ namespace sogen::test
             const uint32_t update_cp = 1;
             this->emu->memory.write_memory(attr + k_text_align_offset, &update_cp, sizeof(update_cp));
 
-            this->draw_text(99, 99, u"中");
+            this->draw_text(99, 99, u"\u4E2D");
             const auto box = this->box_of(reference, 2, 5, 5 + this->ascent_of(reference));
             EXPECT_EQ(k_black, this->pixel(box.left, box.top));
             EXPECT_EQ(k_white, this->pixel(2 + (box.left - 5), 2));
@@ -488,7 +488,7 @@ namespace sogen::test
             const std::array fixed_point{7, 7};
             this->emu->memory.write_memory(attr + k_current_point_offset, fixed_point.data(), sizeof(int32_t));
             this->emu->memory.write_memory(attr + k_current_point_offset + sizeof(int32_t), fixed_point.data() + 1, sizeof(int32_t));
-            this->draw_text(20, 20, u"中");
+            this->draw_text(20, 20, u"\u4E2D");
             EXPECT_EQ(7, this->emu->memory.read_memory<int32_t>(attr + k_current_point_offset));
         }
 
