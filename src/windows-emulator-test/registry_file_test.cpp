@@ -1,14 +1,11 @@
 #include "std_include.hpp"
-#include "emulation_test_utils.hpp"
 #include "code_page_test_utils.hpp"
 
 #include <code_page.hpp>
 #include <registry/registry_file.hpp>
 #include <registry/registry_utils.hpp>
-#include <syscall_utils.hpp>
 #include <utils/io.hpp>
 
-#include <atomic>
 #include <fstream>
 
 namespace sogen::syscalls

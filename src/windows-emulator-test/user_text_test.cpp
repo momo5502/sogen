@@ -1,12 +1,9 @@
-#include <gtest/gtest.h>
-#include <backend_selection.hpp>
+#include "std_include.hpp"
+
 #include <syscall_dispatcher.hpp>
-#include <syscall_utils.hpp>
 #include <user_callback_dispatch.hpp>
 
 #include "code_page_test_utils.hpp"
-
-#include <atomic>
 
 namespace sogen::syscalls
 {
@@ -421,6 +418,12 @@ namespace sogen::test
         this->emu->process.oem_code_page = code_page{std::move(oem)};
         ASSERT_NO_THROW(initialize_user_code_page_tables(*this->emu));
         const auto info = this->emu->process.user_handles.get_server_info().read();
+        for (const auto byte : std::string_view{"shell-arguments"})
+        {
+            const auto index = static_cast<uint8_t>(byte);
+            EXPECT_EQ(index, info.ansiToOem[index]);
+            EXPECT_EQ(index, info.oemToAnsi[index]);
+        }
         EXPECT_EQ(info.ansiToOem[0x80], 0x82);
         EXPECT_EQ(info.oemToAnsi[0x82], 0x80);
         EXPECT_EQ(this->emu->process.ansi_code_page.id(), 936);
