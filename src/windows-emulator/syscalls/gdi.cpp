@@ -2431,8 +2431,9 @@ namespace sogen
                                 const auto origin = align_text_origin(text_out->x + text_out->viewport_org.x + origin_x,
                                                                       text_out->y + text_out->viewport_org.y + origin_y,
                                                                       text_out->text_align, run.width, run.ascent, run.descent);
-                                draw_text_run(c, *surface, visible, run, text, advances, pdy, origin, colorref_to_bgra(text_out->foreground),
-                                              colorref_to_bgra(text_out->background), text_out->bk_mode == k_bk_mode_opaque,
+                                draw_text_run(c, *surface, visible, run, text, advances, pdy, origin,
+                                              colorref_to_bgra(text_out->foreground), colorref_to_bgra(text_out->background),
+                                              text_out->bk_mode == k_bk_mode_opaque,
                                               has_rect && (text_out->options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr);
                             }
                             catch (...)
