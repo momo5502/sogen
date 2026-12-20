@@ -598,6 +598,7 @@ namespace sogen
                 ProcessProtocol::ThreadInformationResponseT response{};
                 response.error = encode_error(result.error);
                 response.teb = result.teb;
+                response.exited = result.exited;
                 if (!this->send(response))
                 {
                     return false;
@@ -793,7 +794,7 @@ namespace sogen
         return this->session_.endpoint();
     }
 
-    void subprocess_process_manager::initialize_current_process(const process_identity identity, const uint32_t initial_thread_id)
+    void subprocess_process_manager::initialize_current_process(const process_identity& identity, const uint32_t initial_thread_id)
     {
         if (identity.process_id == 0)
         {
@@ -979,7 +980,8 @@ namespace sogen
         const process_identity identity{.process_id = request.process_id,
                                         .parent_process_id = request.parent_process_id,
                                         .native_environment = process_started.native_environment,
-                                        .compatibility_environment = process_started.compatibility_environment};
+                                        .compatibility_environment = process_started.compatibility_environment,
+                                        .command_line = request.command_line};
         const std::scoped_lock publication(this->publication_mutex_);
         const auto registration = this->session_.publish_process(identity);
         if (!registration)
@@ -1296,7 +1298,7 @@ namespace sogen
             return {.error = response.error};
         }
         const auto& result = *response->payload.AsThreadInformationResponse();
-        return {.teb = result.teb, .error = decode_error(result.error)};
+        return {.teb = result.teb, .exited = result.exited, .error = decode_error(result.error)};
     }
 
     process_suspend_result subprocess_process_manager::suspend_thread(const managed_process process, const uint32_t thread_id,

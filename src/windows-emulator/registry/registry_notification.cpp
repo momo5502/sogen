@@ -96,15 +96,14 @@ namespace sogen
 
                 if (auto* event = c.proc.get_object_as<sogen::event>(request.event))
                 {
-                    event->set_signaled(true);
-                    c.win_emu.wake_idle_vcpu();
+                    c.win_emu.signal_event(*event);
                 }
 
                 if (request.apc_routine)
                 {
                     if (auto* thread = c.proc.find_thread_by_id(request.thread_id))
                     {
-                        thread->pending_apcs.push_back({
+                        thread->queue_user_apc({
                             .apc_routine = request.apc_routine,
                             .apc_argument1 = request.apc_context,
                             .apc_argument2 = request.io_status_block,
@@ -228,6 +227,23 @@ namespace sogen
         void report_value_change(const syscall_context& c, const registry_key& key)
         {
             report_change(c, get_key_path(key), reg_notify_change_last_set);
+        }
+
+        void set_value(const syscall_context& c, const registry_key& key, std::string name, const ULONG type,
+                       const std::span<const std::byte> data)
+        {
+            auto reports_change = has_watchers(c);
+            if (reports_change)
+            {
+                const auto previous = c.win_emu.registry.get_value(key, name);
+                reports_change = !previous || previous->type != type || !std::ranges::equal(previous->data, data);
+            }
+
+            c.win_emu.registry.set_value(key, std::move(name), type, data);
+            if (reports_change)
+            {
+                report_value_change(c, key);
+            }
         }
 
         void report_sub_key_change(const syscall_context& c, const registry_key& sub_key)

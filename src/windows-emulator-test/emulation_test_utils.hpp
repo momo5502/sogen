@@ -230,6 +230,12 @@ namespace sogen::test
         return create_emulator(std::move(settings), {}, std::move(interfaces));
     }
 
+    // DefWindowProc lets the activation go on: win32kfull's xxxLocalActivateWindow stops when WM_NCACTIVATE returns FALSE.
+    inline uint64_t default_window_procedure_result(const uint32_t message)
+    {
+        return message == WM_NCACTIVATE ? TRUE : 0;
+    }
+
     inline void bisect_emulation(windows_emulator& emu)
     {
         utils::buffer_serializer start_state{};

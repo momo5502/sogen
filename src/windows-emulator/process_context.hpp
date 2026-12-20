@@ -20,8 +20,11 @@
 #include "windows_objects.hpp"
 #include "emulator_thread.hpp"
 #include "port.hpp"
+#include "dxgk_state.hpp"
 #include "user_handle_table.hpp"
 #include "wnf_state.hpp"
+#include "clipboard.hpp"
+#include "system_parameters.hpp"
 
 #include "apiset/apiset.hpp"
 
@@ -145,6 +148,38 @@ namespace sogen
         };
     }
 
+    // A DC that was never reset starts as an empty rectangle at the origin that every accumulation extends; DCB_RESET
+    // empties it, and the next accumulation then takes the new rectangle as it is.
+    struct gdi_dc_bounds
+    {
+        int32_t left{};
+        int32_t top{};
+        int32_t right{};
+        int32_t bottom{};
+        bool emptied{};
+        bool enabled{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->left);
+            buffer.write(this->top);
+            buffer.write(this->right);
+            buffer.write(this->bottom);
+            buffer.write(this->emptied);
+            buffer.write(this->enabled);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->left);
+            buffer.read(this->top);
+            buffer.read(this->right);
+            buffer.read(this->bottom);
+            buffer.read(this->emptied);
+            buffer.read(this->enabled);
+        }
+    };
+
     struct gdi_dc_state
     {
         uint32_t selected_bitmap{};
@@ -154,6 +189,8 @@ namespace sogen
         bool is_memory_dc{};
         // Retrieved with GetDC and friends, which hand out the desktop window's DC for no window.
         bool is_window_dc{};
+        gdi_dc_bounds application_bounds{};
+        gdi_dc_bounds window_manager_bounds{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -163,6 +200,8 @@ namespace sogen
             buffer.write(this->current_y);
             buffer.write(this->is_memory_dc);
             buffer.write(this->is_window_dc);
+            this->application_bounds.serialize(buffer);
+            this->window_manager_bounds.serialize(buffer);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -173,6 +212,8 @@ namespace sogen
             buffer.read(this->current_y);
             buffer.read(this->is_memory_dc);
             buffer.read(this->is_window_dc);
+            this->application_bounds.deserialize(buffer);
+            this->window_manager_bounds.deserialize(buffer);
         }
     };
 
@@ -211,186 +252,43 @@ namespace sogen
             CLSMENUNAME<EmulatorTraits<Emu64>> menu_name{};
             bool ansi_proc{};
             uint16_t atom{};
+            std::u16string name{};
+            bool synthesised{};
 
             class_entry() = default;
 
             class_entry(const emulator_pointer guest_obj, const EMU_WNDCLASSEX& wnd_class,
-                        const CLSMENUNAME<EmulatorTraits<Emu64>>& menu_name, const uint16_t atom, const bool ansi_proc = false)
+                        const CLSMENUNAME<EmulatorTraits<Emu64>>& menu_name, const uint16_t atom, std::u16string name,
+                        const bool ansi_proc = false)
                 : guest_obj_addr(guest_obj),
                   wnd_class(wnd_class),
                   menu_name(menu_name),
                   ansi_proc(ansi_proc),
-                  atom(atom)
+                  atom(atom),
+                  name(std::move(name))
             {
-            }
-        };
-
-        struct dxgk_state
-        {
-            struct dxgk_allocation
-            {
-                uint32_t resource_handle{};
-                uint64_t backing_memory{};
-                uint64_t backing_size{};
-
-                void serialize(utils::buffer_serializer& buffer) const
-                {
-                    buffer.write(this->resource_handle);
-                    buffer.write(this->backing_memory);
-                    buffer.write(this->backing_size);
-                }
-
-                void deserialize(utils::buffer_deserializer& buffer)
-                {
-                    buffer.read(this->resource_handle);
-                    buffer.read(this->backing_memory);
-                    buffer.read(this->backing_size);
-                }
-            };
-
-            struct dxgk_buffer
-            {
-                uint64_t address{};
-                uint32_t size{};
-
-                void serialize(utils::buffer_serializer& buffer) const
-                {
-                    buffer.write(this->address);
-                    buffer.write(this->size);
-                }
-
-                void deserialize(utils::buffer_deserializer& buffer)
-                {
-                    buffer.read(this->address);
-                    buffer.read(this->size);
-                }
-            };
-
-            uint32_t next_resource_handle{0x8000};
-            uint32_t next_allocation_handle{0x9000};
-            std::map<uint32_t, dxgk_allocation> allocations{};
-
-            dxgk_buffer command_buffer{};
-            dxgk_buffer allocation_list{};
-            dxgk_buffer patch_location_list{};
-
-            static void reserve_buffer(memory_manager& memory, dxgk_buffer& buffer, const uint32_t size)
-            {
-                if (buffer.address != 0 && buffer.size >= size)
-                {
-                    return;
-                }
-
-                if (buffer.address != 0)
-                {
-                    memory.release_memory(buffer.address, 0);
-                }
-
-                const auto aligned_size = static_cast<uint32_t>(page_align_up(size));
-
-                buffer.address = memory.allocate_memory(aligned_size, memory_permission::read_write);
-                buffer.size = aligned_size;
-
-                const std::vector<uint8_t> zeros(aligned_size, 0);
-                memory.write_memory(buffer.address, zeros.data(), zeros.size());
-            }
-
-            uint32_t create_resource()
-            {
-                return ++this->next_resource_handle;
-            }
-
-            uint32_t create_allocation(memory_manager& memory, const uint32_t resource_handle, uint64_t backing_size)
-            {
-                if (backing_size == 0)
-                {
-                    backing_size = 0x1000; // fallback size
-                }
-
-                const auto aligned_size = static_cast<uint64_t>(page_align_up(backing_size));
-                const auto backing_memory = memory.allocate_memory(static_cast<size_t>(aligned_size), memory_permission::read_write);
-
-                const uint32_t handle = ++this->next_allocation_handle;
-
-                this->allocations[handle] = {
-                    .resource_handle = resource_handle,
-                    .backing_memory = backing_memory,
-                    .backing_size = aligned_size,
-                };
-
-                return handle;
-            }
-
-            const dxgk_allocation* get_allocation(const uint32_t handle) const
-            {
-                const auto it = this->allocations.find(handle);
-                if (it == this->allocations.end())
-                {
-                    return nullptr;
-                }
-
-                return &it->second;
-            }
-
-            bool destroy_allocation(memory_manager& memory, const uint32_t handle)
-            {
-                const auto it = this->allocations.find(handle);
-                if (it == this->allocations.end())
-                {
-                    return false;
-                }
-
-                if (it->second.backing_memory != 0)
-                {
-                    memory.release_memory(it->second.backing_memory, 0);
-                }
-
-                this->allocations.erase(it);
-                return true;
-            }
-
-            size_t destroy_resource_allocations(memory_manager& memory, const uint32_t resource_handle)
-            {
-                size_t destroy_count = 0;
-
-                for (auto it = this->allocations.begin(); it != this->allocations.end();)
-                {
-                    if (it->second.resource_handle != resource_handle)
-                    {
-                        ++it;
-                        continue;
-                    }
-
-                    if (it->second.backing_memory != 0)
-                    {
-                        memory.release_memory(it->second.backing_memory, 0);
-                    }
-
-                    it = this->allocations.erase(it);
-                    ++destroy_count;
-                }
-
-                return destroy_count;
             }
 
             void serialize(utils::buffer_serializer& buffer) const
             {
-                buffer.write(this->next_resource_handle);
-                buffer.write(this->next_allocation_handle);
-                buffer.write_map(this->allocations);
-                buffer.write(this->command_buffer);
-                buffer.write(this->allocation_list);
-                buffer.write(this->patch_location_list);
+                buffer.write(this->guest_obj_addr);
+                buffer.write(this->wnd_class);
+                buffer.write(this->menu_name);
+                buffer.write(this->ansi_proc);
+                buffer.write(this->atom);
+                buffer.write(this->name);
+                buffer.write(this->synthesised);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
             {
-                buffer.read(this->next_resource_handle);
-                buffer.read(this->next_allocation_handle);
-                buffer.read_map(this->allocations);
-                buffer.read(this->command_buffer);
-                buffer.read(this->allocation_list);
-                buffer.read(this->patch_location_list);
+                buffer.read(this->guest_obj_addr);
+                buffer.read(this->wnd_class);
+                buffer.read(this->menu_name);
+                buffer.read(this->ansi_proc);
+                buffer.read(this->atom);
+                buffer.read(this->name);
+                buffer.read(this->synthesised);
             }
         };
 
@@ -423,7 +321,7 @@ namespace sogen
 
         handle create_thread(memory_manager& memory, uint64_t start_address, uint64_t argument, uint64_t stack_size, uint32_t create_flags,
                              bool initial_thread = false, uint64_t stack_commit_size = 0);
-        void terminate_thread(emulator_thread& thread, NTSTATUS thread_exit_status);
+        void terminate_thread(windows_emulator& win_emu, emulator_thread& thread, NTSTATUS thread_exit_status);
         bool reply_to_sent_message(sent_window_message& message, uint64_t result);
 
         // PsImpersonateClient keeps the token object itself, so the thread keeps the privileges of the token it was
@@ -494,6 +392,9 @@ namespace sogen
         size_t get_live_thread_count() const;
         // CPU cycles are not modeled; executed instructions are the closest measure.
         uint64_t get_accumulated_cycles() const;
+        // The clock interval in 100 ns units, which NtQueryTimerResolution reports: a request can only make it finer than the
+        // system's resolution without one, never coarser.
+        ULONG current_timer_resolution() const;
         void commit_thread_stacks_in_full() const;
 
         // WOW64 support flag - set during process setup based on executable architecture
@@ -560,11 +461,16 @@ namespace sogen
         dxgk_state dxgk{};
         std::optional<handle> etw_notification_event{};
         hwnd mouse_capture_window{};
+        hwnd update_locked_window{};
+        uint32_t update_lock_thread_id{};
         std::optional<ULONG> timer_resolution_request{};
         // The window that currently holds keyboard focus / is the foreground window, and the last known
         // cursor position in screen coordinates. Games poll these via GetForegroundWindow/GetActiveWindow
         // and GetCursorPos to drive menu cursors and gate their input loop on the window being active.
         hwnd foreground_window{};
+        // W32PF_ALLOWFOREGROUNDACTIVATE: a process started from the foreground may bring the first window it activates
+        // to the foreground.
+        bool foreground_activation_allowed{true};
         int32_t cursor_x{};
         int32_t cursor_y{};
         hcursor current_cursor{};
@@ -692,7 +598,7 @@ namespace sogen
 
         std::vector<low_level_input> pending_low_level_input{};
         uint64_t next_low_level_input_id{1};
-        uint64_t next_hook_handle{1};
+        uint32_t next_hook_uniqueness{1};
         // The host sends the character of a key as its own event, so it has to be dropped with a swallowed key press.
         bool drop_low_level_characters{};
 
@@ -715,6 +621,8 @@ namespace sogen
         void set_display_mode(windows_emulator& win_emu, uint32_t width, uint32_t height);
         void set_mouse_capture(hwnd window);
         void release_mouse_capture(hwnd window);
+        void release_update_lock(hwnd window);
+        void release_update_lock_of_thread(uint32_t locking_thread_id);
         // The storage a pagefile section's views alias, created on first use. 0 when the section's views share one guest
         // backing instead, because they cannot alias host memory or the section only reserves.
         uint64_t section_view_storage(section& section_entry, bool can_alias_host_memory, bool shareable);
@@ -746,6 +654,21 @@ namespace sogen
         utils::insensitive_u16string_map<file_lock_ranges> file_locks{};
         handle_store<handle_types::section, section> sections{};
         handle_store<handle_types::device, io_device_container> devices{};
+
+        handle_store<handle_types::dxgk_shared_object, dxgk_shared_object> dxgk_shared_objects{};
+        handle_store<handle_types::composition_surface, composition_surface> composition_surfaces{};
+
+        struct working_device
+        {
+            object_reference reference{};
+            ref_counted_object* object{};
+            uint64_t generation{};
+        };
+
+        std::vector<working_device>& working_devices();
+        std::vector<working_device> working_device_list{};
+        uint64_t working_device_list_generation{};
+        size_t working_device_list_size{};
         handle console_handle{};
         handle_store<handle_types::semaphore, semaphore> semaphores{};
         handle_store<handle_types::io_completion, io_completion> io_completions{};
@@ -776,6 +699,8 @@ namespace sogen
         std::map<uint32_t, handle> thread_handles_by_id{};
         handle initial_thread_handle{};
         std::map<uint16_t, atom_entry> atoms{};
+        clipboard_state clipboard{};
+        accessibility_settings accessibility{};
         utils::insensitive_u16string_map<class_entry> classes{};
 
         apiset_map apiset;

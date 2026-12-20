@@ -243,20 +243,36 @@ namespace sogen
         return h.value.type == handle_types::reserved ? STATUS_INVALID_HANDLE : STATUS_OBJECT_TYPE_MISMATCH;
     }
 
+    inline void attach_wow64_io_status_block(const syscall_context& c, io_device_context& context)
+    {
+        if (c.proc.is_wow64_process && context.io_status_block)
+        {
+            const auto native_iosb = context.io_status_block.read();
+            if (native_iosb.Pointer != 0)
+            {
+                context.wow64_io_status_block.set_address(static_cast<emulator_pointer>(native_iosb.Pointer));
+            }
+        }
+    }
+
     inline uint64_t get_syscall_argument(const syscall_context& context, const size_t index)
     {
-        return context.win_emu.abi().syscall_argument(context.emu, index);
+        const auto argument_stack_pointer = context.is_callback_completion ? std::optional{context.trap_stack_pointer} : std::nullopt;
+        return context.win_emu.abi().syscall_argument(context.emu, index, argument_stack_pointer);
+    }
+
+    inline void set_engine_last_error(const syscall_context& c, uint32_t last_error)
+    {
+        c.vcpu.active_thread->teb64->field<ULONG>(offsetof(TEB64, LastErrorValue)).write(static_cast<ULONG>(last_error));
     }
 
     inline void set_guest_last_error(const syscall_context& c, uint32_t last_error)
     {
-        c.vcpu.active_thread->teb64->access([&](TEB64& teb) {
-            teb.LastErrorValue = static_cast<ULONG>(last_error); //
-        });
+        set_engine_last_error(c, last_error);
 
         if (const auto& teb32 = c.vcpu.active_thread->teb32)
         {
-            teb32->access([&](TEB32& teb) { teb.LastErrorValue = static_cast<ULONG>(last_error); });
+            teb32->field<ULONG>(offsetof(TEB32, LastErrorValue)).write(static_cast<ULONG>(last_error));
         }
     }
 

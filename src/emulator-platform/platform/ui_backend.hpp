@@ -59,6 +59,13 @@ namespace sogen
         uint8_t constant_alpha{255};
     };
 
+    struct ui_present_request
+    {
+        ui_surface_desc surface{};
+        std::optional<bool> vsync{};
+        std::function<void()> completion{};
+    };
+
     struct ui_extent
     {
         uint32_t width{};
@@ -154,8 +161,17 @@ namespace sogen
         {
         }
 
-        virtual void present_surface(const hwnd /*window*/, const ui_surface_desc& /*surface*/)
+        void present_surface(const hwnd window, const ui_surface_desc& surface)
         {
+            this->present_surface(window, ui_present_request{.surface = surface});
+        }
+
+        virtual void present_surface(const hwnd /*window*/, const ui_present_request& request)
+        {
+            if (request.completion)
+            {
+                request.completion();
+            }
         }
 
         // These two wait for the UI thread, which takes the emulator's kernel lock to deliver input. Callers must not

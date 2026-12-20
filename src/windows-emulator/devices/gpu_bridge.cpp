@@ -10,7 +10,79 @@ namespace sogen
     namespace
     {
         constexpr int32_t vk_success = 0;
+        constexpr int32_t vk_error_initialization_failed = -3;
         constexpr int32_t vk_error_memory_map_failed = -5;
+        constexpr int32_t vk_error_feature_not_present = -8;
+
+        // The command ring's record area (gpu_bridge::command_ring_header): large enough that a frame's records never wait
+        // for the host to catch up.
+        constexpr uint32_t command_ring_data_size = 4 * 1024 * 1024;
+        // The header page and the records, as the guest maps them.
+        constexpr size_t command_ring_size = gpu_bridge::command_ring_data_offset + command_ring_data_size;
+
+        // A word of the command ring's header, which the shim reads and writes from the guest's threads. Some C++20 standard
+        // libraries, the Android NDK's among them, do not ship std::atomic_ref yet. Where it is missing the compiler builtins
+        // give the same guarantees on the word; they take std::memory_order's values, as the standard libraries' own
+        // std::atomic does.
+#ifdef __cpp_lib_atomic_ref
+        template <typename T>
+        std::atomic_ref<T> ring_word(T& word)
+        {
+            return std::atomic_ref<T>{word};
+        }
+#else
+        template <typename T>
+        class builtin_atomic_ref
+        {
+          public:
+            explicit builtin_atomic_ref(T& word)
+                : word_(&word)
+            {
+            }
+
+            T load(const std::memory_order order) const
+            {
+                return __atomic_load_n(this->word_, static_cast<int>(order));
+            }
+
+            void store(const T value, const std::memory_order order) const
+            {
+                __atomic_store_n(this->word_, value, static_cast<int>(order));
+            }
+
+            T fetch_add(const T value, const std::memory_order order) const
+            {
+                return __atomic_fetch_add(this->word_, value, static_cast<int>(order));
+            }
+
+            // The ring compares and exchanges its words only relaxed, so a failed exchange is relaxed too; a stronger order
+            // would need the failure order std::atomic_ref derives from it.
+            bool compare_exchange_strong(T& expected, const T desired, const std::memory_order order) const
+            {
+                return __atomic_compare_exchange_n(this->word_, &expected, desired, false, static_cast<int>(order), __ATOMIC_RELAXED);
+            }
+
+          private:
+            T* word_;
+        };
+
+        template <typename T>
+        builtin_atomic_ref<T> ring_word(T& word)
+        {
+            return builtin_atomic_ref<T>{word};
+        }
+#endif
+
+        bool is_gpu_bridge_disabled()
+        {
+            const char* env = std::getenv("SOGEN_DISABLE_GPU");
+            if (env == nullptr || env[0] == '\0')
+            {
+                return false;
+            }
+            const std::string_view value{env};
+            return value == "1" || value == "true" || value == "TRUE" || value == "yes" || value == "YES";
+        }
 
         // Host endpoint of the GPU paravirtualization bridge. The guest reaches it by opening
         // \\.\SogenGpu and issuing IOCTLs; each control code maps to one bridge command, with the
@@ -18,15 +90,55 @@ namespace sogen
         // vulkan_host) and the guest only ever sees opaque object ids.
         struct gpu_bridge_device : io_device
         {
+            gpu_bridge_device() = default;
+            gpu_bridge_device(const gpu_bridge_device&) = delete;
+            gpu_bridge_device& operator=(const gpu_bridge_device&) = delete;
+            gpu_bridge_device(gpu_bridge_device&&) = delete;
+            gpu_bridge_device& operator=(gpu_bridge_device&&) = delete;
+
+            ~gpu_bridge_device() override
+            {
+                this->release_command_ring();
+                if (this->emulator_)
+                {
+                    this->release_guest_mappings(*this->emulator_);
+                }
+            }
+
+            void create(windows_emulator& win_emu, const io_device_creation_data&) override
+            {
+                this->emulator_ = &win_emu;
+            }
+
             NTSTATUS io_control(windows_emulator& win_emu, const io_device_context& context) override
             {
-                this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
-                this->vulkan_.set_conserve_guest_address_space(win_emu.process.is_wow64_process);
+                // The bridge thread runs the command ring without the kernel lock; vulkan_ is shared with it under this. A call
+                // that only reads a fence's or a semaphore's state shares nothing with the records, which never touch either
+                // nor the tables they are looked up in, so it neither waits for the bridge thread nor runs the queued records:
+                // a failed record is reported at the next submission. The call that made the fence or semaphore loaded vulkan_.
+                std::unique_lock bridge(this->bridge_mutex_, std::defer_lock);
+                if (queued_records_can_change_the_answer(context.io_control_code))
+                {
+                    bridge.lock();
+                    if (!is_gpu_bridge_disabled())
+                    {
+                        this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                    }
+                    this->vulkan_.set_conserve_guest_address_space(win_emu.process.is_wow64_process);
+
+                    // A call answers as of everything the guest did before it, including the records it queued.
+                    this->run_command_ring(win_emu);
+                }
 
                 switch (context.io_control_code)
                 {
                 case gpu_bridge::ioctl_get_version:
                     return handle_get_version(win_emu, context);
+                case gpu_bridge::ioctl_create_command_ring:
+                    return handle_create_command_ring(win_emu, context);
+                case gpu_bridge::ioctl_drain_command_ring:
+                    return write_output(win_emu, context,
+                                        gpu_bridge::result_response{.vk_result = this->ring_first_error(), .reserved = 0});
                 case gpu_bridge::ioctl_create_instance:
                     return handle_create_instance(win_emu, context);
                 case gpu_bridge::ioctl_destroy_instance:
@@ -269,10 +381,41 @@ namespace sogen
                 return this->vulkan_.has_swapchains();
             }
 
+            bool does_work() const override
+            {
+                return true;
+            }
+
+            // Every scheduler pass, under the kernel lock: hands the analyzer what the bridge thread ran, and wakes the bridge
+            // thread when the guest queued records since it last looked.
+            void work(windows_emulator& win_emu) override
+            {
+                if (!this->ring_)
+                {
+                    return;
+                }
+
+                this->raise_ring_events(win_emu);
+
+                const uint32_t head = ring_word(this->ring_->header().head).load(std::memory_order_acquire);
+                if (head != this->ring_notified_head_)
+                {
+                    this->ring_notified_head_ = head;
+                    {
+                        const std::scoped_lock wake(this->ring_wake_mutex_);
+                        this->ring_wake_pending_ = true;
+                    }
+                    this->ring_wake_.notify_one();
+                }
+            }
+
             // Guest memory is saved as the CPU sees it, so what the GPU wrote into non-coherent imported memory has to reach
-            // the CPU first, and what the guest wrote must not be discarded on the way.
+            // the CPU first, and what the guest wrote must not be discarded on the way. The queued records run first, as
+            // they belong to what the guest has done.
             void prepare_serialization(windows_emulator& win_emu) override
             {
+                const std::scoped_lock bridge(this->bridge_mutex_);
+                this->run_command_ring(win_emu);
                 this->vulkan_.quiesce();
                 // Invalidating after a failed flush would discard what the guest wrote, and the process keeps running.
                 if (const auto flushed = this->flush_imported_memory(win_emu); flushed != vk_success)
@@ -347,6 +490,14 @@ namespace sogen
                 }
 
                 buffer.write_map(this->pending_semaphore_waits_);
+
+                // prepare_serialization ran the ring, so only where it is and how far it got remain, with the failures the app
+                // has not been told of yet: the header page is host memory, which a snapshot leaves out.
+                buffer.write(this->ring_ ? this->ring_->guest_address : uint64_t{0});
+                buffer.write(this->ring_ ? this->ring_->tail : uint32_t{0});
+                buffer.write(this->ring_ ? this->ring_->sequence : uint32_t{0});
+                buffer.write(this->ring_ ? ring_word(this->ring_->header().first_error).load(std::memory_order_relaxed) : int32_t{0});
+                buffer.write(this->ring_ ? ring_word(this->ring_->header().failed_records).load(std::memory_order_relaxed) : uint32_t{0});
             }
 
             void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -393,18 +544,49 @@ namespace sogen
                 }
 
                 buffer.read_map(this->pending_semaphore_waits_);
+
+                // The guest's memory is the snapshot's by now, so a ring this device still had is not unmapped here
+                // (prepare_for_state_restore unmapped it while its range was still the ring's).
+                this->stop_bridge_thread();
+                this->ring_.reset();
+                this->restored_ring_ = {};
+                buffer.read(this->restored_ring_.guest_address);
+                buffer.read(this->restored_ring_.position);
+                buffer.read(this->restored_ring_.sequence);
+                buffer.read(this->restored_ring_.first_error);
+                buffer.read(this->restored_ring_.failed_records);
+            }
+
+            // A restore unmaps the guest's memory and puts the snapshot's back, so the ring and the device memory mapped into
+            // the guest are unmapped first, while their ranges are still theirs; the restored device maps its own
+            // (restore_after_state_restore).
+            void prepare_for_state_restore(windows_emulator& win_emu) override
+            {
+                this->release_command_ring();
+                this->release_guest_mappings(win_emu);
             }
 
             // The Vulkan objects are re-created only once the guest memory imported memory aliases is back, and the
-            // guest's mappings of device memory are put back at the addresses the guest holds.
+            // guest's mappings of device memory are put back at the addresses the guest holds. So is the command ring, empty
+            // and where it had got to, since the guest keeps its own copy of the head.
             void restore_after_state_restore(windows_emulator& win_emu) override
             {
+                this->emulator_ = &win_emu;
+                if (const auto ring = std::exchange(this->restored_ring_, {});
+                    ring.guest_address != 0 && !this->create_command_ring(win_emu, ring))
+                {
+                    throw std::runtime_error("[gpu-bridge] Restoring the command ring at its guest address failed");
+                }
+
                 if (this->restored_vulkan_state_.empty())
                 {
                     return;
                 }
 
-                this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                if (!is_gpu_bridge_disabled())
+                {
+                    this->vulkan_.load(win_emu.ui().vulkan_get_instance_proc_addr());
+                }
                 this->vulkan_.set_conserve_guest_address_space(win_emu.process.is_wow64_process);
 
                 utils::buffer_deserializer buffer{this->restored_vulkan_state_};
@@ -494,6 +676,410 @@ namespace sogen
 
           private:
             vulkan_host vulkan_{};
+
+            // Shares vulkan_ between the calls, which hold the kernel lock, and the bridge thread, which runs the command
+            // ring without it. Taken after the kernel lock.
+            std::mutex bridge_mutex_{};
+
+            static constexpr size_t ring_page = 0x1000;
+
+            struct ring_memory_free
+            {
+                void operator()(std::byte* memory) const
+                {
+                    ::operator delete(memory, std::align_val_t{ring_page});
+                }
+            };
+
+            // This handle's command ring (gpu_bridge::command_ring_header), once the shim has asked for it.
+            struct command_ring
+            {
+                std::unique_ptr<std::byte, ring_memory_free> memory{};
+                windows_emulator* emulator{}; // whose guest maps it
+                uint64_t guest_address{};
+                uint32_t tail{};     // what the header's tail says; changed only under bridge_mutex_
+                uint32_t sequence{}; // the last record's sequence number
+                bool stopped{};      // the guest published a head no writer of records can: no record runs any more
+
+                gpu_bridge::command_ring_header& header() const
+                {
+                    return *reinterpret_cast<gpu_bridge::command_ring_header*>(this->memory.get());
+                }
+
+                std::byte* data() const
+                {
+                    return this->memory.get() + gpu_bridge::command_ring_data_offset;
+                }
+            };
+
+            std::optional<command_ring> ring_{};
+
+            struct saved_ring
+            {
+                uint64_t guest_address{};
+                uint32_t position{};
+                uint32_t sequence{};
+                int32_t first_error{};
+                uint32_t failed_records{};
+            };
+
+            saved_ring restored_ring_{};
+            uint32_t ring_notified_head_{};
+
+            // What the bridge thread ran, as IOCTL codes in ring order, for the analyzer: raised under the kernel lock.
+            std::mutex ring_events_mutex_{};
+            std::vector<uint32_t> ring_events_{};
+
+            std::thread bridge_thread_{};
+            std::mutex ring_wake_mutex_{};
+            std::condition_variable ring_wake_{};
+            bool ring_wake_pending_{};
+            std::atomic_bool ring_stopping_{};
+
+            NTSTATUS handle_create_command_ring(windows_emulator& win_emu, const io_device_context& context)
+            {
+                if (!this->ring_)
+                {
+                    this->create_command_ring(win_emu, {});
+                }
+
+                gpu_bridge::create_command_ring_response response{
+                    .vk_result = vk_error_feature_not_present, .data_size = 0, .guest_address = 0};
+                if (this->ring_)
+                {
+                    response = {.vk_result = vk_success, .data_size = command_ring_data_size, .guest_address = this->ring_->guest_address};
+                }
+                return write_output(win_emu, context, response);
+            }
+
+            // Maps a ring into the guest, anywhere for a new one and at its address when restoring one, empty at its position
+            // with the failures not reported yet, and starts the bridge thread. False when the backend cannot map host memory
+            // into the guest, the address is taken, or the host cannot start a thread (WebAssembly without threads).
+            bool create_command_ring(windows_emulator& win_emu, const saved_ring& state)
+            {
+                std::unique_ptr<std::byte, ring_memory_free> memory{
+                    static_cast<std::byte*>(::operator new(command_ring_size, std::align_val_t{ring_page}))};
+                std::memset(memory.get(), 0, command_ring_size);
+
+                uint64_t guest_address = 0;
+                if (state.guest_address == 0)
+                {
+                    guest_address = win_emu.memory.allocate_host_memory(command_ring_size, memory.get(), memory_permission::read_write,
+                                                                        win_emu.highest_user_address());
+                }
+                else if (win_emu.memory.allocate_host_memory_at(state.guest_address, command_ring_size, memory.get(),
+                                                                memory_permission::read_write))
+                {
+                    guest_address = state.guest_address;
+                }
+                if (guest_address == 0)
+                {
+                    return false;
+                }
+
+                this->ring_.emplace(command_ring{.memory = std::move(memory),
+                                                 .emulator = &win_emu,
+                                                 .guest_address = guest_address,
+                                                 .tail = state.position,
+                                                 .sequence = state.sequence});
+                auto& header = this->ring_->header();
+                header.head = state.position;
+                header.tail = state.position;
+                header.first_error = state.first_error;
+                header.failed_records = state.failed_records;
+                this->ring_notified_head_ = state.position;
+                try
+                {
+                    this->bridge_thread_ = std::thread([this, &win_emu] { this->bridge_thread_main(win_emu); });
+                }
+                catch (const std::system_error&)
+                {
+                    // Nothing would run the records: no ring, and the shim makes every call as before.
+                    this->release_command_ring();
+                    return false;
+                }
+
+                return true;
+            }
+
+            // Stops the bridge thread and unmaps the ring from the guest before its memory goes: the guest keeps the address,
+            // and its writes there would reach freed host memory.
+            void release_command_ring()
+            {
+                this->stop_bridge_thread();
+                if (this->ring_)
+                {
+                    this->ring_->emulator->memory.release_memory(this->ring_->guest_address, command_ring_size);
+                    this->ring_.reset();
+                }
+            }
+
+            void stop_bridge_thread()
+            {
+                if (!this->bridge_thread_.joinable())
+                {
+                    return;
+                }
+
+                {
+                    const std::scoped_lock wake(this->ring_wake_mutex_);
+                    this->ring_stopping_ = true;
+                }
+                this->ring_wake_.notify_one();
+                this->bridge_thread_.join();
+                this->ring_stopping_ = false;
+            }
+
+            // Runs the records the guest queues, without the kernel lock and one per hold of bridge_mutex_, so a call waits
+            // for one record at most. work() wakes it when the head moves; it also looks every millisecond.
+            void bridge_thread_main(windows_emulator& win_emu)
+            {
+                auto& header = this->ring_->header();
+                std::unique_lock wake(this->ring_wake_mutex_);
+                while (!this->ring_stopping_)
+                {
+                    this->ring_wake_.wait_for(wake, std::chrono::milliseconds(1),
+                                              [this] { return this->ring_wake_pending_ || this->ring_stopping_.load(); });
+                    this->ring_wake_pending_ = false;
+                    wake.unlock();
+
+                    while (!this->ring_stopping_ &&
+                           ring_word(header.tail).load(std::memory_order_acquire) != ring_word(header.head).load(std::memory_order_acquire))
+                    {
+                        const std::scoped_lock bridge(this->bridge_mutex_);
+                        if (!this->run_ring_record(win_emu, true))
+                        {
+                            break;
+                        }
+                    }
+
+                    wake.lock();
+                }
+            }
+
+            // Runs the ring to its head under the kernel lock, for a call that answers as of every record before it. What the
+            // bridge thread ran reaches the analyzer first, to keep ring order. Needs bridge_mutex_.
+            void run_command_ring(windows_emulator& win_emu)
+            {
+                if (!this->ring_)
+                {
+                    return;
+                }
+
+                this->raise_ring_events(win_emu);
+                while (this->run_ring_record(win_emu, false))
+                {
+                }
+            }
+
+            static bool queued_records_can_change_the_answer(const uint32_t io_control_code)
+            {
+                return io_control_code != gpu_bridge::ioctl_get_fence_status &&
+                       io_control_code != gpu_bridge::ioctl_get_semaphore_counter_value &&
+                       io_control_code != gpu_bridge::ioctl_wait_semaphores;
+            }
+
+            void raise_ring_events(windows_emulator& win_emu)
+            {
+                std::vector<uint32_t> codes{};
+                {
+                    const std::scoped_lock lock(this->ring_events_mutex_);
+                    codes.swap(this->ring_events_);
+                }
+
+                for (const auto code : codes)
+                {
+                    win_emu.callbacks.on_ioctrl(*this, u"SogenGpu", code);
+                }
+            }
+
+            // A record reaches the analyzer as the IOCTL it replaces: at once under the kernel lock, else through work().
+            void ring_event(windows_emulator& win_emu, const bool by_bridge_thread, const uint32_t code)
+            {
+                if (!by_bridge_thread)
+                {
+                    win_emu.callbacks.on_ioctrl(*this, u"SogenGpu", code);
+                    return;
+                }
+
+                const std::scoped_lock lock(this->ring_events_mutex_);
+                this->ring_events_.push_back(code);
+            }
+
+            int32_t ring_first_error() const
+            {
+                return this->ring_ ? ring_word(this->ring_->header().first_error).load(std::memory_order_relaxed) : vk_success;
+            }
+
+            // The records whose call returns its result to the app, so whose failure the guest is told of at its next
+            // submission; the others return nothing, or a result the shim ignored before it queued them.
+            static bool ring_command_reports_result(const uint32_t command)
+            {
+                switch (static_cast<gpu_bridge::command>(command))
+                {
+                case gpu_bridge::command::record_commands:
+                case gpu_bridge::command::reset_command_pool:
+                case gpu_bridge::command::reset_descriptor_pool:
+                    return true;
+                default:
+                    return false;
+                }
+            }
+
+            void ring_failed(const int32_t result, const bool reported)
+            {
+                auto& header = this->ring_->header();
+                if (reported)
+                {
+                    // The shim sets first_error back to 0 when it reports it (ring_error), so only a 0 is replaced.
+                    int32_t none = vk_success;
+                    ring_word(header.first_error).compare_exchange_strong(none, result, std::memory_order_relaxed);
+                }
+                ring_word(header.failed_records).fetch_add(1, std::memory_order_relaxed);
+            }
+
+            void advance_ring_tail(const uint32_t tail)
+            {
+                this->ring_->tail = tail;
+                ring_word(this->ring_->header().tail).store(tail, std::memory_order_release);
+            }
+
+            // Runs the record at the ring's tail; false once the ring is empty. A record the guest cannot have written that way
+            // (it runs past the ring's end or past what the head published) is dropped with everything up to the head, as one
+            // failure. A head off the record boundary, which no writer of records publishes, stops the ring for good: the tail
+            // never leaves the boundary, where a record header always fits before the end of the data. Needs bridge_mutex_.
+            bool run_ring_record(windows_emulator& win_emu, const bool by_bridge_thread)
+            {
+                auto& ring = *this->ring_;
+                if (ring.stopped)
+                {
+                    return false;
+                }
+
+                const uint32_t head = ring_word(ring.header().head).load(std::memory_order_acquire);
+                const uint32_t pending = head - ring.tail;
+                if (pending == 0)
+                {
+                    return false;
+                }
+
+                if (head % gpu_bridge::command_ring_alignment != 0)
+                {
+                    win_emu.log.error("[gpu-bridge] Command ring: head %u is off the record boundary (tail %u); no record runs any more\n",
+                                      head, ring.tail);
+                    this->ring_failed(vk_error_initialization_failed, true);
+                    ring.stopped = true;
+                    return false;
+                }
+
+                const uint32_t position = ring.tail & (command_ring_data_size - 1);
+                const uint32_t contiguous = command_ring_data_size - position;
+                gpu_bridge::command_ring_record record{};
+                const bool header_fits = ring.tail % gpu_bridge::command_ring_alignment == 0 && contiguous >= sizeof(record) &&
+                                         pending >= sizeof(record) && pending <= command_ring_data_size;
+                if (header_fits)
+                {
+                    std::memcpy(&record, ring.data() + position, sizeof(record));
+                }
+                if (!header_fits || record.size > contiguous - sizeof(record) ||
+                    gpu_bridge::command_ring_record_bytes(record.size) > pending)
+                {
+                    win_emu.log.error("[gpu-bridge] Command ring: malformed record at %u (head %u); dropping %u bytes\n", ring.tail, head,
+                                      pending);
+                    this->ring_failed(vk_error_initialization_failed, true);
+                    this->advance_ring_tail(head);
+                    return false;
+                }
+
+                if (record.command != gpu_bridge::command_ring_wrap)
+                {
+                    ++ring.sequence;
+                    const auto payload = std::span<const std::byte>(ring.data() + position + sizeof(record), record.size);
+                    const uint32_t code = gpu_bridge::make_ioctl(record.command);
+                    this->ring_event(win_emu, by_bridge_thread, code);
+
+                    const int32_t result = this->run_ring_command(win_emu, by_bridge_thread, record.command, payload);
+
+                    if (result != vk_success)
+                    {
+                        win_emu.log.error("[gpu-bridge] Command ring: record %u (command 0x%X from thread %u) failed: VkResult %d\n",
+                                          record.sequence, record.command, record.thread_id, result);
+                        this->ring_failed(result, ring_command_reports_result(record.command));
+                    }
+                }
+
+                this->advance_ring_tail(ring.tail + gpu_bridge::command_ring_record_bytes(record.size));
+                return true;
+            }
+
+            template <typename Request, typename F>
+            static int32_t run_ring_request(const std::span<const std::byte> payload, F&& run)
+            {
+                Request request{};
+                if (payload.size() < sizeof(request))
+                {
+                    return vk_error_initialization_failed;
+                }
+                std::memcpy(&request, payload.data(), sizeof(request));
+                return run(request);
+            }
+
+            // The calls a ring record replaces, run with the input their IOCTL would take. Needs bridge_mutex_.
+            int32_t run_ring_command(windows_emulator& win_emu, const bool by_bridge_thread, const uint32_t command,
+                                     const std::span<const std::byte> payload)
+            {
+                switch (static_cast<gpu_bridge::command>(command))
+                {
+                case gpu_bridge::command::update_descriptor_sets_batch:
+                    if (payload.size() > max_descriptor_update_input_bytes)
+                    {
+                        return vk_error_initialization_failed;
+                    }
+                    return this->apply_descriptor_update_batch(
+                        win_emu, payload, [&](const uint32_t code) { this->ring_event(win_emu, by_bridge_thread, code); });
+                case gpu_bridge::command::record_commands:
+                    if (payload.size() > max_recorded_command_bytes)
+                    {
+                        return vk_error_initialization_failed;
+                    }
+                    return this->execute_recorded_commands(win_emu, payload, true, std::nullopt).first_failure;
+                case gpu_bridge::command::reset_query_pool:
+                    return run_ring_request<gpu_bridge::reset_query_pool_request>(payload, [this](const auto& request) {
+                        return this->vulkan_.reset_query_pool(request.device, request.query_pool, request.first_query, request.query_count);
+                    });
+                case gpu_bridge::command::reset_command_pool:
+                    return run_ring_request<gpu_bridge::reset_command_pool_request>(payload, [this](const auto& request) {
+                        return this->vulkan_.reset_command_pool(request.device, request.command_pool, request.flags);
+                    });
+                case gpu_bridge::command::reset_descriptor_pool:
+                    return run_ring_request<gpu_bridge::reset_descriptor_pool_request>(payload, [this](const auto& request) {
+                        return this->vulkan_.reset_descriptor_pool(request.device, request.descriptor_pool, request.flags);
+                    });
+                case gpu_bridge::command::destroy_image_view:
+                    return run_ring_request<gpu_bridge::device_child_request>(payload, [this](const auto& request) {
+                        this->vulkan_.destroy_image_view(request.device, request.object);
+                        return vk_success;
+                    });
+                case gpu_bridge::command::destroy_buffer_view:
+                    return run_ring_request<gpu_bridge::device_child_request>(payload, [this](const auto& request) {
+                        this->vulkan_.destroy_buffer_view(request.device, request.object);
+                        return vk_success;
+                    });
+                default:
+                    return vk_error_initialization_failed;
+                }
+            }
+
+            // Runs f with neither the kernel lock nor bridge_mutex_ held, for host calls that block (presents, waits). Both
+            // are held again afterwards, the kernel lock first.
+            template <typename F>
+            decltype(auto) run_unlocked(windows_emulator& win_emu, F&& f)
+            {
+                this->bridge_mutex_.unlock();
+                const auto relock = utils::finally([this] { this->bridge_mutex_.lock(); });
+                return win_emu.run_without_kernel_lock(std::forward<F>(f));
+            }
+
             std::unordered_map<uint64_t, hwnd> surface_windows_{};
 
             // VkDeviceMemory aliased directly into the guest address space (see handle_map_memory_direct),
@@ -520,6 +1106,8 @@ namespace sogen
             };
 
             std::unordered_map<uint64_t, imported_memory> imported_memory_{};
+
+            windows_emulator* emulator_{};
 
             struct observed_semaphore
             {
@@ -604,6 +1192,8 @@ namespace sogen
                     }
                     if (result == vk_success)
                     {
+                        // This runs from the scheduler, outside io_control, while the bridge thread may run records.
+                        const std::scoped_lock bridge(this->bridge_mutex_);
                         this->invalidate_imported_memory(win_emu);
                     }
 
@@ -659,6 +1249,14 @@ namespace sogen
                 }
             }
 
+            // A fence or semaphore poll runs without bridge_mutex_ (see io_control), yet the imported memory it invalidates is
+            // shared with the bridge thread.
+            void invalidate_imported_memory_after_poll(windows_emulator& win_emu)
+            {
+                const std::scoped_lock bridge(this->bridge_mutex_);
+                this->invalidate_imported_memory(win_emu);
+            }
+
             template <typename Predicate>
             void release_imported_memory(windows_emulator& win_emu, const Predicate& released)
             {
@@ -673,6 +1271,22 @@ namespace sogen
                     win_emu.memory.release_memory(it->second.guest_address, static_cast<size_t>(it->second.size));
                     it = this->imported_memory_.erase(it);
                 }
+            }
+
+            // A device may use the guest memory imported into it until it is destroyed, so that memory goes after its device.
+            void release_guest_mappings(windows_emulator& win_emu)
+            {
+                for (const auto& [memory, mapping] : this->direct_mappings_)
+                {
+                    this->release_direct_mapping(win_emu, memory, mapping);
+                }
+                this->direct_mappings_.clear();
+
+                for (const auto& imported : this->imported_memory_ | std::views::values)
+                {
+                    this->vulkan_.destroy_device(imported.device);
+                }
+                this->release_imported_memory(win_emu, [](const imported_memory&) { return true; });
             }
 
             // Before the host GPU reads guest-produced data, make the guest's writes to every directly-aliased
@@ -739,6 +1353,33 @@ namespace sogen
                 return true;
             }
 
+            static bool read_mutable_descriptor_types(windows_emulator& win_emu, const io_device_context& context, const size_t offset,
+                                                      const gpu_bridge::mutable_descriptor_type_lists& header,
+                                                      std::vector<vulkan_host::mutable_descriptor_type_list>& out)
+            {
+                std::vector<uint32_t> type_counts;
+                std::vector<uint32_t> types;
+                if (!read_trailing_array(win_emu, context, offset, header.list_count, type_counts) ||
+                    !read_trailing_array(win_emu, context, offset + type_counts.size() * sizeof(uint32_t), header.type_count, types))
+                {
+                    return false;
+                }
+
+                out.clear();
+                out.reserve(type_counts.size());
+                auto next = types.begin();
+                for (const uint32_t count : type_counts)
+                {
+                    if (count > static_cast<size_t>(types.end() - next))
+                    {
+                        return false;
+                    }
+                    out.emplace_back(next, next + count);
+                    next += count;
+                }
+                return next == types.end();
+            }
+
             // Writes a fixed-size response struct to the guest output buffer and records its size.
             template <typename Response>
             static NTSTATUS write_output(windows_emulator& win_emu, const io_device_context& context, const Response& response)
@@ -781,8 +1422,12 @@ namespace sogen
                 }
 
                 uint64_t instance = gpu_bridge::null_object;
-                auto& ui = win_emu.ui();
-                const auto extensions = win_emu.run_without_kernel_lock([&ui] { return ui.vulkan_instance_extensions(); });
+                std::vector<std::string> extensions{};
+                if (!is_gpu_bridge_disabled())
+                {
+                    auto& ui = win_emu.ui();
+                    extensions = this->run_unlocked(win_emu, [&ui] { return ui.vulkan_instance_extensions(); });
+                }
                 const int32_t result = this->vulkan_.create_instance(extensions, instance);
 
                 const gpu_bridge::create_instance_response response{
@@ -1503,7 +2148,7 @@ namespace sogen
                     if (value > observed.value)
                     {
                         observed = {.device = request.device, .value = value};
-                        this->invalidate_imported_memory(win_emu);
+                        this->invalidate_imported_memory_after_poll(win_emu);
                     }
                 }
                 return write_output(win_emu, context,
@@ -1549,7 +2194,7 @@ namespace sogen
                 {
                     if (poll == vk_success)
                     {
-                        this->invalidate_imported_memory(win_emu);
+                        this->invalidate_imported_memory_after_poll(win_emu);
                     }
                     return write_output(win_emu, context, gpu_bridge::result_response{.vk_result = poll, .reserved = 0});
                 }
@@ -1775,7 +2420,7 @@ namespace sogen
                 const int32_t result = this->vulkan_.get_fence_status(request.fence);
                 if (result == vk_success)
                 {
-                    this->invalidate_imported_memory(win_emu);
+                    this->invalidate_imported_memory_after_poll(win_emu);
                 }
                 return write_output(win_emu, context, gpu_bridge::result_response{.vk_result = result, .reserved = 0});
             }
@@ -2276,6 +2921,7 @@ namespace sogen
                 {
                     this->vulkan_.unmap_memory(mapping.device, memory);
                     win_emu.memory.release_memory(mapping.guest_address, static_cast<size_t>(mapping.size));
+                    win_emu.memory.release_placed_host_range(mapping.guest_address, mapping.size);
                 }
                 else
                 {
@@ -2325,6 +2971,94 @@ namespace sogen
                 const int32_t result =
                     this->vulkan_.invalidate_mapped_memory_range(request.device, request.memory, request.offset, request.size);
                 return write_output(win_emu, context, gpu_bridge::result_response{.vk_result = result, .reserved = 0});
+            }
+
+            struct parsed_dependency
+            {
+                uint32_t flags{};
+                std::vector<vulkan_host::barrier_masks> memory_barriers{};
+                std::vector<vulkan_host::buffer_barrier> buffer_barriers{};
+                std::vector<vulkan_host::image_barrier> image_barriers{};
+
+                vulkan_host::dependency_info view() const
+                {
+                    return {.flags = this->flags,
+                            .memory_barriers = this->memory_barriers,
+                            .buffer_barriers = this->buffer_barriers,
+                            .image_barriers = this->image_barriers};
+                }
+            };
+
+            template <typename T>
+            static bool take(std::span<const std::byte>& data, T& value)
+            {
+                if (data.size() < sizeof(T))
+                {
+                    return false;
+                }
+                std::memcpy(&value, data.data(), sizeof(T));
+                data = data.subspan(sizeof(T));
+                return true;
+            }
+
+            static vulkan_host::barrier_masks to_host_masks(const gpu_bridge::barrier_masks& masks)
+            {
+                return {.src_stage_mask = masks.src_stage_mask,
+                        .src_access_mask = masks.src_access_mask,
+                        .dst_stage_mask = masks.dst_stage_mask,
+                        .dst_access_mask = masks.dst_access_mask};
+            }
+
+            // Takes one dependency_info_header with its barriers from the front of data, bounding every count by what is left.
+            static bool parse_dependency(std::span<const std::byte>& data, parsed_dependency& out)
+            {
+                gpu_bridge::dependency_info_header header{};
+                if (!take(data, header))
+                {
+                    return false;
+                }
+                const size_t needed = static_cast<size_t>(header.memory_barrier_count) * sizeof(gpu_bridge::barrier_masks) +
+                                      static_cast<size_t>(header.buffer_barrier_count) * sizeof(gpu_bridge::buffer_memory_barrier) +
+                                      static_cast<size_t>(header.image_barrier_count) * sizeof(gpu_bridge::image_memory_barrier);
+                if (needed > data.size())
+                {
+                    return false;
+                }
+
+                out.flags = header.dependency_flags;
+                out.memory_barriers.resize(header.memory_barrier_count);
+                for (auto& barrier : out.memory_barriers)
+                {
+                    gpu_bridge::barrier_masks wire{};
+                    take(data, wire);
+                    barrier = to_host_masks(wire);
+                }
+                out.buffer_barriers.resize(header.buffer_barrier_count);
+                for (auto& barrier : out.buffer_barriers)
+                {
+                    gpu_bridge::buffer_memory_barrier wire{};
+                    take(data, wire);
+                    barrier = {.masks = to_host_masks(wire.masks),
+                               .src_queue_family_index = wire.src_queue_family_index,
+                               .dst_queue_family_index = wire.dst_queue_family_index,
+                               .buffer = wire.buffer,
+                               .offset = wire.offset,
+                               .size = wire.size};
+                }
+                out.image_barriers.resize(header.image_barrier_count);
+                for (auto& barrier : out.image_barriers)
+                {
+                    gpu_bridge::image_memory_barrier wire{};
+                    take(data, wire);
+                    barrier = {.masks = to_host_masks(wire.masks),
+                               .old_layout = wire.old_layout,
+                               .new_layout = wire.new_layout,
+                               .src_queue_family_index = wire.src_queue_family_index,
+                               .dst_queue_family_index = wire.dst_queue_family_index,
+                               .image = wire.image,
+                               .range = to_host_range(wire.subresource)};
+                }
+                return true;
             }
 
             static vulkan_host::subresource_range to_host_range(const gpu_bridge::image_subresource_range& range)
@@ -2520,7 +3254,6 @@ namespace sogen
                 uint64_t native_instance = 0;
                 if (!this->vulkan_.get_native_instance_handle(request.instance, native_instance))
                 {
-                    constexpr int32_t vk_error_initialization_failed = -3;
                     return write_output(win_emu, context,
                                         gpu_bridge::create_surface_response{.vk_result = vk_error_initialization_failed,
                                                                             .reserved = 0,
@@ -2529,7 +3262,7 @@ namespace sogen
 
                 auto& ui = win_emu.ui();
                 const uint64_t native_surface =
-                    win_emu.run_without_kernel_lock([&ui, window = static_cast<hwnd>(request.hwnd), native_instance] {
+                    this->run_unlocked(win_emu, [&ui, window = static_cast<hwnd>(request.hwnd), native_instance] {
                         return ui.create_vulkan_surface(window, native_instance);
                     });
                 uint64_t surface = gpu_bridge::null_object;
@@ -2642,7 +3375,7 @@ namespace sogen
                 uint32_t index = 0;
                 const int32_t result =
                     this->vulkan_.acquire_next_image(request.swapchain, request.timeout, request.semaphore, request.fence, index,
-                                                     [&](const std::function<void()>& wait) { win_emu.run_without_kernel_lock(wait); });
+                                                     [&](const std::function<void()>& wait) { this->run_unlocked(win_emu, wait); });
                 return write_output(win_emu, context, gpu_bridge::acquire_next_image_response{.vk_result = result, .image_index = index});
             }
 
@@ -2661,14 +3394,14 @@ namespace sogen
 
                 if (win_emu.frames().limited())
                 {
-                    win_emu.run_without_kernel_lock([&win_emu] { win_emu.frames().wait(); });
+                    this->run_unlocked(win_emu, [&win_emu] { win_emu.frames().wait(); });
                 }
 
                 // The host driver may block in vkQueuePresentKHR for frame pacing; holding the kernel lock meanwhile
                 // would stall every other vCPU.
                 const int32_t result = this->vulkan_.queue_present(
                     request.queue, request.swapchain, request.image_index, wait_semaphores,
-                    [&](const std::function<int32_t()>& present) { return win_emu.run_without_kernel_lock(present); });
+                    [&](const std::function<int32_t()>& present) { return this->run_unlocked(win_emu, present); });
                 constexpr int32_t vk_suboptimal_khr = 1000001003; // VK_SUBOPTIMAL_KHR (no vulkan.h here)
                 if (result == vk_success || result == vk_suboptimal_khr)
                 {
@@ -3322,8 +4055,7 @@ namespace sogen
                     .blend_attachments = blend_attachments,
                 };
                 const int32_t result = this->vulkan_.create_graphics_pipeline(
-                    desc, [&win_emu](const std::function<int32_t()>& compile) { return win_emu.run_without_kernel_lock(compile); },
-                    pipeline);
+                    desc, [&](const std::function<int32_t()>& compile) { return this->run_unlocked(win_emu, compile); }, pipeline);
                 if (result != 0)
                 {
                     win_emu.log.error(
@@ -3356,7 +4088,10 @@ namespace sogen
                 }
 
                 std::vector<gpu_bridge::descriptor_set_layout_binding> wire;
-                if (!read_trailing_array(win_emu, context, sizeof(request_t), request.binding_count, wire))
+                std::vector<vulkan_host::mutable_descriptor_type_list> mutable_types;
+                if (!read_trailing_array(win_emu, context, sizeof(request_t), request.binding_count, wire) ||
+                    !read_mutable_descriptor_types(win_emu, context, sizeof(request_t) + wire.size() * sizeof(wire[0]),
+                                                   request.mutable_types, mutable_types))
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
@@ -3374,7 +4109,8 @@ namespace sogen
                 }
 
                 uint64_t layout = gpu_bridge::null_object;
-                const int32_t result = this->vulkan_.create_descriptor_set_layout(request.device, request.flags, bindings, layout);
+                const int32_t result =
+                    this->vulkan_.create_descriptor_set_layout(request.device, request.flags, bindings, mutable_types, layout);
                 return write_output(win_emu, context, gpu_bridge::object_response{.vk_result = result, .reserved = 0, .object = layout});
             }
 
@@ -3389,7 +4125,10 @@ namespace sogen
                 }
 
                 std::vector<gpu_bridge::descriptor_set_layout_binding> wire;
-                if (!read_trailing_array(win_emu, context, sizeof(request_t), request.binding_count, wire))
+                std::vector<vulkan_host::mutable_descriptor_type_list> mutable_types;
+                if (!read_trailing_array(win_emu, context, sizeof(request_t), request.binding_count, wire) ||
+                    !read_mutable_descriptor_types(win_emu, context, sizeof(request_t) + wire.size() * sizeof(wire[0]),
+                                                   request.mutable_types, mutable_types))
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
@@ -3408,7 +4147,7 @@ namespace sogen
 
                 gpu_bridge::descriptor_set_layout_support_response response{};
                 response.vk_result = this->vulkan_.get_descriptor_set_layout_support(
-                    request.device, request.flags, bindings, response.supported, response.max_variable_descriptor_count);
+                    request.device, request.flags, bindings, mutable_types, response.supported, response.max_variable_descriptor_count);
                 return write_output(win_emu, context, response);
             }
 
@@ -3434,7 +4173,10 @@ namespace sogen
                 }
 
                 std::vector<gpu_bridge::descriptor_pool_size> wire;
-                if (!read_trailing_array(win_emu, context, sizeof(request_t), request.pool_size_count, wire))
+                std::vector<vulkan_host::mutable_descriptor_type_list> mutable_types;
+                if (!read_trailing_array(win_emu, context, sizeof(request_t), request.pool_size_count, wire) ||
+                    !read_mutable_descriptor_types(win_emu, context, sizeof(request_t) + wire.size() * sizeof(wire[0]),
+                                                   request.mutable_types, mutable_types))
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
@@ -3448,8 +4190,8 @@ namespace sogen
                 }
 
                 uint64_t pool = gpu_bridge::null_object;
-                const int32_t result = this->vulkan_.create_descriptor_pool(request.device, request.max_sets, request.flags,
-                                                                            request.max_inline_uniform_block_bindings, sizes, pool);
+                const int32_t result = this->vulkan_.create_descriptor_pool(
+                    request.device, request.max_sets, request.flags, request.max_inline_uniform_block_bindings, sizes, mutable_types, pool);
                 return write_output(win_emu, context, gpu_bridge::object_response{.vk_result = result, .reserved = 0, .object = pool});
             }
 
@@ -3611,7 +4353,6 @@ namespace sogen
             // single and coalesced-batch IOCTLs.
             int32_t apply_update_descriptor_sets(const std::byte* data, size_t size, size_t& offset)
             {
-                constexpr int32_t vk_error_initialization_failed = -3; // VK_ERROR_INITIALIZATION_FAILED (no vulkan.h here)
                 using request_t = gpu_bridge::update_descriptor_sets_request;
 
                 if (size - offset < sizeof(request_t))
@@ -3693,7 +4434,8 @@ namespace sogen
                 std::vector<std::byte> buffer(context.input_buffer_length);
                 win_emu.emu().read_memory(context.input_buffer, buffer.data(), buffer.size());
 
-                const int32_t result = this->apply_descriptor_update_batch(win_emu, buffer);
+                const int32_t result = this->apply_descriptor_update_batch(
+                    win_emu, buffer, [&](const uint32_t code) { this->ring_event(win_emu, false, code); });
                 return write_output(win_emu, context, gpu_bridge::result_response{.vk_result = result, .reserved = 0});
             }
 
@@ -3717,7 +4459,7 @@ namespace sogen
 
                 std::vector<std::byte> updates(prefix.updates_bytes);
                 win_emu.emu().read_memory(context.input_buffer + sizeof(prefix), updates.data(), updates.size());
-                this->apply_descriptor_update_batch(win_emu, updates);
+                this->apply_descriptor_update_batch(win_emu, updates, [&](const uint32_t code) { this->ring_event(win_emu, false, code); });
 
                 auto allocation = context;
                 allocation.input_buffer += sizeof(prefix) + prefix.updates_bytes;
@@ -3727,9 +4469,9 @@ namespace sogen
 
             // Allocates the sets of one allocate_descriptor_sets_deferred record under the guest's ids and advances `offset`
             // past it; false if the record is malformed. The guest has already been told the allocation succeeded, so the
-            // analyzer hears of it here, as of the vkAllocateDescriptorSets IOCTL it replaces.
-            bool apply_deferred_descriptor_allocation(windows_emulator& win_emu, const std::byte* data, size_t size, size_t& offset,
-                                                      int32_t& result)
+            // analyzer hears of it here (through `raise`), as of the vkAllocateDescriptorSets IOCTL it replaces.
+            bool apply_deferred_descriptor_allocation([[maybe_unused]] windows_emulator& win_emu, const std::byte* data, size_t size,
+                                                      size_t& offset, int32_t& result, const std::function<void(uint32_t)>& raise)
             {
                 gpu_bridge::allocate_descriptor_sets_deferred record{};
                 if (size - offset < sizeof(record))
@@ -3751,15 +4493,15 @@ namespace sogen
                 offset += 2 * array_bytes;
 
                 result = this->vulkan_.allocate_descriptor_sets_as(record.device, record.descriptor_pool, layouts, {}, ids);
-                win_emu.callbacks.on_ioctrl(*this, u"SogenGpu", gpu_bridge::ioctl_allocate_descriptor_sets);
+                raise(gpu_bridge::ioctl_allocate_descriptor_sets);
                 return true;
             }
 
             // Applies the shim's coalesced descriptor records in issue order and reports the first failure. A malformed record
-            // stops the batch, since nothing after it can be found.
-            int32_t apply_descriptor_update_batch(windows_emulator& win_emu, const std::vector<std::byte>& buffer)
+            // stops the batch, since nothing after it can be found. `raise` tells the analyzer of each deferred allocation.
+            int32_t apply_descriptor_update_batch(windows_emulator& win_emu, const std::span<const std::byte> buffer,
+                                                  const std::function<void(uint32_t)>& raise)
             {
-                constexpr int32_t vk_error_initialization_failed = -3;
                 int32_t result = 0; // vk_success
                 size_t offset = 0;
                 while (buffer.size() - offset >= sizeof(gpu_bridge::descriptor_batch_record))
@@ -3777,7 +4519,7 @@ namespace sogen
                         well_formed = r != vk_error_initialization_failed;
                         break;
                     case gpu_bridge::descriptor_batch_record_kind::allocate:
-                        well_formed = this->apply_deferred_descriptor_allocation(win_emu, buffer.data(), buffer.size(), offset, r);
+                        well_formed = this->apply_deferred_descriptor_allocation(win_emu, buffer.data(), buffer.size(), offset, r, raise);
                         break;
                     default:
                         well_formed = false;
@@ -3866,7 +4608,6 @@ namespace sogen
 
             int32_t execute_recorded_command(windows_emulator& win_emu, uint32_t command, const std::byte* payload, size_t size)
             {
-                constexpr int32_t vk_error_initialization_failed = -3; // VK_ERROR_INITIALIZATION_FAILED (no vulkan.h here)
                 const auto read = [&](auto& req) {
                     if (size < sizeof(req))
                     {
@@ -4520,67 +5261,83 @@ namespace sogen
                     return this->vulkan_.cmd_fill_buffer(req.command_buffer, req.buffer, req.offset, req.size, req.data);
                 }
                 case gpu_bridge::command::cmd_pipeline_barrier: {
-                    gpu_bridge::cmd_pipeline_barrier_request req{};
+                    gpu_bridge::object_id command_buffer{};
+                    if (!read(command_buffer))
+                    {
+                        return vk_error_initialization_failed;
+                    }
+                    std::span<const std::byte> rest{payload + sizeof(command_buffer), size - sizeof(command_buffer)};
+                    parsed_dependency dependency{};
+                    if (!parse_dependency(rest, dependency) || !rest.empty())
+                    {
+                        return vk_error_initialization_failed;
+                    }
+                    return this->vulkan_.cmd_pipeline_barrier(command_buffer, dependency.view());
+                }
+                case gpu_bridge::command::cmd_set_event: {
+                    gpu_bridge::cmd_set_event_request req{};
                     if (!read(req))
                     {
                         return vk_error_initialization_failed;
                     }
-                    const size_t memory_bytes = static_cast<size_t>(req.memory_barrier_count) * sizeof(gpu_bridge::barrier_masks);
-                    const size_t buffer_bytes = static_cast<size_t>(req.buffer_barrier_count) * sizeof(gpu_bridge::buffer_memory_barrier);
-                    const size_t image_bytes = static_cast<size_t>(req.image_barrier_count) * sizeof(gpu_bridge::image_memory_barrier);
-                    if (size - sizeof(req) != memory_bytes + buffer_bytes + image_bytes)
+                    std::span<const std::byte> rest{payload + sizeof(req), size - sizeof(req)};
+                    if (req.legacy)
+                    {
+                        return rest.empty() ? this->vulkan_.cmd_set_event(req.command_buffer, req.event, nullptr, req.legacy_stage_mask)
+                                            : vk_error_initialization_failed;
+                    }
+                    parsed_dependency dependency{};
+                    if (!parse_dependency(rest, dependency) || !rest.empty())
+                    {
+                        return vk_error_initialization_failed;
+                    }
+                    const auto view = dependency.view();
+                    return this->vulkan_.cmd_set_event(req.command_buffer, req.event, &view, 0);
+                }
+                case gpu_bridge::command::cmd_reset_event: {
+                    gpu_bridge::cmd_reset_event_request req{};
+                    if (!read(req) || size != sizeof(req))
+                    {
+                        return vk_error_initialization_failed;
+                    }
+                    return this->vulkan_.cmd_reset_event(req.command_buffer, req.event, req.stage_mask, req.legacy != 0);
+                }
+                case gpu_bridge::command::cmd_wait_events: {
+                    gpu_bridge::cmd_wait_events_request req{};
+                    if (!read(req))
+                    {
+                        return vk_error_initialization_failed;
+                    }
+                    std::span<const std::byte> rest{payload + sizeof(req), size - sizeof(req)};
+                    const size_t event_bytes = static_cast<size_t>(req.event_count) * sizeof(gpu_bridge::object_id);
+                    if (event_bytes > rest.size())
+                    {
+                        return vk_error_initialization_failed;
+                    }
+                    std::vector<uint64_t> events(req.event_count);
+                    std::memcpy(events.data(), rest.data(), event_bytes);
+                    rest = rest.subspan(event_bytes);
+
+                    const size_t dependency_count = req.legacy ? 1 : req.event_count;
+                    std::vector<parsed_dependency> parsed(dependency_count);
+                    for (auto& dependency : parsed)
+                    {
+                        if (!parse_dependency(rest, dependency))
+                        {
+                            return vk_error_initialization_failed;
+                        }
+                    }
+                    if (!rest.empty())
                     {
                         return vk_error_initialization_failed;
                     }
 
-                    const auto* cursor = payload + sizeof(req);
-                    const auto to_masks = [](const gpu_bridge::barrier_masks& masks) {
-                        return vulkan_host::barrier_masks{.src_stage_mask = masks.src_stage_mask,
-                                                          .src_access_mask = masks.src_access_mask,
-                                                          .dst_stage_mask = masks.dst_stage_mask,
-                                                          .dst_access_mask = masks.dst_access_mask};
-                    };
-
-                    std::vector<vulkan_host::barrier_masks> memory_barriers(req.memory_barrier_count);
-                    for (auto& barrier : memory_barriers)
-                    {
-                        gpu_bridge::barrier_masks wire{};
-                        std::memcpy(&wire, cursor, sizeof(wire));
-                        cursor += sizeof(wire);
-                        barrier = to_masks(wire);
-                    }
-
-                    std::vector<vulkan_host::buffer_barrier> buffer_barriers(req.buffer_barrier_count);
-                    for (auto& barrier : buffer_barriers)
-                    {
-                        gpu_bridge::buffer_memory_barrier wire{};
-                        std::memcpy(&wire, cursor, sizeof(wire));
-                        cursor += sizeof(wire);
-                        barrier = {.masks = to_masks(wire.masks),
-                                   .src_queue_family_index = wire.src_queue_family_index,
-                                   .dst_queue_family_index = wire.dst_queue_family_index,
-                                   .buffer = wire.buffer,
-                                   .offset = wire.offset,
-                                   .size = wire.size};
-                    }
-
-                    std::vector<vulkan_host::image_barrier> image_barriers(req.image_barrier_count);
-                    for (auto& barrier : image_barriers)
-                    {
-                        gpu_bridge::image_memory_barrier wire{};
-                        std::memcpy(&wire, cursor, sizeof(wire));
-                        cursor += sizeof(wire);
-                        barrier = {.masks = to_masks(wire.masks),
-                                   .old_layout = wire.old_layout,
-                                   .new_layout = wire.new_layout,
-                                   .src_queue_family_index = wire.src_queue_family_index,
-                                   .dst_queue_family_index = wire.dst_queue_family_index,
-                                   .image = wire.image,
-                                   .range = to_host_range(wire.subresource)};
-                    }
-
-                    return this->vulkan_.cmd_pipeline_barrier(req.command_buffer, req.dependency_flags, memory_barriers, buffer_barriers,
-                                                              image_barriers);
+                    std::vector<vulkan_host::dependency_info> dependencies{};
+                    dependencies.reserve(parsed.size());
+                    std::ranges::transform(parsed, std::back_inserter(dependencies),
+                                           [](const parsed_dependency& dependency) { return dependency.view(); });
+                    return this->vulkan_.cmd_wait_events(req.command_buffer, events, dependencies, req.legacy != 0,
+                                                         req.legacy_src_stage_mask, req.legacy_dst_stage_mask);
                 }
                 case gpu_bridge::command::cmd_clear_color_image: {
                     gpu_bridge::cmd_clear_color_image_request req{};

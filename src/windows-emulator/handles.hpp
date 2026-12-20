@@ -43,6 +43,8 @@ namespace sogen
             window_station,
             debug_object,
             cursor,
+            dxgk_shared_object,
+            composition_surface,
         };
     };
 

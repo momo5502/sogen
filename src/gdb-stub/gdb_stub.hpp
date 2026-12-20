@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "filesystem_interface.hpp"
+#include "command_parser.hpp"
 
 namespace sogen::gdb_stub
 {
@@ -51,6 +52,8 @@ namespace sogen::gdb_stub
         {
         }
     };
+
+    using remote_commands_registration = std::unique_ptr<void, std::function<void(void*)>>;
 
     struct debugging_handler
     {
@@ -132,15 +135,15 @@ namespace sogen::gdb_stub
             return {};
         }
 
-        virtual std::string translate_path(std::string_view emulated_path) const
-        {
-            (void)emulated_path;
-            return {};
-        }
-
         virtual filesystem_interface* get_filesystem()
         {
             return nullptr;
+        }
+
+        virtual remote_commands_registration add_remote_commands(command_parser& parser)
+        {
+            (void)parser;
+            return {};
         }
     };
 

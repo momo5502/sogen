@@ -93,8 +93,10 @@ namespace sogen::py
         memory.write_memory(address, buffer.data(), buffer.size());
     }
 
-    nb::bytes serialize_state_bytes(const windows_emulator& emulator)
+    nb::bytes serialize_state_bytes(windows_emulator& emulator)
     {
+        emulator.prepare_serialization();
+
         utils::buffer_serializer serializer{};
         emulator.serialize(serializer);
 
@@ -346,7 +348,7 @@ namespace sogen::py
                             for (auto item : ret)
                             {
                                 const auto ip = nb::cast<std::string>(item);
-                                // Set the bytes via inet_pton; the address(string_view)
+                                // Set the bytes via inet_pton; the address
                                 // ctor re-resolves through the host getaddrinfo, which
                                 // would defeat the override.
                                 network::address addr{};

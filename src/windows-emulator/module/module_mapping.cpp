@@ -2,12 +2,14 @@
 #include "module_mapping.hpp"
 #include <address_utils.hpp>
 #include <algorithm>
+#include <bit>
+#include <limits>
 #include <new>
 
 #include <utils/io.hpp>
 #include <utils/buffer_accessor.hpp>
 #include <utils/string.hpp>
-#include <platform/win_pefile.hpp>
+#include <platform/win_pefile_debug.hpp>
 
 #if defined(__clang__) || defined(__GNUC__)
 #pragma GCC diagnostic ignored "-Winvalid-offsetof"
@@ -61,6 +63,28 @@ namespace sogen
             }
         }
 
+        template <typename T>
+        PENTHeaders_t<T> read_nt_headers(const utils::safe_buffer_accessor<const std::byte>& buffer, const size_t nt_headers_offset)
+        {
+            PENTHeaders_t<T> nt_headers{};
+            constexpr auto optional_offset = offsetof(PENTHeaders_t<T>, OptionalHeader);
+            std::memcpy(&nt_headers, buffer.get_pointer_for_range(nt_headers_offset, optional_offset), optional_offset);
+            constexpr auto directories_offset = offsetof(PEOptionalHeader_t<T>, DataDirectory);
+            const auto optional_size = nt_headers.FileHeader.SizeOfOptionalHeader;
+            if (optional_size < directories_offset)
+            {
+                throw std::runtime_error("Optional header is too small");
+            }
+            const auto* optional_data = buffer.get_pointer_for_range(nt_headers_offset + optional_offset, optional_size);
+            std::memcpy(&nt_headers.OptionalHeader, optional_data, std::min<size_t>(optional_size, sizeof(nt_headers.OptionalHeader)));
+            auto& directories = nt_headers.OptionalHeader.DataDirectory;
+            const auto directory_count = std::min<size_t>({nt_headers.OptionalHeader.NumberOfRvaAndSizes, std::size(directories),
+                                                           (optional_size - directories_offset) / sizeof(directories[0])});
+            std::fill(std::begin(directories) + directory_count, std::end(directories), PEDirectory_t2{});
+            nt_headers.OptionalHeader.NumberOfRvaAndSizes = static_cast<uint32_t>(directory_count);
+            return nt_headers;
+        }
+
         bool must_map_module_below_4gb(const std::string& module_name, const PEMachineType machine)
         {
             if (machine != PEMachineType::AMD64)
@@ -75,6 +99,42 @@ namespace sogen
             }
 
             return true;
+        }
+
+        template <typename T>
+        void collect_pe_sections(mapped_module& binary, const utils::safe_buffer_accessor<const std::byte>& buffer,
+                                 const PENTHeaders_t<T>& nt_headers, const uint64_t nt_headers_offset)
+        {
+            binary.pe_sections.clear();
+
+            const auto section_offset = winpe::get_first_section_offset(nt_headers, nt_headers_offset);
+            const auto sections = buffer.as<IMAGE_SECTION_HEADER>(static_cast<size_t>(section_offset));
+            binary.pe_sections.reserve(nt_headers.FileHeader.NumberOfSections);
+
+            for (size_t i = 0; i < nt_headers.FileHeader.NumberOfSections; ++i)
+            {
+                const auto section = sections.get(i);
+                binary.pe_sections.emplace_back(pe_section_symbol_mapping{
+                    .virtual_address = section.VirtualAddress,
+                    .virtual_size = section.Misc.VirtualSize,
+                    .raw_size = section.SizeOfRawData,
+                });
+            }
+        }
+
+        template <typename T>
+        void collect_pdb_signature(mapped_module& binary, const utils::safe_buffer_accessor<const std::byte>& buffer,
+                                   const PENTHeaders_t<T>& nt_headers, const uint64_t nt_headers_offset, const bool mapped_image)
+        {
+            try
+            {
+                const auto layout = mapped_image ? winpe::image_layout::mapped : winpe::image_layout::file;
+                binary.pdb = winpe::read_pdb_signature(buffer, nt_headers, nt_headers_offset, layout);
+            }
+            catch (...)
+            {
+                binary.pdb.reset();
+            }
         }
 
         template <typename T>
@@ -528,6 +588,414 @@ namespace sogen
             return optional_header.SectionAlignment < page_align_up(1);
         }
 
+        // Windows rejects an image whose sections do not follow each other without gaps, in order, each slot
+        // sized by its VirtualSize (SizeOfRawData when that is 0) and rounded up to SectionAlignment. Only a
+        // sub-page-aligned image, which Windows maps as the file itself, may have gaps and unaligned sections.
+        template <typename T>
+        void validate_image_layout(const utils::safe_buffer_accessor<const std::byte>& buffer, const PENTHeaders_t<T>& nt_headers,
+                                   const uint64_t nt_headers_offset, const uint64_t file_size)
+        {
+            const auto& optional_header = nt_headers.OptionalHeader;
+            const uint64_t section_alignment = optional_header.SectionAlignment;
+            const uint64_t file_alignment = optional_header.FileAlignment;
+            const uint64_t image_size = page_align_up(optional_header.SizeOfImage);
+
+            const auto require = [](const bool valid, const NTSTATUS status = STATUS_INVALID_IMAGE_FORMAT) {
+                if (!valid)
+                {
+                    throw invalid_image_format("Invalid image layout", status);
+                }
+            };
+
+            // The kernel fails an image whose raw data end, rounded up to FileAlignment, wraps 32 bits in any section (without
+            // the rounding in a sub-page image), compares only the raw data end of the last section header with the file size,
+            // whatever its pointer, and rejects any other section that has raw data at pointer 0 as not starting with MZ.
+            const auto raw_data_end_fits = [](const IMAGE_SECTION_HEADER& section, const uint64_t alignment) {
+                return section.SizeOfRawData == 0 || align_up(static_cast<uint64_t>(section.PointerToRawData) + section.SizeOfRawData,
+                                                              alignment) <= std::numeric_limits<uint32_t>::max();
+            };
+
+            require(image_size != 0 && optional_header.SizeOfHeaders <= image_size);
+            require(section_alignment != 0 && std::has_single_bit(file_alignment) && file_alignment <= section_alignment);
+
+            const auto first_section_offset = winpe::get_first_section_offset(nt_headers, nt_headers_offset);
+            const auto sections = buffer.as<IMAGE_SECTION_HEADER>(static_cast<size_t>(first_section_offset));
+            const auto section_count = nt_headers.FileHeader.NumberOfSections;
+
+            if (is_mapped_as_one_region(optional_header))
+            {
+                for (size_t i = 0; i < section_count; ++i)
+                {
+                    const auto section = sections.get(i);
+                    require(raw_data_end_fits(section, 1));
+                    require(section.PointerToRawData == section.VirtualAddress && section.Misc.VirtualSize <= section.SizeOfRawData);
+                }
+                return;
+            }
+
+            require(std::has_single_bit(section_alignment) && file_alignment >= 0x200);
+            require(section_count != 0);
+
+            uint64_t next_virtual_address = align_up(optional_header.SizeOfHeaders, section_alignment);
+            for (size_t i = 0; i < section_count; ++i)
+            {
+                const auto section = sections.get(i);
+                const uint64_t slot_size = section.Misc.VirtualSize ? section.Misc.VirtualSize : section.SizeOfRawData;
+                require(section.VirtualAddress == next_virtual_address && slot_size != 0);
+                require(raw_data_end_fits(section, file_alignment));
+                require(i + 1 == section_count || section.PointerToRawData != 0 || section.SizeOfRawData == 0, STATUS_INVALID_IMAGE_NOT_MZ);
+                next_virtual_address += align_up(slot_size, section_alignment);
+            }
+
+            require(next_virtual_address <= image_size);
+
+            const auto last_section = sections.get(section_count - 1);
+            require(last_section.SizeOfRawData == 0 ||
+                    static_cast<uint64_t>(last_section.PointerToRawData) + last_section.SizeOfRawData <= file_size);
+        }
+
+        constexpr uint64_t sector_size = 0x200;
+        constexpr size_t image_header_page_size = 0x1000;
+        constexpr size_t image_header_later_pages_size = 2 * image_header_page_size;
+        constexpr uint32_t largest_image_size = 0x77000000;
+        constexpr uint16_t optional_header_size_alignment = 8;
+        constexpr size_t dos_paragraph_size = 16;
+
+        constexpr uint8_t ne_target_unknown = 0;
+        constexpr uint8_t ne_target_os2 = 1;
+        constexpr uint8_t ne_target_windows = 2;
+        constexpr uint8_t ne_target_boss = 5;
+        constexpr std::array<uint8_t, 2> ne_windows_16_major_versions{2, 3};
+
+        constexpr std::string_view os2_api_module = "DOSCALLS";
+        constexpr size_t os2_bind_stub_offset = 0x200;
+        constexpr std::string_view os2_bind_stub = "16STUB";
+        constexpr size_t phar_lap_copyright_offset = 24;
+        constexpr std::string_view phar_lap_copyright{"Phar Lap Software, Inc.", sizeof("Phar Lap Software, Inc.")};
+        constexpr size_t phar_lap_signature_offset = 56;
+        constexpr std::array<std::string_view, 3> phar_lap_signatures{"PK", "PO", "PV"};
+        constexpr size_t rational_copyright_pointer_offset = 48;
+        constexpr std::string_view rational_copyright = "Copyright (C) Rational Systems, Inc.";
+        constexpr std::string_view lotus_preloader = "1-2-3 Preloader";
+
+        template <typename T>
+        T read_at(const std::span<const std::byte> buffer, const size_t offset)
+        {
+            T value{};
+            if (offset <= buffer.size() && sizeof(T) <= buffer.size() - offset)
+            {
+                std::memcpy(&value, buffer.data() + offset, sizeof(T));
+            }
+
+            return value;
+        }
+
+        bool holds_at(const std::span<const std::byte> buffer, const size_t offset, const std::string_view text)
+        {
+            return offset <= buffer.size() && text.size() <= buffer.size() - offset &&
+                   std::memcmp(buffer.data() + offset, text.data(), text.size()) == 0;
+        }
+
+        // MiCheckDosCalls
+        bool imports_os2_api(const std::span<const std::byte> new_header, const PEOs2Header_t& os2_header)
+        {
+            const size_t module_table = os2_header.ne_modtab;
+            if (os2_header.ne_cmod == 0 || module_table + sizeof(uint16_t) * os2_header.ne_cmod > new_header.size())
+            {
+                return false;
+            }
+
+            for (size_t i = 0; i < os2_header.ne_cmod; ++i)
+            {
+                const size_t name = os2_header.ne_imptab + size_t{read_at<uint16_t>(new_header, module_table + i * sizeof(uint16_t))};
+                if (name >= new_header.size())
+                {
+                    return false;
+                }
+
+                const size_t length = read_at<uint8_t>(new_header, name);
+                if (length == 0 || name + length >= new_header.size())
+                {
+                    return false;
+                }
+
+                if (length == os2_api_module.size() && holds_at(new_header, name + 1, os2_api_module))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        bool is_phar_lap_extended(const std::span<const std::byte> first_page, const size_t dos_code)
+        {
+            return dos_code + phar_lap_signature_offset + sizeof(uint16_t) <= first_page.size() &&
+                   holds_at(first_page, dos_code + phar_lap_copyright_offset, phar_lap_copyright) &&
+                   std::ranges::any_of(phar_lap_signatures, [&](const std::string_view signature) {
+                       return holds_at(first_page, dos_code + phar_lap_signature_offset, signature);
+                   });
+        }
+
+        bool is_rational_extended(const std::span<const std::byte> first_page, const size_t dos_code)
+        {
+            if (dos_code + rational_copyright_pointer_offset + sizeof(uint16_t) > first_page.size())
+            {
+                return false;
+            }
+
+            const auto copyright = dos_code + read_at<uint16_t>(first_page, dos_code + rational_copyright_pointer_offset);
+            return holds_at(first_page, copyright, rational_copyright);
+        }
+
+        bool is_lotus_preloaded(const std::span<const std::byte> new_header, const PEOs2Header_t& os2_header,
+                                const uint32_t new_header_offset)
+        {
+            const auto non_resident_names = static_cast<uint32_t>(os2_header.ne_nrestab);
+            if (non_resident_names <= new_header_offset)
+            {
+                return false;
+            }
+
+            const size_t first_name = non_resident_names - new_header_offset;
+            return first_name + 1 + lotus_preloader.size() < new_header.size() && holds_at(new_header, first_name + 1, lotus_preloader);
+        }
+
+        // MiComputeBadImageHeaderType
+        NTSTATUS bad_image_header_status(const std::span<const std::byte> first_page, const std::span<const std::byte> new_header)
+        {
+            const auto os2_header = read_at<PEOs2Header_t>(new_header, 0);
+            if (os2_header.ne_magic != PEOs2Header_t::k_Magic)
+            {
+                return STATUS_INVALID_IMAGE_PROTECT;
+            }
+
+            const auto expected_major_version = static_cast<uint8_t>(os2_header.ne_expver >> std::numeric_limits<uint8_t>::digits);
+            const auto expects_windows_16 =
+                std::ranges::find(ne_windows_16_major_versions, expected_major_version) != ne_windows_16_major_versions.end();
+            const auto targets_windows =
+                os2_header.ne_exetyp == ne_target_windows || (os2_header.ne_exetyp == ne_target_unknown && expects_windows_16);
+            if (targets_windows && !imports_os2_api(new_header, os2_header))
+            {
+                return STATUS_INVALID_IMAGE_WIN_16;
+            }
+
+            if (os2_header.ne_exetyp == ne_target_boss || os2_header.ne_enttab == os2_header.ne_imptab)
+            {
+                return STATUS_INVALID_IMAGE_PROTECT;
+            }
+
+            if (os2_header.ne_exetyp == ne_target_os2 && holds_at(first_page, os2_bind_stub_offset, os2_bind_stub))
+            {
+                return STATUS_INVALID_IMAGE_PROTECT;
+            }
+
+            const auto dos_header = read_at<PEDosHeader_t>(first_page, 0);
+            const auto dos_code = size_t{dos_header.e_cparhdr} * dos_paragraph_size;
+            if (is_phar_lap_extended(first_page, dos_code) || is_rational_extended(first_page, dos_code) ||
+                is_lotus_preloaded(new_header, os2_header, dos_header.e_lfanew))
+            {
+                return STATUS_INVALID_IMAGE_PROTECT;
+            }
+
+            return STATUS_INVALID_IMAGE_NE_FORMAT;
+        }
+
+        // MiLegacyImageArchitecture
+        bool is_legacy_architecture(const PEMachineType machine)
+        {
+            return machine == PEMachineType::I386 || machine == PEMachineType::AMD64;
+        }
+
+        // MiVerifyImageHeader after the optional header's magic
+        template <typename T>
+        bool is_valid_optional_header(const PENTHeaders_t<T>& nt_headers)
+        {
+            constexpr uint16_t required_by_other_architectures = IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE | IMAGE_DLLCHARACTERISTICS_NX_COMPAT;
+
+            const auto& file_header = nt_headers.FileHeader;
+            const auto& optional_header = nt_headers.OptionalHeader;
+            const auto file_alignment = optional_header.FileAlignment;
+            const auto section_alignment = optional_header.SectionAlignment;
+            const auto machine = file_header.Machine;
+            const auto machine_matches = sizeof(T) == sizeof(uint32_t) ? machine == PEMachineType::I386 || machine == PEMachineType::ARMNT
+                                                                       : machine == PEMachineType::AMD64 || machine == PEMachineType::ARM64;
+            const auto relocations_stripped = (file_header.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0;
+            const auto dll_characteristics = optional_header.DllCharacteristics;
+            const auto architecture_allows =
+                is_legacy_architecture(machine)
+                    ? !relocations_stripped || !(dll_characteristics & IMAGE_DLLCHARACTERISTICS_APPCONTAINER)
+                    : !relocations_stripped && (dll_characteristics & required_by_other_architectures) == required_by_other_architectures;
+
+            return (file_alignment % sector_size == 0 || file_alignment == section_alignment) && std::has_single_bit(file_alignment) &&
+                   std::has_single_bit(section_alignment) && section_alignment >= file_alignment &&
+                   optional_header.SizeOfImage <= largest_image_size && machine_matches &&
+                   optional_header.SizeOfHeaders < optional_header.SizeOfImage && optional_header.ImageBase % ALLOCATION_GRANULARITY == 0 &&
+                   file_header.SizeOfOptionalHeader % optional_header_size_alignment == 0 && architecture_allows;
+        }
+
+        // MiCreateImageFileMap after MiVerifyImageHeader: the headers and the section table have to lie within SizeOfImage, a
+        // section table that ends past the header pages read so far is read on its own, and only I386 and AMD64 images may be
+        // aligned below a page.
+        template <typename T>
+        NTSTATUS check_file_map_headers(const PENTHeaders_t<T>& nt_headers, const uint64_t nt_headers_offset, const uint64_t read_end,
+                                        const uint64_t file_size)
+        {
+            const auto& file_header = nt_headers.FileHeader;
+            const auto& optional_header = nt_headers.OptionalHeader;
+            const uint64_t section_table =
+                nt_headers_offset + offsetof(PENTHeaders_t<T>, OptionalHeader) + file_header.SizeOfOptionalHeader;
+            const auto section_table_end = section_table + uint64_t{file_header.NumberOfSections} * sizeof(IMAGE_SECTION_HEADER);
+            if (section_table_end > optional_header.SizeOfImage)
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+
+            if (section_table_end > read_end)
+            {
+                const auto section_table_page = section_table - section_table % image_header_page_size;
+                if (file_header.NumberOfSections == 0 && section_table == section_table_page)
+                {
+                    return STATUS_INVALID_IMAGE_FORMAT;
+                }
+
+                if (section_table_page >= file_size)
+                {
+                    return STATUS_INVALID_FILE_FOR_SECTION;
+                }
+
+                if (section_table_end > file_size)
+                {
+                    return STATUS_INVALID_IMAGE_FORMAT;
+                }
+            }
+
+            if (optional_header.SectionAlignment < image_header_page_size && !is_legacy_architecture(file_header.Machine))
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        // MiVerifyImageHeader up to the optional header's magic
+        NTSTATUS check_nt_headers(const std::span<const std::byte> first_page, const std::span<const std::byte> new_header,
+                                  const uint64_t nt_headers_offset, const uint64_t read_end, const uint64_t file_size)
+        {
+            const auto nt_headers = read_at<PENTHeaders_t<std::uint32_t>>(new_header, 0);
+            if (nt_headers.Signature != PENTHeaders_t<std::uint32_t>::k_Signature)
+            {
+                return bad_image_header_status(first_page, new_header);
+            }
+
+            const auto& file_header = nt_headers.FileHeader;
+            if (file_header.Machine == PEMachineType::UNKNOWN && file_header.SizeOfOptionalHeader == 0)
+            {
+                return STATUS_INVALID_IMAGE_PROTECT;
+            }
+
+            if (!(file_header.Characteristics & IMAGE_FILE_EXECUTABLE_IMAGE))
+            {
+                return STATUS_INVALID_IMAGE_FORMAT;
+            }
+
+            const auto check_headers = [&](const auto& headers) {
+                return is_valid_optional_header(headers) ? check_file_map_headers(headers, nt_headers_offset, read_end, file_size)
+                                                         : STATUS_INVALID_IMAGE_FORMAT;
+            };
+
+            const auto magic = nt_headers.OptionalHeader.Magic;
+            if (magic == PEOptionalHeader_t<std::uint32_t>::k_Magic)
+            {
+                return check_headers(nt_headers);
+            }
+
+            if (magic == PEOptionalHeader_t<std::uint64_t>::k_Magic)
+            {
+                return check_headers(read_at<PENTHeaders_t<std::uint64_t>>(new_header, 0));
+            }
+
+            return STATUS_INVALID_IMAGE_FORMAT;
+        }
+
+        // 19041's MiCreateImageFileMap up to MiBuildImageControlArea
+        NTSTATUS check_image_headers(const std::span<const std::byte> image, const uint64_t file_size)
+        {
+            if (file_size == 0 || file_size > std::numeric_limits<uint32_t>::max())
+            {
+                return STATUS_INVALID_FILE_FOR_SECTION;
+            }
+
+            const auto first_page = image.first(image_header_page_size);
+            const auto dos_header = read_at<PEDosHeader_t>(first_page, 0);
+            if (dos_header.e_magic != PEDosHeader_t::k_Magic)
+            {
+                return STATUS_INVALID_IMAGE_NOT_MZ;
+            }
+
+            const uint64_t nt_headers_offset = dos_header.e_lfanew;
+            const auto nt_headers_end = nt_headers_offset + sizeof(PENTHeaders_t<std::uint64_t>);
+            if (nt_headers_end > file_size || nt_headers_offset % alignof(std::uint32_t) != 0)
+            {
+                return STATUS_INVALID_IMAGE_PROTECT;
+            }
+
+            if (nt_headers_end <= first_page.size())
+            {
+                return check_nt_headers(first_page, first_page.subspan(static_cast<size_t>(nt_headers_offset)), nt_headers_offset,
+                                        first_page.size(), file_size);
+            }
+
+            const auto pages_offset = nt_headers_offset - nt_headers_offset % image_header_page_size;
+            const auto pages_end =
+                pages_offset + std::min<uint64_t>(image_header_later_pages_size, page_align_up(file_size - pages_offset));
+            const auto new_header_size = static_cast<size_t>(pages_end - nt_headers_offset);
+            const auto read_end = std::min(pages_end, file_size);
+            if (pages_end <= file_size)
+            {
+                return check_nt_headers(first_page, image.subspan(static_cast<size_t>(nt_headers_offset), new_header_size),
+                                        nt_headers_offset, read_end, file_size);
+            }
+
+            std::array<std::byte, image_header_later_pages_size> new_header{};
+            std::ranges::copy(image.subspan(static_cast<size_t>(nt_headers_offset)), new_header.begin());
+            return check_nt_headers(first_page, std::span{new_header}.first(new_header_size), nt_headers_offset, read_end, file_size);
+        }
+
+        struct section_file_range
+        {
+            size_t offset{};
+            size_t size{};
+        };
+
+        section_file_range limit_to_file(const section_file_range range, const uint64_t file_size)
+        {
+            return {.offset = range.offset,
+                    .size = range.offset < file_size ? static_cast<size_t>(std::min<uint64_t>(range.size, file_size - range.offset)) : 0};
+        }
+
+        // In a page-aligned image, the kernel reads the data of a section from PointerToRawData rounded down to a
+        // 0x200-byte sector up to the end of the raw data rounded up to FileAlignment, limited to the section and the end
+        // of the file. Only the pages that start below SizeOfRawData get file data; the kernel fills the others with
+        // zeros, as it does for data past the end of the file. Packers such as Upack set PointerToRawData below 0x200 to
+        // map the headers into a section.
+        section_file_range get_section_file_range(const IMAGE_SECTION_HEADER& section, const uint64_t section_size,
+                                                  const uint64_t file_alignment, const uint64_t file_size)
+        {
+            // The kernel fills a section with PointerToRawData 0 with zeros, whatever its SizeOfRawData.
+            if (section.PointerToRawData == 0)
+            {
+                return {};
+            }
+
+            const uint64_t raw_end = static_cast<uint64_t>(section.PointerToRawData) + section.SizeOfRawData;
+            const auto start = align_down(section.PointerToRawData, sector_size);
+            const auto end = std::min(
+                {align_up(raw_end, file_alignment), start + section_size, start + page_align_up(section.SizeOfRawData), file_size});
+            return end > start ? section_file_range{.offset = static_cast<size_t>(start), .size = static_cast<size_t>(end - start)}
+                               : section_file_range{};
+        }
+
         template <typename T>
         bool map_sections(memory_manager& memory, mapped_module& binary, const utils::safe_buffer_accessor<const std::byte> buffer,
                           const PENTHeaders_t<T>& nt_headers, const uint64_t nt_headers_offset)
@@ -568,8 +1036,15 @@ namespace sogen
 
                 if (section.SizeOfRawData > 0)
                 {
-                    const auto* source_ptr = buffer.get_pointer_for_range(section.PointerToRawData, size_of_data);
-                    memory.write_memory(target_ptr, source_ptr, size_of_data);
+                    const uint64_t file_size = buffer.get_buffer().size();
+                    const auto range =
+                        mapped_as_one_region
+                            ? limit_to_file({.offset = section.PointerToRawData, .size = size_of_data}, file_size)
+                            : get_section_file_range(section, size_of_section, nt_headers.OptionalHeader.FileAlignment, file_size);
+                    if (range.size)
+                    {
+                        memory.write_memory(target_ptr, buffer.get_pointer_for_range(range.offset, range.size), range.size);
+                    }
                 }
 
                 const auto permissions = get_section_permissions(section, nt_headers.FileHeader.Machine);
@@ -619,12 +1094,10 @@ namespace sogen
             binary.imports.clear();
             binary.imported_modules.clear();
             binary.address_names.clear();
+            binary.pdb.reset();
+            binary.pe_sections.clear();
 
             const auto image_size = static_cast<size_t>(binary.size_of_image);
-            if (optional_header.SizeOfHeaders > image_size)
-            {
-                throw std::runtime_error("Headers extend beyond the image");
-            }
 
             if (!memory.allocate_memory(binary.image_base, image_size, memory_permission::all, true, memory_region_kind::section_image))
             {
@@ -679,6 +1152,8 @@ namespace sogen
                 binary.imports.clear();
                 binary.imported_modules.clear();
                 binary.address_names.clear();
+                binary.pdb.reset();
+                binary.pe_sections.clear();
                 throw;
             }
 
@@ -700,34 +1175,15 @@ namespace sogen
 
         const auto dos_header = buffer.as<PEDosHeader_t>(0).get();
         const auto nt_headers_offset = dos_header.e_lfanew;
-
-        PENTHeaders_t<T> nt_headers{};
-        constexpr auto optional_offset = offsetof(PENTHeaders_t<T>, OptionalHeader);
-        std::memcpy(&nt_headers, buffer.get_pointer_for_range(nt_headers_offset, optional_offset), optional_offset);
-        constexpr auto directories_offset = offsetof(PEOptionalHeader_t<T>, DataDirectory);
-        const auto optional_size = nt_headers.FileHeader.SizeOfOptionalHeader;
-        if (optional_size < directories_offset)
-        {
-            throw std::runtime_error("Optional header is too small");
-        }
-        const auto* optional_data = buffer.get_pointer_for_range(nt_headers_offset + optional_offset, optional_size);
-        std::memcpy(&nt_headers.OptionalHeader, optional_data, std::min<size_t>(optional_size, sizeof(nt_headers.OptionalHeader)));
-        auto& directories = nt_headers.OptionalHeader.DataDirectory;
-        const auto directory_count = std::min<size_t>({nt_headers.OptionalHeader.NumberOfRvaAndSizes, std::size(directories),
-                                                       (optional_size - directories_offset) / sizeof(directories[0])});
-        std::fill(std::begin(directories) + directory_count, std::end(directories), PEDirectory_t2{});
-        nt_headers.OptionalHeader.NumberOfRvaAndSizes = static_cast<uint32_t>(directory_count);
+        const auto nt_headers = read_nt_headers<T>(buffer, nt_headers_offset);
         const auto& optional_header = nt_headers.OptionalHeader;
 
         validate_image_machine(nt_headers);
+        validate_image_layout(buffer, nt_headers, nt_headers_offset, data.size());
 
         binary.image_base = optional_header.ImageBase;
         binary.image_base_file = optional_header.ImageBase;
         binary.size_of_image = page_align_up(optional_header.SizeOfImage); // TODO: Sanitize
-        if (!binary.size_of_image)
-        {
-            throw std::runtime_error("Invalid image size");
-        }
 
         const bool force_wow64cpu_32bit_va = must_map_module_below_4gb(binary.name, nt_headers.FileHeader.Machine);
         constexpr uint64_t below_4gb_ceiling = 0xFFFFFFFFULL;
@@ -745,10 +1201,13 @@ namespace sogen
         binary.machine = static_cast<uint16_t>(nt_headers.FileHeader.Machine);
         binary.characteristics = nt_headers.FileHeader.Characteristics;
         binary.dll_characteristics = optional_header.DllCharacteristics;
+        binary.subsystem_major_version = optional_header.MajorSubsystemVersion;
         binary.size_of_stack_reserve = optional_header.SizeOfStackReserve;
         binary.size_of_stack_commit = optional_header.SizeOfStackCommit;
         binary.size_of_heap_reserve = optional_header.SizeOfHeapReserve;
         binary.size_of_heap_commit = optional_header.SizeOfHeapCommit;
+        collect_pe_sections(binary, buffer, nt_headers, nt_headers_offset);
+        collect_pdb_signature(binary, buffer, nt_headers, nt_headers_offset, false);
 
         const auto is_dll = nt_headers.FileHeader.Characteristics & IMAGE_FILE_DLL;
         const auto has_dynamic_base = optional_header.DllCharacteristics & IMAGE_DLLCHARACTERISTICS_DYNAMIC_BASE;
@@ -827,6 +1286,9 @@ namespace sogen
             }
         }
 
+        collect_pe_sections(binary, buffer, nt_headers, nt_headers_offset);
+        collect_pdb_signature(binary, buffer, nt_headers, nt_headers_offset, false);
+
         binary.entry_point = binary.image_base + optional_header.AddressOfEntryPoint;
         if (status)
         {
@@ -866,10 +1328,13 @@ namespace sogen
             binary.machine = static_cast<uint16_t>(nt_headers.FileHeader.Machine);
             binary.characteristics = nt_headers.FileHeader.Characteristics;
             binary.dll_characteristics = optional_header.DllCharacteristics;
+            binary.subsystem_major_version = optional_header.MajorSubsystemVersion;
             binary.size_of_stack_reserve = optional_header.SizeOfStackReserve;
             binary.size_of_stack_commit = optional_header.SizeOfStackCommit;
             binary.size_of_heap_reserve = optional_header.SizeOfHeapReserve;
             binary.size_of_heap_commit = optional_header.SizeOfHeapCommit;
+            collect_pe_sections(binary, buffer, nt_headers, nt_headers_offset);
+            collect_pdb_signature(binary, buffer, nt_headers, nt_headers_offset, true);
 
             const auto section_offset = winpe::get_first_section_offset(nt_headers, nt_headers_offset);
             const auto sections = buffer.as<IMAGE_SECTION_HEADER>(static_cast<size_t>(section_offset));
@@ -904,6 +1369,55 @@ namespace sogen
         }
 
         return binary;
+    }
+
+    namespace
+    {
+        NTSTATUS check_layout(const std::span<const std::byte> headers, const uint64_t file_size)
+        {
+            try
+            {
+                const utils::safe_buffer_accessor<const std::byte> buffer{headers};
+                const auto nt_headers_offset = buffer.as<PEDosHeader_t>(0).get().e_lfanew;
+                const auto magic = buffer.as<uint16_t>(nt_headers_offset + offsetof(PENTHeaders_t<std::uint32_t>, OptionalHeader)).get();
+                if (magic == PEOptionalHeader_t<std::uint32_t>::k_Magic)
+                {
+                    validate_image_layout(buffer, read_nt_headers<std::uint32_t>(buffer, nt_headers_offset), nt_headers_offset, file_size);
+                }
+                else if (magic == PEOptionalHeader_t<std::uint64_t>::k_Magic)
+                {
+                    validate_image_layout(buffer, read_nt_headers<std::uint64_t>(buffer, nt_headers_offset), nt_headers_offset, file_size);
+                }
+            }
+            catch (const invalid_image_format& e)
+            {
+                return e.status;
+            }
+            catch (const std::exception&)
+            {
+                // Unreadable headers are reported when the image is mapped.
+            }
+
+            return STATUS_SUCCESS;
+        }
+    }
+
+    NTSTATUS check_image(const std::span<const std::byte> data)
+    {
+        const auto check = [&](const std::span<const std::byte> image) {
+            const auto status = check_image_headers(image, data.size());
+            return status == STATUS_SUCCESS ? check_layout(image, data.size()) : status;
+        };
+
+        // MiCreateImageFileMap reads the headers of a file smaller than a page as a page that is zero past the file's end.
+        if (data.size() < image_header_page_size)
+        {
+            std::array<std::byte, image_header_page_size> first_page{};
+            std::ranges::copy(data, first_page.begin());
+            return check(first_page);
+        }
+
+        return check(data);
     }
 
     bool unmap_module(memory_manager& memory, const mapped_module& mod)

@@ -1282,7 +1282,7 @@ namespace sogen::test
         EXPECT_EQ(1u, reported);
         EXPECT_EQ(second_rax, buffer.read().Rax);
         EXPECT_EQ(STATUS_SUCCESS, this->rax(0));
-        EXPECT_EQ(thread_ip, this->emu->vcpu(0).x64_cpu().reg(x86_register::r10));
+        EXPECT_EQ(this->after_syscall_ip(), this->emu->vcpu(0).x64_cpu().reg(x86_register::r10));
         EXPECT_EQ(instrumentation_callback - this->emu->abi().syscall_abi().syscall_instruction_size(), this->rip(0));
     }
 

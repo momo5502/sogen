@@ -6,6 +6,7 @@
 #include "registry/registry_utils.hpp"
 #include "sxs/activation_context.hpp"
 #include "syscall_utils.hpp"
+#include "user_profile.hpp"
 #include "windows_emulator.hpp"
 #include "version/windows_version_manager.hpp"
 
@@ -348,7 +349,7 @@ namespace sogen
             this->gdt_base = setup_gdt(win_emu.x64_emu(), win_emu.memory);
         }
 
-        this->kusd.setup(version, fake_env, win_emu.native_timestamp_counter_frequency());
+        this->kusd.setup(version, fake_env, win_emu.native_timestamp_counter_frequency(), win_emu.intercepts_timestamp_counter());
 
         if (auto* arm64 = dynamic_cast<arm64_cpu*>(&emu.get_guest_cpu(0)))
         {
@@ -582,12 +583,25 @@ namespace sogen
         const auto preferred_language =
             registry_utils::read_registry_string(win_emu.registry, R"(\Registry\User\Control Panel\International)", "LocaleName")
                 .value_or(u"");
+        const auto write_activation_context = [&](const std::vector<std::byte>& activation_context) {
+            const auto address = allocator.reserve(activation_context.size(), alignof(uint32_t));
+            emu.write_memory(address, activation_context.data(), activation_context.size());
+            return address;
+        };
+
+        const auto system_default_activation_context = sxs::obtain_system_default_activation_context(
+            win_emu.emulation_root, this->peb32 ? sxs::system_default_architecture::x86 : sxs::system_default_architecture::amd64);
+        if (!system_default_activation_context.empty())
+        {
+            const auto system_default_address = write_activation_context(system_default_activation_context);
+            this->peb64.access([&](PEB64& peb) { peb.SystemDefaultActivationContextData = system_default_address; });
+        }
+
         const auto activation_context = sxs::build_process_activation_context(
             win_emu.file_sys, executable, windows_path(version.get_system_root()), u16_to_u8(preferred_language));
         if (!activation_context.empty())
         {
-            const auto activation_context_address = allocator.reserve(activation_context.size(), alignof(uint32_t));
-            emu.write_memory(activation_context_address, activation_context.data(), activation_context.size());
+            const auto activation_context_address = write_activation_context(activation_context);
             this->peb64.access([&](PEB64& peb) { peb.ActivationContextData = activation_context_address; });
             if (this->peb32)
             {
@@ -648,6 +662,9 @@ namespace sogen
 
         this->user_handles.setup(is_wow64_process);
         initialize_user_code_page_tables(win_emu);
+
+        this->accessibility.load(user_profile{win_emu.registry}, this->key_state);
+        this->user_handles.get_server_info().access([&](USER_SERVERINFO& server_info) { this->accessibility.publish(server_info); });
 
         auto [mh, monitor_obj] = this->user_handles.allocate_object<USER_MONITOR>(handle_types::monitor);
         this->default_monitor_handle = mh;
@@ -836,6 +853,47 @@ namespace sogen
         }
     }
 
+    std::vector<process_context::working_device>& process_context::working_devices()
+    {
+        if (this->working_device_list_generation != this->devices.generation() || this->working_device_list_size != this->devices.size())
+        {
+            this->working_device_list.clear();
+            for (auto& [index, device] : this->devices)
+            {
+                if (device.does_work())
+                {
+                    this->working_device_list.push_back({
+                        .reference = {.type = handle_types::device, .index = index},
+                        .object = &device,
+                        .generation = this->devices.generation(),
+                    });
+                }
+            }
+
+            this->working_device_list_generation = this->devices.generation();
+            this->working_device_list_size = this->devices.size();
+        }
+
+        return this->working_device_list;
+    }
+
+    void process_context::release_update_lock(const hwnd window)
+    {
+        if (this->update_locked_window == window)
+        {
+            this->update_locked_window = 0;
+            this->update_lock_thread_id = 0;
+        }
+    }
+
+    void process_context::release_update_lock_of_thread(const uint32_t locking_thread_id)
+    {
+        if (this->update_locked_window != 0 && this->update_lock_thread_id == locking_thread_id)
+        {
+            this->release_update_lock(this->update_locked_window);
+        }
+    }
+
     void process_context::terminate_job_processes(windows_emulator& win_emu, const job_object& job)
     {
         constexpr uint32_t kill_on_job_close = 0x2000;
@@ -1016,6 +1074,8 @@ namespace sogen
                 return std::nullopt;
             }
 
+            entry->waiters.clear();
+
             const auto attributes = this->events.attributes_of(object_handle);
             return process_shared_object{
                 .kind = process_shared_object_kind::event,
@@ -1032,6 +1092,8 @@ namespace sogen
             {
                 return std::nullopt;
             }
+
+            entry->waiters.clear();
 
             const auto attributes = this->mutants.attributes_of(object_handle);
             return process_shared_object{
@@ -1204,7 +1266,10 @@ namespace sogen
         buffer.write(this->dxgk);
         buffer.write_optional(this->etw_notification_event);
         buffer.write(this->mouse_capture_window);
+        buffer.write(this->update_locked_window);
+        buffer.write(this->update_lock_thread_id);
         buffer.write(this->foreground_window);
+        buffer.write(this->foreground_activation_allowed);
         buffer.write_optional(this->timer_resolution_request);
         buffer.write_optional(this->cursor_clip);
         buffer.write(this->cursor_x);
@@ -1217,7 +1282,7 @@ namespace sogen
         buffer.write_vector(this->raw_input_registrations);
         buffer.write_vector(this->pending_low_level_input);
         buffer.write(this->next_low_level_input_id);
-        buffer.write(this->next_hook_handle);
+        buffer.write(this->next_hook_uniqueness);
         buffer.write(this->drop_low_level_characters);
         buffer.write(this->next_raw_input_token);
         buffer.write_map(this->audio_render_events_by_stream);
@@ -1234,6 +1299,8 @@ namespace sogen
         buffer.write(this->registry_display_width);
         buffer.write(this->registry_display_height);
         buffer.write(this->events);
+        buffer.write(this->dxgk_shared_objects);
+        buffer.write(this->composition_surfaces);
         buffer.write(this->files);
         buffer.write_map(this->file_locks);
         buffer.write(this->sections);
@@ -1265,6 +1332,8 @@ namespace sogen
         buffer.write(this->managed_threads);
         buffer.write(this->debug_objects);
         buffer.write_map(this->atoms);
+        buffer.write(this->clipboard);
+        buffer.write(this->accessibility);
         buffer.write_map(this->classes);
 
         buffer.write_map(this->apiset);
@@ -1344,7 +1413,10 @@ namespace sogen
         buffer.read(this->dxgk);
         buffer.read_optional(this->etw_notification_event);
         buffer.read(this->mouse_capture_window);
+        buffer.read(this->update_locked_window);
+        buffer.read(this->update_lock_thread_id);
         buffer.read(this->foreground_window);
+        buffer.read(this->foreground_activation_allowed);
         buffer.read_optional(this->timer_resolution_request);
         buffer.read_optional(this->cursor_clip);
         buffer.read(this->cursor_x);
@@ -1357,7 +1429,7 @@ namespace sogen
         buffer.read_vector(this->raw_input_registrations);
         buffer.read_vector(this->pending_low_level_input);
         buffer.read(this->next_low_level_input_id);
-        buffer.read(this->next_hook_handle);
+        buffer.read(this->next_hook_uniqueness);
         buffer.read(this->drop_low_level_characters);
         buffer.read(this->next_raw_input_token);
         buffer.read_map(this->audio_render_events_by_stream);
@@ -1374,6 +1446,8 @@ namespace sogen
         buffer.read(this->registry_display_width);
         buffer.read(this->registry_display_height);
         buffer.read(this->events);
+        buffer.read(this->dxgk_shared_objects);
+        buffer.read(this->composition_surfaces);
         buffer.read(this->files);
         buffer.read_map(this->file_locks);
         buffer.read(this->sections);
@@ -1405,6 +1479,8 @@ namespace sogen
         buffer.read(this->managed_threads);
         buffer.read(this->debug_objects);
         buffer.read_map(this->atoms);
+        buffer.read(this->clipboard);
+        buffer.read(this->accessibility);
         buffer.read_map(this->classes);
 
         buffer.read_map(this->apiset);
@@ -1442,6 +1518,21 @@ namespace sogen
             this->terminated_thread_count += thread.is_terminated() ? 1 : 0;
         }
 
+        for (auto& e : this->events | std::views::values)
+        {
+            e.waiters.restore_links(*this);
+        }
+
+        for (auto& s : this->semaphores | std::views::values)
+        {
+            s.waiters.restore_links(*this);
+        }
+
+        for (auto& m : this->mutants | std::views::values)
+        {
+            m.waiters.restore_links(*this);
+        }
+
         active_thread = this->threads.get_by_index(buffer.read<uint64_t>());
 
         for (auto& entry : this->mutants | std::views::values)
@@ -1452,6 +1543,11 @@ namespace sogen
 
     void process_context::prepare_for_state_restore(windows_emulator& win_emu)
     {
+        for (auto& device : this->devices | std::views::values)
+        {
+            device.prepare_for_state_restore(win_emu);
+        }
+
         for (auto& port : this->ports | std::views::values)
         {
             port.prepare_for_state_restore(win_emu);
@@ -1460,6 +1556,15 @@ namespace sogen
 
     void process_context::restore_after_state_restore(windows_emulator& win_emu)
     {
+        // A restored thread runs on without the thread switch that otherwise loads its vCPU's GDT.
+        for (uint32_t i = 0; i < win_emu.vcpu_count(); ++i)
+        {
+            if (auto* cpu = dynamic_cast<x86_64_cpu*>(&win_emu.vcpu(i).cpu))
+            {
+                cpu->load_gdt(this->gdt_base + i * GDT_LIMIT, GDT_LIMIT);
+            }
+        }
+
         this->section_views.restore_views(win_emu.memory);
 
         // captureCount lives in guest memory, which a snapshot taken before it was maintained restores as 0 while
@@ -1624,6 +1729,10 @@ namespace sogen
             return &threads;
         case handle_types::event:
             return &events;
+        case handle_types::dxgk_shared_object:
+            return &dxgk_shared_objects;
+        case handle_types::composition_surface:
+            return &composition_surfaces;
         case handle_types::file:
             return &files;
         case handle_types::device:
@@ -1763,7 +1872,8 @@ namespace sogen
         }
 
         return thread_handles + this->processes.handle_count() + this->managed_threads.handle_count() + this->debug_objects.handle_count() +
-               this->events.handle_count() + this->files.handle_count() + this->devices.handle_count() + this->semaphores.handle_count() +
+               this->events.handle_count() + this->dxgk_shared_objects.handle_count() + this->composition_surfaces.handle_count() +
+               this->files.handle_count() + this->devices.handle_count() + this->semaphores.handle_count() +
                this->io_completions.handle_count() + this->wait_completion_packets.handle_count() + this->worker_factories.handle_count() +
                this->jobs.handle_count() + this->thread_state_changes.handle_count() + this->registry_keys.handle_count() +
                this->mutants.handle_count() + this->timers.handle_count() + this->desktops.handle_count() +
@@ -1933,6 +2043,13 @@ namespace sogen
         return this->accumulated_thread_cycles;
     }
 
+    ULONG process_context::current_timer_resolution() const
+    {
+        // In 100 ns units: the resolution without this process' request.
+        constexpr ULONG default_timer_resolution = 0x00002710;
+        return std::min(this->timer_resolution_request.value_or(default_timer_resolution), default_timer_resolution);
+    }
+
     size_t process_context::get_live_thread_count() const
     {
         return std::count_if(threads.begin(), threads.end(), [](auto& item) { return !item.second.is_terminated(); });
@@ -2073,7 +2190,7 @@ namespace sogen
         return true;
     }
 
-    void process_context::terminate_thread(emulator_thread& thread, const NTSTATUS thread_exit_status)
+    void process_context::terminate_thread(windows_emulator& win_emu, emulator_thread& thread, const NTSTATUS thread_exit_status)
     {
         if (!thread.is_terminated())
         {
@@ -2081,14 +2198,26 @@ namespace sogen
         }
 
         thread.exit_status = thread_exit_status;
+        for (auto& other : this->threads | std::views::values)
+        {
+            other.destroy_hooks_installed_by(thread.id);
+        }
         thread.clear_raw_input();
+
+        size_t readied = 0;
         for (auto& sent : thread.pending_sent_messages)
         {
-            this->reply_to_sent_message(sent, 0);
+            if (this->reply_to_sent_message(sent, 0))
+            {
+                ++readied;
+            }
         }
         for (auto& sent : thread.active_sent_messages)
         {
-            this->reply_to_sent_message(sent, 0);
+            if (this->reply_to_sent_message(sent, 0))
+            {
+                ++readied;
+            }
             if (sent.text.scratch_text != 0)
             {
                 thread.memory_ptr->release_memory(sent.text.scratch_text, 0);
@@ -2098,11 +2227,15 @@ namespace sogen
         thread.active_sent_messages.clear();
         thread.sent_message_waits.clear();
         this->impersonate_token(thread, {});
+        thread.unlink_object_wait();
 
         for (auto& entry : this->mutants | std::views::values)
         {
             entry.abandon_if_owned_by(mutant::make_owner(this->process_id, thread.id));
+            win_emu.hand_over_mutant(entry);
         }
+
+        this->release_update_lock_of_thread(thread.id);
 
         for (auto i = this->windows.begin(); i != this->windows.end();)
         {
@@ -2114,9 +2247,13 @@ namespace sogen
 
             i->second.ref_count = 1;
             this->release_mouse_capture(i->second.handle);
+            this->release_update_lock(i->second.handle);
             this->gdi_window_surfaces.erase(static_cast<uint32_t>(i->second.handle));
             i = this->windows.erase(i).first;
         }
+
+        readied += win_emu.ready_unlisted_waiters(thread);
+        win_emu.wake_idle_vcpus(readied);
     }
 
     std::optional<uint16_t> process_context::find_atom(const std::u16string_view name)

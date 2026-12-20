@@ -4,6 +4,7 @@
 
 #include <arch_emulator.hpp>
 #include <platform/arm64_context.hpp>
+#include <optional>
 
 namespace sogen
 {
@@ -39,7 +40,8 @@ namespace sogen
         virtual void return_value(cpu_interface& cpu, uint64_t value) const = 0;
         virtual uint32_t raw_syscall_id(cpu_interface& cpu) const = 0;
         virtual uint32_t syscall_id(uint32_t raw_id) const = 0;
-        virtual uint64_t syscall_argument(cpu_interface& cpu, size_t index) const = 0;
+        virtual uint64_t syscall_argument(cpu_interface& cpu, size_t index,
+                                          std::optional<uint64_t> argument_stack_pointer = std::nullopt) const = 0;
         virtual uint64_t function_argument(cpu_interface& cpu, size_t index) const = 0;
         virtual void install_thread_environment(cpu_interface& cpu, uint64_t teb) const = 0;
         virtual uint64_t initialize_native_thread(cpu_interface& cpu, const native_thread_bootstrap& bootstrap) const = 0;

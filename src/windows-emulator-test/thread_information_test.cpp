@@ -128,4 +128,39 @@ namespace sogen::test
         emulator_object<handle>{this->emu->memory, this->storage}.write({});
         EXPECT_EQ(STATUS_SUCCESS, this->set(ThreadImpersonationToken, this->storage, sizeof(handle)));
     }
+
+    TEST_F(ThreadInformationTest, ThreadSuspendCountReportsHowOftenTheThreadIsSuspended)
+    {
+        this->emu->vcpu(0).active_thread->suspended = 2;
+
+        uint32_t return_length{};
+        ASSERT_EQ(STATUS_SUCCESS, this->query(ThreadSuspendCount, this->storage, sizeof(ULONG), return_length));
+        EXPECT_EQ(sizeof(ULONG), return_length);
+        EXPECT_EQ(2u, emulator_object<ULONG>(this->emu->memory, this->storage).read());
+    }
+
+    TEST_F(ThreadInformationTest, ThreadSuspendCountChecksTheAlignmentBeforeTheLength)
+    {
+        const auto misaligned = this->storage + 1;
+
+        const struct
+        {
+            uint64_t buffer;
+            uint32_t length;
+            NTSTATUS status;
+        } cases[] = {
+            {misaligned, sizeof(ULONG), STATUS_DATATYPE_MISALIGNMENT},
+            {misaligned, 8, STATUS_DATATYPE_MISALIGNMENT},
+            {misaligned, 2, STATUS_INFO_LENGTH_MISMATCH},
+            {this->storage, 8, STATUS_INFO_LENGTH_MISMATCH},
+            {this->storage, 0, STATUS_INFO_LENGTH_MISMATCH},
+        };
+
+        for (const auto& [buffer, length, status] : cases)
+        {
+            uint32_t return_length{};
+            EXPECT_EQ(status, this->query(ThreadSuspendCount, buffer, length, return_length)) << length;
+            EXPECT_EQ(untouched, return_length) << length;
+        }
+    }
 }

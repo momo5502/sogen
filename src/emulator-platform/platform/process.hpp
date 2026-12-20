@@ -25,6 +25,8 @@
 #define CONTEXT64_ALL \
     (CONTEXT_CONTROL_64 | CONTEXT_INTEGER_64 | CONTEXT_SEGMENTS_64 | CONTEXT_FLOATING_POINT_64 | CONTEXT_DEBUG_REGISTERS_64)
 
+#define CONTEXT32_FULL (CONTEXT_CONTROL_32 | CONTEXT_INTEGER_32 | CONTEXT_SEGMENTS_32)
+
 #define CONTEXT32_ALL                                                                                                         \
     (CONTEXT_CONTROL_32 | CONTEXT_INTEGER_32 | CONTEXT_SEGMENTS_32 | CONTEXT_FLOATING_POINT_32 | CONTEXT_DEBUG_REGISTERS_32 | \
      CONTEXT_EXTENDED_REGISTERS_32)
@@ -827,6 +829,13 @@ namespace sogen
     struct EMU_GROUP_AFFINITY64
     {
         EMULATOR_CAST(std::uint64_t, KAFFINITY) Mask;
+        WORD Group;
+        WORD Reserved[3];
+    };
+
+    struct EMU_GROUP_AFFINITY32
+    {
+        EMULATOR_CAST(std::uint32_t, KAFFINITY) Mask;
         WORD Group;
         WORD Reserved[3];
     };

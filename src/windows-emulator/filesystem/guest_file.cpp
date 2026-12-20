@@ -34,8 +34,13 @@ namespace sogen
           path_(path.lexically_normal()),
           mode_(std::move(mode)),
           io_(std::move(io)),
+          identity_(this->io_ ? file_sys.get_file_identity(this->path_, *this->io_) : std::nullopt),
           state_(file_sys.open_file_state(path_))
     {
+        if (!this->io_)
+        {
+            this->opened_stat_ = file_sys.stat(this->path_);
+        }
     }
 
     guest_file::~guest_file()
@@ -57,9 +62,11 @@ namespace sogen
             this->path_ = std::move(obj.path_);
             this->mode_ = std::move(obj.mode_);
             this->io_ = std::move(obj.io_);
+            this->identity_ = std::exchange(obj.identity_, std::nullopt);
             this->rename_target_ = std::exchange(obj.rename_target_, std::nullopt);
             this->delete_on_close_ = std::exchange(obj.delete_on_close_, false);
             this->state_ = std::move(obj.state_);
+            this->opened_stat_ = std::exchange(obj.opened_stat_, std::nullopt);
             this->posix_owner_ = std::exchange(obj.posix_owner_, 0);
         }
 
@@ -103,7 +110,17 @@ namespace sogen
 
     std::optional<struct compat_stat> guest_file::stat() const
     {
+        if (!this->io_)
+        {
+            return this->opened_stat_;
+        }
+
         return this->io_->stat();
+    }
+
+    std::optional<file_identity> guest_file::get_identity() const
+    {
+        return this->identity_;
     }
 
     void guest_file::defer_rename(const windows_path& new_path)
@@ -158,14 +175,20 @@ namespace sogen
         {
             buffer.write(this->io_->tell());
         }
+        else
+        {
+            buffer.write_optional(this->opened_stat_);
+        }
     }
 
     void guest_file::deserialize(utils::buffer_deserializer& buffer)
     {
         this->io_.reset();
+        this->identity_.reset();
         this->rename_target_.reset();
         this->delete_on_close_ = false;
         this->state_.reset();
+        this->opened_stat_.reset();
         this->posix_owner_ = 0;
 
         this->file_sys_ = &buffer.read<file_system_wrapper>().get();
@@ -203,6 +226,7 @@ namespace sogen
 
         if (!buffer.read<bool>())
         {
+            buffer.read_optional(this->opened_stat_);
             return;
         }
 
@@ -226,6 +250,7 @@ namespace sogen
         }
 
         this->io_ = std::move(result.file);
+        this->identity_ = this->file_sys_->get_file_identity(this->path_, *this->io_);
     }
 
     void guest_file::release()

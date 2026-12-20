@@ -4319,6 +4319,7 @@ struct ThreadInformationResponseT : public ::flatbuffers::NativeTable {
   typedef ThreadInformationResponse TableType;
   ProcessProtocol::ProcessError error = ProcessProtocol::ProcessError_None;
   uint64_t teb = 0;
+  bool exited = false;
 };
 
 struct ThreadInformationResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
@@ -4326,7 +4327,8 @@ struct ThreadInformationResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers
   typedef ThreadInformationResponseBuilder Builder;
   enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
     VT_ERROR = 4,
-    VT_TEB = 6
+    VT_TEB = 6,
+    VT_EXITED = 8
   };
   ProcessProtocol::ProcessError error() const {
     return static_cast<ProcessProtocol::ProcessError>(GetField<uint8_t>(VT_ERROR, 0));
@@ -4334,11 +4336,15 @@ struct ThreadInformationResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers
   uint64_t teb() const {
     return GetField<uint64_t>(VT_TEB, 0);
   }
+  bool exited() const {
+    return GetField<uint8_t>(VT_EXITED, 0) != 0;
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
            VerifyField<uint8_t>(verifier, VT_ERROR, 1) &&
            VerifyField<uint64_t>(verifier, VT_TEB, 8) &&
+           VerifyField<uint8_t>(verifier, VT_EXITED, 1) &&
            verifier.EndTable();
   }
   ThreadInformationResponseT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
@@ -4356,6 +4362,9 @@ struct ThreadInformationResponseBuilder {
   void add_teb(uint64_t teb) {
     fbb_.AddElement<uint64_t>(ThreadInformationResponse::VT_TEB, teb, 0);
   }
+  void add_exited(bool exited) {
+    fbb_.AddElement<uint8_t>(ThreadInformationResponse::VT_EXITED, static_cast<uint8_t>(exited), 0);
+  }
   explicit ThreadInformationResponseBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -4370,9 +4379,11 @@ struct ThreadInformationResponseBuilder {
 inline ::flatbuffers::Offset<ThreadInformationResponse> CreateThreadInformationResponse(
     ::flatbuffers::FlatBufferBuilder &_fbb,
     ProcessProtocol::ProcessError error = ProcessProtocol::ProcessError_None,
-    uint64_t teb = 0) {
+    uint64_t teb = 0,
+    bool exited = false) {
   ThreadInformationResponseBuilder builder_(_fbb);
   builder_.add_teb(teb);
+  builder_.add_exited(exited);
   builder_.add_error(error);
   return builder_.Finish();
 }
@@ -4737,6 +4748,7 @@ struct SessionProcessT : public ::flatbuffers::NativeTable {
   uint64_t exit_code = 0;
   uint8_t exit_kind = 0;
   uint64_t cycles = 0;
+  std::string command_line{};
 };
 
 struct SessionProcess FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
@@ -4750,7 +4762,8 @@ struct SessionProcess FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_EXITED = 12,
     VT_EXIT_CODE = 14,
     VT_EXIT_KIND = 16,
-    VT_CYCLES = 18
+    VT_CYCLES = 18,
+    VT_COMMAND_LINE = 20
   };
   uint32_t process_id() const {
     return GetField<uint32_t>(VT_PROCESS_ID, 0);
@@ -4776,6 +4789,9 @@ struct SessionProcess FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   uint64_t cycles() const {
     return GetField<uint64_t>(VT_CYCLES, 0);
   }
+  const ::flatbuffers::String *command_line() const {
+    return GetPointer<const ::flatbuffers::String *>(VT_COMMAND_LINE);
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
@@ -4787,6 +4803,8 @@ struct SessionProcess FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyField<uint64_t>(verifier, VT_EXIT_CODE, 8) &&
            VerifyField<uint8_t>(verifier, VT_EXIT_KIND, 1) &&
            VerifyField<uint64_t>(verifier, VT_CYCLES, 8) &&
+           VerifyOffset(verifier, VT_COMMAND_LINE) &&
+           verifier.VerifyString(command_line()) &&
            verifier.EndTable();
   }
   SessionProcessT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
@@ -4822,6 +4840,9 @@ struct SessionProcessBuilder {
   void add_cycles(uint64_t cycles) {
     fbb_.AddElement<uint64_t>(SessionProcess::VT_CYCLES, cycles, 0);
   }
+  void add_command_line(::flatbuffers::Offset<::flatbuffers::String> command_line) {
+    fbb_.AddOffset(SessionProcess::VT_COMMAND_LINE, command_line);
+  }
   explicit SessionProcessBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -4842,17 +4863,44 @@ inline ::flatbuffers::Offset<SessionProcess> CreateSessionProcess(
     bool exited = false,
     uint64_t exit_code = 0,
     uint8_t exit_kind = 0,
-    uint64_t cycles = 0) {
+    uint64_t cycles = 0,
+    ::flatbuffers::Offset<::flatbuffers::String> command_line = 0) {
   SessionProcessBuilder builder_(_fbb);
   builder_.add_cycles(cycles);
   builder_.add_exit_code(exit_code);
   builder_.add_compatibility_environment(compatibility_environment);
   builder_.add_native_environment(native_environment);
+  builder_.add_command_line(command_line);
   builder_.add_parent_process_id(parent_process_id);
   builder_.add_process_id(process_id);
   builder_.add_exit_kind(exit_kind);
   builder_.add_exited(exited);
   return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<SessionProcess> CreateSessionProcessDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint32_t process_id = 0,
+    uint32_t parent_process_id = 0,
+    uint64_t native_environment = 0,
+    uint64_t compatibility_environment = 0,
+    bool exited = false,
+    uint64_t exit_code = 0,
+    uint8_t exit_kind = 0,
+    uint64_t cycles = 0,
+    const char *command_line = nullptr) {
+  auto command_line__ = command_line ? _fbb.CreateString(command_line) : 0;
+  return ProcessProtocol::CreateSessionProcess(
+      _fbb,
+      process_id,
+      parent_process_id,
+      native_environment,
+      compatibility_environment,
+      exited,
+      exit_code,
+      exit_kind,
+      cycles,
+      command_line__);
 }
 
 ::flatbuffers::Offset<SessionProcess> CreateSessionProcess(::flatbuffers::FlatBufferBuilder &_fbb, const SessionProcessT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
@@ -6722,6 +6770,7 @@ inline void ThreadInformationResponse::UnPackTo(ThreadInformationResponseT *_o, 
   (void)_resolver;
   { auto _e = error(); _o->error = _e; }
   { auto _e = teb(); _o->teb = _e; }
+  { auto _e = exited(); _o->exited = _e; }
 }
 
 inline ::flatbuffers::Offset<ThreadInformationResponse> CreateThreadInformationResponse(::flatbuffers::FlatBufferBuilder &_fbb, const ThreadInformationResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
@@ -6734,10 +6783,12 @@ inline ::flatbuffers::Offset<ThreadInformationResponse> ThreadInformationRespons
   struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const ThreadInformationResponseT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
   auto _error = _o->error;
   auto _teb = _o->teb;
+  auto _exited = _o->exited;
   return ProcessProtocol::CreateThreadInformationResponse(
       _fbb,
       _error,
-      _teb);
+      _teb,
+      _exited);
 }
 
 inline SuspendThreadRequestT *SuspendThreadRequest::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
@@ -6891,6 +6942,7 @@ inline void SessionProcess::UnPackTo(SessionProcessT *_o, const ::flatbuffers::r
   { auto _e = exit_code(); _o->exit_code = _e; }
   { auto _e = exit_kind(); _o->exit_kind = _e; }
   { auto _e = cycles(); _o->cycles = _e; }
+  { auto _e = command_line(); if (_e) _o->command_line = _e->str(); }
 }
 
 inline ::flatbuffers::Offset<SessionProcess> CreateSessionProcess(::flatbuffers::FlatBufferBuilder &_fbb, const SessionProcessT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
@@ -6909,6 +6961,7 @@ inline ::flatbuffers::Offset<SessionProcess> SessionProcess::Pack(::flatbuffers:
   auto _exit_code = _o->exit_code;
   auto _exit_kind = _o->exit_kind;
   auto _cycles = _o->cycles;
+  auto _command_line = _o->command_line.empty() ? 0 : _fbb.CreateString(_o->command_line);
   return ProcessProtocol::CreateSessionProcess(
       _fbb,
       _process_id,
@@ -6918,7 +6971,8 @@ inline ::flatbuffers::Offset<SessionProcess> SessionProcess::Pack(::flatbuffers:
       _exited,
       _exit_code,
       _exit_kind,
-      _cycles);
+      _cycles,
+      _command_line);
 }
 
 inline SessionRequestT::SessionRequestT(const SessionRequestT &o)

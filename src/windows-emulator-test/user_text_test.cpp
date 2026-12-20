@@ -20,7 +20,7 @@ namespace sogen::syscalls
                                       UINT remove_message);
     BOOL handle_NtUserDefSetText(const syscall_context& c, hwnd window, emulator_object<LARGE_STRING> text);
     NTSTATUS handle_NtGetNlsSectionPtr(const syscall_context& c, ULONG section_type, ULONG section_data, emulator_pointer context_data,
-                                       emulator_object<uint64_t> section_pointer, emulator_object<ULONG> section_size);
+                                       emulator_object<uint64_t> section_pointer, emulator_object<uint64_t> section_size);
 }
 
 namespace sogen::test
@@ -259,12 +259,37 @@ namespace sogen::test
         this->emu->memory.write_memory(output, std::array<char16_t, 4>{u'#', u'#', u'#', u'#'});
         (void)this->call_message(WM_GETTEXT, 3, output, FALSE);
         const auto args = this->callback_arguments();
-        EXPECT_EQ(args.w_param, 5);
+        EXPECT_EQ(args.w_param, 6);
         this->emu->memory.write_memory(args.l_param, "\xD6\xD0\xCE\xC4", 5);
         auto frame = this->finish_callback();
         EXPECT_EQ(this->complete_message(frame, WM_GETTEXT, 3, output, FALSE, 4), 2);
         EXPECT_EQ(read_string<char16_t>(this->emu->memory, output), u"\x4E2D\x6587");
         EXPECT_EQ(this->emu->memory.read_memory<char16_t>(output + 6), u'#');
+    }
+
+    TEST_F(UserTextTest, WideCallerDoublesAnsiScratchCapacityOnASingleByteCodePage)
+    {
+        this->emu->process.ansi_code_page = code_page{make_sbcs_code_page()};
+        this->use_custom_procedure(false);
+        const auto output = this->allocate_buffer();
+        (void)this->call_message(WM_GETTEXT, 3, output, FALSE);
+        ASSERT_FALSE(this->context().thread().callback_stack.empty());
+        const auto args = this->callback_arguments();
+        EXPECT_EQ(args.w_param, 6u);
+        this->emu->memory.write_memory(args.l_param, "abcde", 6);
+        auto frame = this->finish_callback();
+        EXPECT_EQ(this->complete_message(frame, WM_GETTEXT, 3, output, FALSE, 5), 2);
+        EXPECT_EQ(read_string<char16_t>(this->emu->memory, output), u"ab");
+    }
+
+    TEST_F(UserTextTest, WideCallerWithOverflowingAnsiCapacityDoesNotDispatch)
+    {
+        this->use_custom_procedure(false);
+        const auto output = this->allocate_buffer();
+        this->emu->memory.write_memory(output, u'#');
+        EXPECT_EQ(this->call_message(WM_GETTEXT, uint64_t{1} << 63, output, FALSE), 0);
+        EXPECT_TRUE(this->context().thread().callback_stack.empty());
+        EXPECT_EQ(this->emu->memory.read_memory<char16_t>(output), u'#');
     }
 
     TEST_F(UserTextTest, CrossThreadWideCallerReceivesFullDbcsText)
@@ -275,7 +300,7 @@ namespace sogen::test
         auto& sender = this->dispatch_cross_thread_message(WM_GETTEXT, 5, output, FALSE);
         ASSERT_FALSE(this->context().thread().callback_stack.empty());
         const auto args = this->callback_arguments();
-        ASSERT_GT(args.w_param, 0u);
+        ASSERT_EQ(args.w_param, 10u);
         ASSERT_NE(args.l_param, output);
 
         constexpr std::string_view title = "\xD6\xD0\xCE\xC4\xD6\xD0";
@@ -421,7 +446,7 @@ namespace sogen::test
                                                               {this->emu->memory, output + 8}),
                           STATUS_SUCCESS);
                 const auto address = this->emu->memory.read_memory<uint64_t>(output);
-                const auto length = this->emu->memory.read_memory<ULONG>(output + 8);
+                const auto length = this->emu->memory.read_memory<uint64_t>(output + 8);
                 EXPECT_EQ(this->emu->memory.read_memory<uint16_t>(address + 2), id);
                 if (wow64)
                 {
@@ -439,7 +464,7 @@ namespace sogen::test
         EXPECT_EQ(syscalls::handle_NtGetNlsSectionPtr(this->context(), 11, 936, 0, {this->emu->memory, pointer}, {this->emu->memory, size}),
                   STATUS_SUCCESS);
         const auto address = this->emu->memory.read_memory<uint64_t>(pointer);
-        const auto length = this->emu->memory.read_memory<ULONG>(size);
+        const auto length = this->emu->memory.read_memory<uint64_t>(size);
         EXPECT_LT(address, uint64_t{0x100000000});
         EXPECT_LE(address + length, uint64_t{0x100000000});
         const auto expected = make_dbcs_code_page();

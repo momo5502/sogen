@@ -80,9 +80,10 @@ namespace sogen
                 return raw_id & 0x3FFF;
             }
 
-            uint64_t syscall_argument(cpu_interface& cpu, const size_t index) const override
+            uint64_t syscall_argument(cpu_interface& cpu, const size_t index,
+                                      const std::optional<uint64_t> argument_stack_pointer) const override
             {
-                return get_function_argument_x64_syscall(require_cpu<x86_64_cpu>(cpu), index);
+                return get_function_argument_x64_syscall(require_cpu<x86_64_cpu>(cpu), index, argument_stack_pointer);
             }
 
             uint64_t function_argument(cpu_interface& cpu, const size_t index) const override
@@ -104,13 +105,19 @@ namespace sogen
                 const auto loader_sp = align_down(context_address - 0x10, 0x10) + 8;
 
                 install_thread_environment(cpu, bootstrap.teb);
-                native.reg<uint16_t>(x86_register::fpcw, 0x037F);
-                native.reg<uint32_t>(x86_register::mxcsr, 0x1F80);
+                native.reg<uint16_t>(x86_register::fpcw, cpu_context::initial_x87_control);
+                native.reg<uint32_t>(x86_register::mxcsr, cpu_context::initial_mxcsr);
+                native.reg<uint16_t>(x86_register::fptag, cpu_context::x87_stack_empty);
                 native.reg(x86_register::rsp, initial_sp);
+                // KiInitializeContextThread puts a new thread's context, whose EFlags is 0, through KxContextToKframes:
+                // its trap frame's EFlags holds IF only. PspInitializeThunkContext hands LdrInitializeThunk that frame
+                // as its CONTEXT.
+                native.reg<uint32_t>(x86_register::eflags, cpu_context::eflags_interrupt | cpu_context::eflags_always_one);
 
                 CONTEXT64 context{};
                 context.ContextFlags = CONTEXT64_ALL;
                 cpu_context::save(native, context);
+                context.EFlags = cpu_context::eflags_interrupt;
                 context.Rip = bootstrap.rtl_user_thread_start;
                 context.Rcx = bootstrap.start_address;
                 context.Rdx = bootstrap.argument;
@@ -122,11 +129,12 @@ namespace sogen
                 return context_address;
             }
 
+            // Windows enters the callback with the syscall's return address (after the SYSCALL) in R10.
             void redirect_instrumentation_callback(cpu_interface& cpu, const uint64_t callback) const override
             {
-                const auto previous_ip = instruction_pointer(cpu);
+                const auto return_address = instruction_pointer(cpu) + syscall_abi().syscall_instruction_size();
                 rewind_syscall(cpu, callback);
-                require_cpu<x86_64_cpu>(cpu).reg(x86_register::r10, previous_ip);
+                require_cpu<x86_64_cpu>(cpu).reg(x86_register::r10, return_address);
             }
         };
 
@@ -188,24 +196,26 @@ namespace sogen
                 return raw_id;
             }
 
-            uint64_t syscall_argument(cpu_interface& cpu, const size_t index) const override
-            {
-                return function_argument(cpu, index);
-            }
-
-            uint64_t function_argument(cpu_interface& cpu, const size_t index) const override
+            uint64_t syscall_argument(cpu_interface& cpu, const size_t index,
+                                      const std::optional<uint64_t> argument_stack_pointer) const override
             {
                 auto& native = require_cpu<arm64_cpu>(cpu);
                 if (index < 8)
                 {
                     return native.reg(static_cast<arm64_register>(static_cast<int>(arm64_register::x0) + index));
                 }
+                const auto stack = argument_stack_pointer ? *argument_stack_pointer : native.read_stack_pointer();
                 const auto offset = index - 8;
-                if (offset > (UINT64_MAX - native.read_stack_pointer()) / sizeof(uint64_t))
+                if (offset > (UINT64_MAX - stack) / sizeof(uint64_t))
                 {
                     throw std::out_of_range("ARM64 argument index exceeds the guest address space");
                 }
-                return native.read_memory<uint64_t>(native.read_stack_pointer() + offset * sizeof(uint64_t));
+                return native.read_memory<uint64_t>(stack + offset * sizeof(uint64_t));
+            }
+
+            uint64_t function_argument(cpu_interface& cpu, const size_t index) const override
+            {
+                return syscall_argument(cpu, index, std::nullopt);
             }
 
             void install_thread_environment(cpu_interface& cpu, const uint64_t teb) const override

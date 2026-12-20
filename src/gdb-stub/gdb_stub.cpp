@@ -10,6 +10,7 @@
 
 #include "async_handler.hpp"
 #include "connection_handler.hpp"
+#include "command_parser.hpp"
 
 using namespace std::literals;
 
@@ -79,6 +80,7 @@ namespace sogen::gdb_stub
             debugging_handler& handler;
             debugging_state& state;
             async_handler& async;
+            command_parser& parser;
         };
 
         network::tcp_client_socket accept_client(const network::address& bind_address, const utils::optional_function<bool()>& should_stop)
@@ -406,6 +408,19 @@ namespace sogen::gdb_stub
             }
         }
 
+        void process_rcmd(const debugging_context& c, const std::string_view cmd)
+        {
+            c.parser.parse(cmd);
+            const auto output = c.parser.get_output();
+            send_output(c, output);
+            if (!output.ends_with('\n'))
+            {
+                // force gdb to display the prompt on a new line
+                send_output(c, "\n");
+            }
+            c.connection.send_reply("OK");
+        }
+
         void process_query(const debugging_context& c, const std::string_view payload)
         {
             const auto [name, args] = split_string(payload, ':');
@@ -468,6 +483,12 @@ namespace sogen::gdb_stub
 
                 const auto address = c.handler.get_thread_teb_addr(thread_id);
                 c.connection.send_reply(utils::string::to_hex_number(address));
+            }
+            else if (name.starts_with("Rcmd,"))
+            {
+                const auto& [_, hex_cmd] = split_string(name, ',');
+                const auto cmd = utils::string::from_hex_string<std::string>(hex_cmd);
+                process_rcmd(c, cmd);
             }
             else
             {
@@ -1156,13 +1177,21 @@ namespace sogen::gdb_stub
 
         debugging_state state{};
         connection_handler connection{client, should_stop};
+        command_parser parser{"Remote gdb commands"};
 
         debugging_context c{
             .connection = connection,
             .handler = handler,
             .state = state,
             .async = async,
+            .parser = parser,
         };
+
+        parser.set_immediate_output_callback([&c](const std::string_view text) { //
+            send_output(c, text);
+        });
+
+        const auto registration = c.handler.add_remote_commands(c.parser);
 
         while (!should_stop())
         {

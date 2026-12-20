@@ -65,12 +65,16 @@ namespace sogen
 
         // SIGILL si_code
         constexpr int LINUX_ILL_ILLOPC = 1; // illegal opcode
+        constexpr int LINUX_ILL_ILLOPN = 2; // illegal operand
 
         // SIGFPE si_code
         constexpr int LINUX_FPE_INTDIV = 1; // integer divide by zero
 
         // SIGTRAP si_code
         constexpr int LINUX_TRAP_BRKPT = 1; // process breakpoint
+
+        // x86 trap numbers (arch/x86/include/asm/trapnr.h)
+        constexpr uint64_t LINUX_X86_TRAP_UD = 6;
     }
 
     // Linux kernel sigaction structure (as seen by the kernel on x86-64)
@@ -207,11 +211,18 @@ namespace sogen
         // Returns false if the signal caused default action (process termination).
         bool deliver_signal(linux_emulator& emu, int signum, uint64_t fault_addr = 0, int si_code = 0);
 
+        // Deliver a signal a processor fault raises. As force_sig_fault does on Linux, an ignored or blocked signal
+        // falls back to its default action and is unblocked, so it cannot be skipped.
+        bool force_fault_signal(linux_emulator& emu, int signum, uint64_t fault_addr, int si_code, uint64_t trap_number);
+
         // Restore context from a signal frame on the stack (called by sys_rt_sigreturn).
         static void sigreturn(linux_emulator& emu);
 
         void serialize(utils::buffer_serializer& buffer) const;
         void deserialize(utils::buffer_deserializer& buffer);
+
+      private:
+        bool deliver(linux_emulator& emu, int signum, uint64_t fault_addr, int si_code, uint64_t trap_number);
     };
 
 } // namespace sogen

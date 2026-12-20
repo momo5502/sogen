@@ -8,6 +8,8 @@ option(SOGEN_ENABLE_FUZZING "Build the host-side handler fuzzers (libFuzzer); in
 option(SOGEN_ENABLE_CLANG_TIDY "Enable clang-tidy checks" OFF)
 option(SOGEN_ENABLE_LTO "Enable interprocedural optimization (LTO/IPO)" OFF)
 option(SOGEN_ENABLE_RUST_CODE "Enable code parts written in rust" ON)
+option(SOGEN_ENABLE_UMI_BACKEND "Build the umi backend where it can run (x86-64 Windows, MSVC, Rust)" ON)
+option(SOGEN_ENABLE_SYMBOLS "Enable PDB and MAP symbol support" ON)
 option(SOGEN_ENABLE_REFLECTION "Enable reflection using the reflect library" ON)
 option(SOGEN_ENABLE_SCCACHE "Cache compilations with sccache when it is installed" ON)
 option(SOGEN_ENABLE_SDL3 "Enable SDL3 host UI and audio backends" ON)
@@ -81,7 +83,7 @@ endif()
 # platform. Enabled automatically when those hold and the submodule is checked out.
 if((CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64|ARM64") AND (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
    AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/deps/FEX/CMakeLists.txt"
-   AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|Android)$")
+   AND CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|Android|iOS)$")
   set(SOGEN_ENABLE_FEX ON)
   message(STATUS "FEX backend: enabled (ARM64 ${CMAKE_SYSTEM_NAME} + Clang, deps/FEX present)")
 else()

@@ -46,6 +46,55 @@ namespace sogen
         }
     };
 
+    enum class window_activation_stage : uint8_t
+    {
+        idle,
+        notify_child,
+        deactivate_frame,
+        deactivate,
+        change_active_window,
+        reorder,
+        notify_application,
+        activate_frame,
+        activate,
+        move_focus,
+        kill_focus,
+        set_focus,
+    };
+
+    struct window_activation_data
+    {
+        hwnd window{};
+        hwnd previous_active{};
+        hwnd previous_focus{};
+        hwnd next_focus{};
+        uint64_t reorder_window_pos{};
+        window_activation_stage stage{};
+        bool notifies_application{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->window);
+            buffer.write(this->previous_active);
+            buffer.write(this->previous_focus);
+            buffer.write(this->next_focus);
+            buffer.write(this->reorder_window_pos);
+            buffer.write(this->stage);
+            buffer.write(this->notifies_application);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->window);
+            buffer.read(this->previous_active);
+            buffer.read(this->previous_focus);
+            buffer.read(this->next_focus);
+            buffer.read(this->reorder_window_pos);
+            buffer.read(this->stage);
+            buffer.read(this->notifies_application);
+        }
+    };
+
     struct window_show_data
     {
         hwnd handle{};
@@ -65,6 +114,10 @@ namespace sogen
         std::vector<qmsg> descendant_message_queue{};
         hdc descendant_erase_background_dc{};
 
+        window_activation_data activation{};
+        std::optional<size_t> activation_queue_size{};
+        std::optional<LONG> show_command_after_activation{};
+
         void serialize(utils::buffer_serializer& buffer) const
         {
             buffer.write(this->handle);
@@ -81,6 +134,9 @@ namespace sogen
             buffer.write_vector(this->visible_descendants);
             buffer.write_vector(this->descendant_message_queue);
             buffer.write(this->descendant_erase_background_dc);
+            this->activation.serialize(buffer);
+            buffer.write_optional(this->activation_queue_size);
+            buffer.write_optional(this->show_command_after_activation);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -99,6 +155,9 @@ namespace sogen
             buffer.read_vector(this->visible_descendants);
             buffer.read_vector(this->descendant_message_queue);
             buffer.read(this->descendant_erase_background_dc);
+            this->activation.deserialize(buffer);
+            buffer.read_optional(this->activation_queue_size);
+            buffer.read_optional(this->show_command_after_activation);
         }
     };
 
@@ -106,6 +165,7 @@ namespace sogen
     {
         cbt_create,
         creation_messages,
+        min_max_info,
     };
 
     struct window_create_state : completion_state
@@ -120,6 +180,9 @@ namespace sogen
         std::vector<uint64_t> converted_create_struct_text{};
         std::vector<qmsg> message_queue{};
         window_show_data show_data{};
+        int requested_width{};
+        int requested_height{};
+        std::optional<uint8_t> show_command{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -134,6 +197,9 @@ namespace sogen
             buffer.write_vector(this->converted_create_struct_text);
             buffer.write_vector(this->message_queue);
             this->show_data.serialize(buffer);
+            buffer.write(this->requested_width);
+            buffer.write(this->requested_height);
+            buffer.write_optional(this->show_command);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -148,6 +214,9 @@ namespace sogen
             buffer.read_vector(this->converted_create_struct_text);
             buffer.read_vector(this->message_queue);
             this->show_data.deserialize(buffer);
+            buffer.read(this->requested_width);
+            buffer.read(this->requested_height);
+            buffer.read_optional(this->show_command);
         }
     };
 
@@ -168,6 +237,8 @@ namespace sogen
         std::vector<qmsg> message_queue{};
         window_destroy_phase phase{window_destroy_phase::messages};
         bool unlink_pending{true};
+        bool is_direct_target{};
+        bool owned_windows_pending{};
         uint64_t pending_window_pos_address{};
 
         void serialize(utils::buffer_serializer& buffer) const
@@ -179,6 +250,8 @@ namespace sogen
             buffer.write_vector(this->message_queue);
             buffer.write(this->phase);
             buffer.write(this->unlink_pending);
+            buffer.write(this->is_direct_target);
+            buffer.write(this->owned_windows_pending);
             buffer.write(this->pending_window_pos_address);
         }
 
@@ -191,6 +264,8 @@ namespace sogen
             buffer.read_vector(this->message_queue);
             buffer.read(this->phase);
             buffer.read(this->unlink_pending);
+            buffer.read(this->is_direct_target);
+            buffer.read(this->owned_windows_pending);
             buffer.read(this->pending_window_pos_address);
         }
     };
@@ -257,6 +332,8 @@ namespace sogen
         emulator_stack_allocation changed_window_pos_alloc{};
         std::vector<qmsg> message_queue{};
         bool position_applied{};
+        hwnd activation_window{};
+        window_activation_data activation{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -265,6 +342,8 @@ namespace sogen
             buffer.write(this->changed_window_pos_alloc);
             buffer.write_vector(this->message_queue);
             buffer.write(this->position_applied);
+            buffer.write(this->activation_window);
+            this->activation.serialize(buffer);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -273,36 +352,42 @@ namespace sogen
             buffer.read(this->changed_window_pos_alloc);
             buffer.read_vector(this->message_queue);
             buffer.read(this->position_applied);
+            buffer.read(this->activation_window);
+            this->activation.deserialize(buffer);
         }
     };
 
-    struct deferred_window_position_state : window_position_state
+    struct deferred_window_position_state : completion_state
     {
         std::vector<EMU_WINDOWPOS> positions{};
         size_t next_position{};
-        hwnd current_window{};
+        emulator_stack_allocation window_pos_alloc{};
+        std::vector<window_position_state> changes{};
+        size_t next_change{};
+        hwnd activation_window{};
+        window_activation_data activation{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
-            buffer.write(this->window_pos_alloc);
-            buffer.write(this->changed_window_pos_alloc);
-            buffer.write_vector(this->message_queue);
-            buffer.write(this->position_applied);
             buffer.write_vector(this->positions);
             buffer.write(this->next_position);
-            buffer.write(this->current_window);
+            buffer.write(this->window_pos_alloc);
+            buffer.write_vector(this->changes);
+            buffer.write(this->next_change);
+            buffer.write(this->activation_window);
+            this->activation.serialize(buffer);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
-            buffer.read(this->window_pos_alloc);
-            buffer.read(this->changed_window_pos_alloc);
-            buffer.read_vector(this->message_queue);
-            buffer.read(this->position_applied);
             buffer.read_vector(this->positions);
             buffer.read(this->next_position);
-            buffer.read(this->current_window);
+            buffer.read(this->window_pos_alloc);
+            buffer.read_vector(this->changes);
+            buffer.read(this->next_change);
+            buffer.read(this->activation_window);
+            this->activation.deserialize(buffer);
         }
     };
 
@@ -337,6 +422,8 @@ namespace sogen
         bool dispatching_nested_send{};
         bool destroying_window{};
         window_destroy_data destruction{};
+        emulator_stack_allocation min_max_info_alloc{};
+        uint64_t result_info{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
@@ -348,6 +435,8 @@ namespace sogen
             buffer.write(this->dispatching_nested_send);
             buffer.write(this->destroying_window);
             this->destruction.serialize(buffer);
+            buffer.write(this->min_max_info_alloc);
+            buffer.write(this->result_info);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -359,6 +448,48 @@ namespace sogen
             buffer.read(this->dispatching_nested_send);
             buffer.read(this->destroying_window);
             this->destruction.deserialize(buffer);
+            buffer.read(this->min_max_info_alloc);
+            buffer.read(this->result_info);
+        }
+    };
+
+    struct foreground_activation_state : completion_state
+    {
+        enum class phase : uint8_t
+        {
+            deactivate_window,
+            change_foreground,
+            activate_application,
+            activate_frame,
+            activate_window,
+            change_focus,
+            notify_focus,
+            done,
+        };
+
+        hwnd target{};
+        hwnd previous{};
+        hwnd previous_focus{};
+        std::vector<hwnd> app_windows{};
+        phase next{};
+
+      private:
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write(this->target);
+            buffer.write(this->previous);
+            buffer.write(this->previous_focus);
+            buffer.write(this->app_windows);
+            buffer.write(this->next);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read(this->target);
+            buffer.read(this->previous);
+            buffer.read(this->previous_focus);
+            buffer.read(this->app_windows);
+            buffer.read(this->next);
         }
     };
 
@@ -426,6 +557,25 @@ namespace sogen
         {
             buffer.read(this->callback);
             buffer.read(this->message);
+        }
+    };
+
+    struct hook_call_state : completion_state
+    {
+        int hook_id{};
+        std::vector<uint64_t> converted_text{};
+
+      private:
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write(this->hook_id);
+            buffer.write_vector(this->converted_text);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read(this->hook_id);
+            buffer.read_vector(this->converted_text);
         }
     };
 

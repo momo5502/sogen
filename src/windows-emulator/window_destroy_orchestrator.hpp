@@ -29,6 +29,8 @@ namespace sogen
         std::optional<window_destroy_step> advance() const;
 
       private:
+        std::optional<window_destroy_step> advance_nc_destroy() const;
+        const window* next_owned_window(const window& owner) const;
         hwnd find_window_by_guest_pointer(uint64_t window_ptr) const;
         void unlink_window_from_parent_and_siblings(const window& win) const;
         window_destroy_frame make_frame(const window& win, bool is_direct_target) const;

@@ -10,6 +10,10 @@ if (SOGEN_ENABLE_RUST)
   add_subdirectory(icicle-emulator)
 endif()
 
+if (SOGEN_ENABLE_UMI)
+  add_subdirectory(umi-emulator)
+endif()
+
 if (NOT MINGW AND MSVC AND CMAKE_SIZEOF_VOID_P EQUAL 8)
   if(CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "ARM64")
     add_subdirectory(whp-arm64-emulator)
@@ -22,7 +26,7 @@ if (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT ANDROID AND CMAKE_SYSTEM_PROCESSO
   add_subdirectory(kvm-emulator)
 endif()
 
-# SOGEN_ENABLE_FEX is resolved at the top level (ARM64 Linux/Darwin/Android + Clang + FEXCore available).
+# SOGEN_ENABLE_FEX is resolved at the top level (ARM64 Linux/Darwin/Android/iOS + Clang + FEXCore available).
 if (SOGEN_ENABLE_FEX)
   add_subdirectory(fex-emulator)
 endif()

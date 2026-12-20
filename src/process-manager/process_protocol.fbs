@@ -276,6 +276,7 @@ table ThreadInformationRequest {
 table ThreadInformationResponse {
     error: ProcessError = None;
     teb: ulong;
+    exited: bool;
 }
 
 table SuspendThreadRequest {
@@ -313,6 +314,7 @@ table SessionProcess {
     exit_code: ulong;
     exit_kind: ubyte;
     cycles: ulong;
+    command_line: string;
 }
 
 enum SessionOperation : ubyte { Lookup, Reserve, Publish, Discard, Exit, Refresh, AllocateThread }

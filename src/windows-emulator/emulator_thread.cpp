@@ -4,8 +4,11 @@
 #include "cpu_context.hpp"
 #include "process_context.hpp"
 #include "io_completion_wait.hpp"
+#include "worker_factory_support.hpp"
 #include "debug_object.hpp"
+#include "object_wait_list.hpp"
 #include "syscall_utils.hpp"
+#include "window_hooks.hpp"
 
 namespace sogen
 {
@@ -18,12 +21,14 @@ namespace sogen
         result.is_wow64_process = process.identity.compatibility_environment != 0;
         result.native_environment = process.identity.native_environment;
         result.compatibility_environment = process.identity.compatibility_environment;
+        result.command_line = u8_to_u16(process.identity.command_line);
         return result;
     }
 
     namespace
     {
         constexpr uint32_t k_client_thread_info_sending_message = 0x2;
+        constexpr size_t k_client_info_fs_hooks_offset = 7 * sizeof(uint64_t);
 
         enum class wait_state
         {
@@ -35,7 +40,7 @@ namespace sogen
         void setup_wow64_fs_segment(memory_manager& memory, uint64_t teb32_addr, uint64_t gdt_base)
         {
             const uint64_t base = teb32_addr;
-            const uint32_t limit = 0xFFF; // 4KB - size of TEB32 (matching Windows)
+            const uint32_t limit = 0xFFF; // 4 KiB - 1 (Windows WOW64 FS limit).
 
             // Build the GDT descriptor matching Windows format exactly
             // Format: | Base[31:24] | G|D|L|AVL | Limit[19:16] | P|DPL|S|Type | Base[23:16] | Base[15:0] | Limit[15:0] |
@@ -468,7 +473,7 @@ namespace sogen
                 // nothing, so re-signaling one would undo another process's reset.
                 if (auto* event = c.events.get_by_index(ref.index); event && event->type == SynchronizationEvent)
                 {
-                    event->set_signaled(true);
+                    win_emu.signal_event(*event);
                 }
                 break;
 
@@ -476,13 +481,14 @@ namespace sogen
                 if (auto* mutant = c.mutants.get_by_index(ref.index))
                 {
                     mutant->unlock_and_restore(mutant::make_owner(c.process_id, current_thread_id), taken_as == wait_state::abandoned);
+                    win_emu.hand_over_mutant(*mutant);
                 }
                 break;
 
             case handle_types::semaphore:
                 if (auto* semaphore = c.semaphores.get_by_index(ref.index))
                 {
-                    std::ignore = semaphore->release(1);
+                    win_emu.wake_idle_vcpus(release_semaphore_units(*semaphore, semaphore->release(1).first));
                 }
                 break;
 
@@ -806,7 +812,7 @@ namespace sogen
 
         // Calculate required GS segment size for WOW64 (64-bit TEB + 32-bit TEB)
         constexpr auto teb64_size = sizeof(TEB64);
-        constexpr auto teb32_size = sizeof(TEB32); // 4120 bytes
+        constexpr auto teb32_size = sizeof(TEB32);
         constexpr auto wow_teb_offset = page_align_up(teb64_size);
         const uint64_t required_gs_size = teb64_size + wow_teb_offset + teb32_size; // Need space for both TEBs
         const auto actual_gs_size =
@@ -997,21 +1003,20 @@ namespace sogen
             // EFlags - standard initial flags
             ctx.Context.EFlags = 0x202; // IF (Interrupt Flag) set
 
-            // Seed WOW64 floating-point state with sane defaults
             memset(&ctx.Context.FloatSave, 0, sizeof(ctx.Context.FloatSave));
-            ctx.Context.FloatSave.ControlWord = 0x037F;
+            ctx.Context.FloatSave.ControlWord = cpu_context::initial_x87_control;
             ctx.Context.FloatSave.StatusWord = 0;
             ctx.Context.FloatSave.TagWord = 0xFFFF;
             ctx.Context.FloatSave.Cr0NpxState = 0;
 
             XMM_SAVE_AREA32 xmm_state{};
-            xmm_state.ControlWord = 0x037F;
+            xmm_state.ControlWord = cpu_context::initial_x87_control;
             xmm_state.StatusWord = 0;
             // FXSAVE abridged x87 tag: 1 bit per register, 1=valid, 0=empty. A fresh FPU has an empty stack,
             // so this must be 0x00. 0xFF marks all 8 registers valid (a full stack), which makes the first
             // guest x87 FLD overflow and produce the x87 indefinite (NaN) under hardware (WHP) execution.
             xmm_state.TagWord = 0x00;
-            xmm_state.MxCsr = 0x1F80;
+            xmm_state.MxCsr = cpu_context::initial_mxcsr;
             xmm_state.MxCsr_Mask = 0xFFFFFFFF;
 
             memset(&ctx.Context.ExtendedRegisters, 0, sizeof(ctx.Context.ExtendedRegisters));
@@ -1041,7 +1046,7 @@ namespace sogen
             return true;
         }
 
-        if (this->get_message_hook)
+        if (this->newest_hook(k_wh_getmessage))
         {
             const auto& wait = *this->await_msg;
             return this->peek_pending_message(win_emu, wait.hwnd_filter, wait.filter_min, wait.filter_max).has_value();
@@ -1066,6 +1071,8 @@ namespace sogen
     {
         ++this->ended_waits;
         this->pending_status = status;
+        this->unlink_object_wait();
+        this->user_apc_ended_wait = false;
         this->message_wait_return_register.reset();
         this->await_time = {};
         this->await_objects = {};
@@ -1086,6 +1093,17 @@ namespace sogen
         }
 
         this->waiting_for_alert = false;
+    }
+
+    void emulator_thread::end_wait_with_alert()
+    {
+        // KeRemoveQueueEx ends the wait with one entry, the alert's status, whose count NtRemoveIoCompletionEx stores under
+        // try: a count it cannot store ends the call with the store's fault instead.
+        const auto& wait = this->await_io_completion;
+        const auto stored = wait && wait->type == io_completion_wait_type::remove_multiple && !wait->worker_factory
+                                ? io_completion_wait::write_status_entry_count(*this->memory_ptr, this, wait->entries_removed_ptr)
+                                : STATUS_SUCCESS;
+        this->mark_as_ready(stored == STATUS_SUCCESS ? STATUS_ALERTED : stored);
     }
 
     user_timer* emulator_thread::find_user_timer(const hwnd hwnd, const uint64_t timer_id)
@@ -1463,11 +1481,21 @@ namespace sogen
         this->last_raw_input_.reset();
     }
 
-    // Activating a window moves the keyboard focus to it; losing activation takes the focus away.
-    void emulator_thread::set_active_window(const hwnd window)
+    void emulator_thread::set_active_window(const hwnd window, const bool update_focus)
     {
         this->active_window = window;
-        this->focus_window = window;
+        if (update_focus)
+        {
+            this->focus_window = window;
+        }
+
+        // Windows gives this thread's queue the foreground as soon as the host activates (xxxSetForegroundWindow2), so a
+        // window the thread activates itself before reading its messages keeps it.
+        if (window != 0 && this->pending_input_activation != 0)
+        {
+            this->pending_input_activation = window;
+        }
+
         this->publish_client_thread_info();
     }
 
@@ -1475,6 +1503,117 @@ namespace sogen
     {
         this->focus_window = window;
         this->publish_client_thread_info();
+    }
+
+    const user_thread_hook* emulator_thread::newest_hook(const int hook_id) const
+    {
+        for (const auto& hook : this->thread_hooks | std::views::reverse)
+        {
+            if (hook.id == hook_id && !hook.destroyed)
+            {
+                return &hook;
+            }
+        }
+
+        return nullptr;
+    }
+
+    bool emulator_thread::chains_hooks(const int hook_id) const
+    {
+        return std::ranges::find(this->thread_hooks, hook_id, &user_thread_hook::id) != this->thread_hooks.end();
+    }
+
+    const user_thread_hook* emulator_thread::find_hook(const uint64_t handle) const
+    {
+        const auto it = std::ranges::find(this->thread_hooks, handle, &user_thread_hook::handle);
+        return it != this->thread_hooks.end() ? &*it : nullptr;
+    }
+
+    const user_thread_hook* emulator_thread::next_older_hook(const user_thread_hook& hook) const
+    {
+        const std::span older(this->thread_hooks.data(), static_cast<size_t>(&hook - this->thread_hooks.data()));
+        for (const auto& candidate : older | std::views::reverse)
+        {
+            if (candidate.id == hook.id && !candidate.destroyed)
+            {
+                return &candidate;
+            }
+        }
+
+        return nullptr;
+    }
+
+    bool emulator_thread::runs_hook(const uint64_t handle) const
+    {
+        return std::ranges::find(this->running_hooks, handle, &running_hook::handle) != this->running_hooks.end();
+    }
+
+    void emulator_thread::publish_hook_flags() const
+    {
+        if (!this->teb64)
+        {
+            return;
+        }
+
+        ULONG flags = 0;
+        for (const auto& hook : this->thread_hooks)
+        {
+            if (hook.id == k_wh_msgfilter && !hook.destroyed)
+            {
+                flags |= 1u << (hook.id + 1);
+            }
+        }
+
+        this->teb64->field<ULONG>(offsetof(TEB64, Win32ClientInfo) + k_client_info_fs_hooks_offset).write(flags);
+    }
+
+    void emulator_thread::destroy_hook(const uint64_t handle)
+    {
+        const auto hook = std::ranges::find(this->thread_hooks, handle, &user_thread_hook::handle);
+        if (hook == this->thread_hooks.end())
+        {
+            return;
+        }
+
+        // A hook whose procedure is running stays in its chain until the procedure returns, so that CallNextHookEx still
+        // continues from it.
+        if (this->runs_hook(handle))
+        {
+            hook->destroyed = true;
+        }
+        else
+        {
+            this->thread_hooks.erase(hook);
+        }
+
+        this->publish_hook_flags();
+    }
+
+    void emulator_thread::erase_destroyed_hook(const uint64_t handle)
+    {
+        if (this->runs_hook(handle))
+        {
+            return;
+        }
+
+        std::erase_if(this->thread_hooks, [&](const user_thread_hook& hook) { return hook.destroyed && hook.handle == handle; });
+    }
+
+    void emulator_thread::destroy_hooks_installed_by(const uint32_t installer)
+    {
+        std::vector<uint64_t> handles{};
+        for (const auto& hook : this->thread_hooks)
+        {
+            if (hook.installer == installer && !hook.destroyed)
+            {
+                handles.push_back(hook.handle);
+            }
+        }
+
+        for (const auto handle : handles)
+        {
+            this->destroy_hook(handle);
+        }
     }
 
     void emulator_thread::forget_window(const hwnd window)
@@ -1487,6 +1626,11 @@ namespace sogen
         if (this->focus_window == window)
         {
             this->focus_window = 0;
+        }
+
+        if (this->pending_input_activation == window)
+        {
+            this->pending_input_activation = 0;
         }
 
         this->publish_client_thread_info();
@@ -1584,6 +1728,16 @@ namespace sogen
             return wait->result.has_value() || !this->pending_sent_messages.empty();
         }
 
+        // An alertable wait takes a pending user-mode alert before it looks at anything else, a queued user APC included: one
+        // that starts with the alert pending, or that starts over once its thread resumes from a suspension
+        // (KeWaitForSingleObject, KeRemoveQueueEx; 19041 on the host). A user APC queued during the wait ended it first.
+        if (this->has_wait_alert() && !this->user_apc_ended_wait && this->is_in_alertable_wait())
+        {
+            this->consume_wait_alert();
+            this->end_wait_with_alert();
+            return true;
+        }
+
         auto& process = win_emu.process;
         auto& clock = win_emu.clock();
 
@@ -1635,12 +1789,7 @@ namespace sogen
                             continue;
                         }
 
-                        if (this->await_msg_mask.has_value())
-                        {
-                            this->mark_queue_status_changed(QS_POSTMESSAGE | QS_ALLPOSTMESSAGE);
-                        }
-
-                        this->mark_as_ready(*consumed_state == wait_state::abandoned ? (STATUS_ABANDONED_WAIT_0 + i) : (STATUS_WAIT_0 + i));
+                        this->satisfy_object_wait(i, *consumed_state == wait_state::abandoned);
                         return true;
                     }
                 }
@@ -1702,7 +1851,13 @@ namespace sogen
                 return true;
             }
 
-            return complete_if_timed_out(STATUS_TIMEOUT);
+            if (complete_if_timed_out(STATUS_TIMEOUT))
+            {
+                return true;
+            }
+
+            this->link_object_wait(win_emu);
+            return false;
         }
 
         if (this->await_console_io)
@@ -1786,6 +1941,11 @@ namespace sogen
             {
                 if (timeout_expired(wait) && !this->has_pending_alertable_apc())
                 {
+                    if (wait.worker_factory && !worker_factory_support::end_worker_wait_by_timeout(win_emu, *this, wait))
+                    {
+                        return false;
+                    }
+
                     // NtRemoveIoCompletionEx stores the count of KeRemoveQueueEx's one entry, STATUS_TIMEOUT, under try;
                     // NtWaitForWorkViaWorkerFactory stores its count only when it succeeds (19041).
                     auto status = STATUS_SUCCESS;
@@ -1808,7 +1968,7 @@ namespace sogen
             if (wait.type == io_completion_wait_type::remove_single)
             {
                 io_completion_message message{};
-                if (!io_completion_wait::dequeue_io_completion_message(win_emu, wait.io_completion, message))
+                if (!io_completion_wait::dequeue_io_completion_message(win_emu, wait.io_completion, message, wait.worker_factory))
                 {
                     return false;
                 }
@@ -1820,7 +1980,8 @@ namespace sogen
 
             if (wait.type == io_completion_wait_type::remove_multiple)
             {
-                const auto messages = io_completion_wait::dequeue_io_completion_entries(win_emu, wait.io_completion, wait.max_entries);
+                const auto messages =
+                    io_completion_wait::dequeue_io_completion_entries(win_emu, wait.io_completion, wait.max_entries, wait.worker_factory);
                 if (messages.empty())
                 {
                     return false;
@@ -1837,7 +1998,16 @@ namespace sogen
 
         if (this->await_msg.has_value())
         {
-            if (this->get_message_hook || !this->pending_sent_messages.empty())
+            if (!this->pending_sent_messages.empty())
+            {
+                return false;
+            }
+
+            // xxxRealInternalGetMessage runs the queue's events before it picks a message, so neither the wait's filter
+            // nor a WH_GETMESSAGE hook, which only sees the picked message, holds the activation back.
+            win_emu.apply_input_activation(*this);
+
+            if (this->newest_hook(k_wh_getmessage))
             {
                 return false;
             }
@@ -1858,10 +2028,7 @@ namespace sogen
 
                 if (this->teb64)
                 {
-                    this->teb64->access([&](TEB64& teb) {
-                        teb.Win32ClientInfo.arr[8] = active_handle;
-                        teb.Win32ClientInfo.arr[9] = active_window_ptr;
-                    });
+                    set_cached_window(*this->teb64, active_handle, active_window_ptr);
                 }
 
                 this->mark_as_ready(m->message != WM_QUIT ? TRUE : FALSE);
@@ -1874,12 +2041,209 @@ namespace sogen
         return true;
     }
 
+    bool emulator_thread::is_parked(const std::chrono::steady_clock::time_point now, const process_context& process) const
+    {
+        constexpr auto infinite = std::chrono::steady_clock::time_point::min();
+        const auto is_due = [&](const std::optional<std::chrono::steady_clock::time_point>& due_time) {
+            return due_time.has_value() && *due_time != infinite && *due_time < now;
+        };
+
+        // switch_to_thread runs a thread with an APC to deliver or a message hook to call, whatever it waits for, and
+        // is_thread_ready ends an alertable wait whose alert is pending first.
+        if (this->message_wait_return_register.has_value() || this->has_pending_alertable_apc() ||
+            (this->has_wait_alert() && !this->user_apc_ended_wait && this->is_in_alertable_wait()))
+        {
+            return false;
+        }
+
+        // The waits in the order is_thread_ready checks them.
+        if (this->waiting_for_alert)
+        {
+            return !this->alerted && !is_due(this->await_time);
+        }
+
+        if (this->await_msg_mask.has_value() || this->await_file_io.has_value())
+        {
+            return false;
+        }
+
+        if (!this->await_objects.empty())
+        {
+            const auto on_every_list = this->await_object_lists.size() == this->await_objects.size() &&
+                                       std::ranges::none_of(this->await_object_lists, [](const object_wait_list* list) { return !list; });
+            return on_every_list && !is_due(this->await_time);
+        }
+
+        if (this->await_time.has_value())
+        {
+            return !is_due(this->await_time);
+        }
+
+        if (this->await_host_condition || this->awaits_restored_host_condition || this->await_debug_event.has_value() ||
+            !this->await_io_completion.has_value())
+        {
+            return false;
+        }
+
+        // The port as the last check found it: closing any port since has moved its store's generation.
+        const auto& wait = *this->await_io_completion;
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-static-cast-downcast)
+        const auto* completion = static_cast<const io_completion*>(wait.io_completion_object);
+        return completion && wait.io_completion_generation == process.io_completions.generation() && completion->queue.empty() &&
+               !is_due(wait.timeout);
+    }
+
+    bool emulator_thread::try_unwait(windows_emulator& win_emu, const ref_counted_object& object)
+    {
+        if (this->is_terminated() || this->suspended > 0)
+        {
+            return false;
+        }
+
+        const auto refers_to_object = [&](const object_reference& ref) { return win_emu.process.get_object(ref) == &object; };
+        const auto awaited = std::ranges::find_if(this->await_objects, refers_to_object);
+        if (awaited == this->await_objects.end() || observe_object_signal(win_emu, *awaited, this->id) == wait_state::not_signaled)
+        {
+            return false;
+        }
+
+        return !this->ends_on_one_object() || this->is_thread_ready(win_emu);
+    }
+
+    void emulator_thread::link_object_wait(windows_emulator& win_emu)
+    {
+        for (auto i = this->await_objects.size(); i < this->await_object_lists.size(); ++i)
+        {
+            if (auto* list = this->await_object_lists[i])
+            {
+                list->unlink(*this, static_cast<uint32_t>(i));
+            }
+        }
+
+        if (this->user_apc_ended_wait)
+        {
+            this->unlink_object_wait();
+            return;
+        }
+
+        auto& process = win_emu.process;
+        this->await_object_cache.resize(this->await_objects.size());
+        this->await_object_lists.resize(this->await_objects.size());
+
+        for (uint32_t i = 0; i < this->await_objects.size(); ++i)
+        {
+            const auto& ref = this->await_objects[i];
+            auto& cached = this->await_object_cache[i];
+            if (!(cached.reference == ref))
+            {
+                cached = {.reference = ref};
+            }
+
+            object_wait_list* list = nullptr;
+            if (!ref.is_pseudo())
+            {
+                switch (ref.object_type())
+                {
+                case handle_types::event:
+                    if (auto* e = process.events.get_cached(ref, cached.object, cached.generation); e && !e->shared)
+                    {
+                        list = &e->waiters;
+                    }
+                    break;
+
+                case handle_types::semaphore:
+                    if (auto* s = process.semaphores.get_cached(ref, cached.object, cached.generation))
+                    {
+                        list = &s->waiters;
+                    }
+                    break;
+
+                case handle_types::mutant:
+                    if (auto* m = process.mutants.get_cached(ref, cached.object, cached.generation); m && !m->shared)
+                    {
+                        list = &m->waiters;
+                    }
+                    break;
+
+                default:
+                    break;
+                }
+            }
+
+            auto* linked = this->await_object_lists[i];
+            if (linked == list)
+            {
+                continue;
+            }
+
+            if (linked)
+            {
+                linked->unlink(*this, i);
+            }
+
+            if (list)
+            {
+                list->link(*this, i);
+            }
+        }
+    }
+
+    void emulator_thread::unlink_object_wait()
+    {
+        for (uint32_t i = 0; i < this->await_object_lists.size(); ++i)
+        {
+            if (auto* list = this->await_object_lists[i])
+            {
+                list->unlink(*this, i);
+            }
+        }
+
+        this->await_object_lists.clear();
+    }
+
+    void emulator_thread::satisfy_object_wait(const uint32_t index, const bool abandoned)
+    {
+        if (this->await_msg_mask.has_value())
+        {
+            this->mark_queue_status_changed(QS_POSTMESSAGE | QS_ALLPOSTMESSAGE);
+        }
+
+        this->mark_as_ready(static_cast<NTSTATUS>((abandoned ? STATUS_ABANDONED_WAIT_0 : STATUS_WAIT_0) + index));
+    }
+
+    void emulator_thread::resume_object_wait(windows_emulator& win_emu)
+    {
+        if (this->suspended != 0 || this->is_terminated() || this->await_objects.empty() || this->is_await_time_over(win_emu.clock()))
+        {
+            return;
+        }
+
+        this->await_object_cache.resize(this->await_objects.size());
+        for (uint32_t i = 0; i < this->await_objects.size(); ++i)
+        {
+            if (observe_cached_object_signal(win_emu, this->await_objects[i], this->await_object_cache[i], this->id) !=
+                wait_state::not_signaled)
+            {
+                return;
+            }
+        }
+
+        this->link_object_wait(win_emu);
+    }
+
     void emulator_thread::setup_if_necessary(cpu_interface& emu, const process_context& context)
     {
         if (!this->setup_done)
         {
             this->setup_registers(emu, context);
             this->setup_done = true;
+
+            // Until it runs, a new thread's context is the trap frame KiInitializeContextThread built: EFlags with IF
+            // only, and no debug registers.
+            if (dynamic_cast<x86_64_cpu*>(&emu))
+            {
+                this->trap_frame = trap_frame_registers{.eflags = cpu_context::eflags_interrupt};
+            }
         }
         if (this->pending_status.has_value())
         {
@@ -1949,18 +2313,22 @@ namespace sogen
         setup_stack(emu, context, this->stack_base, static_cast<size_t>(this->stack_size));
         emu.set_segment_base(x86_register::gs, this->gs_segment->get_base());
 
-        // x86 power-on defaults: all exceptions masked, round-to-nearest. Some backends initialise these
-        // registers to 0, leaving every floating-point exception unmasked - including the near-ubiquitous
-        // inexact/precision condition - so guest code reading the live control word via fnstcw (e.g. the
+        // Some backends initialise these registers to 0, leaving every floating-point exception unmasked - including the
+        // near-ubiquitous inexact/precision condition - so guest code reading the live control word via fnstcw (e.g. the
         // CRT's pow/_except1 path) raises a STATUS_FLOAT_INEXACT_RESULT that never occurs on real Windows.
-        emu.reg<uint16_t>(x86_register::fpcw, 0x037F);
-        emu.reg<uint32_t>(x86_register::mxcsr, 0x1F80);
+        emu.reg<uint16_t>(x86_register::fpcw, cpu_context::initial_x87_control);
+        emu.reg<uint32_t>(x86_register::mxcsr, cpu_context::initial_mxcsr);
+        emu.reg<uint16_t>(x86_register::fptag, cpu_context::x87_stack_empty);
+        // KiInitializeContextThread puts a new thread's context, whose EFlags is 0, through KxContextToKframes: its
+        // trap frame's EFlags holds IF only. PspInitializeThunkContext hands LdrInitializeThunk that frame as its CONTEXT.
+        emu.reg<uint32_t>(x86_register::eflags, cpu_context::eflags_interrupt | cpu_context::eflags_always_one);
 
         CONTEXT64 ctx{};
         ctx.ContextFlags = CONTEXT64_ALL;
 
         unalign_stack(emu);
         cpu_context::save(emu, ctx);
+        ctx.EFlags = cpu_context::eflags_interrupt;
 
         ctx.Rip = context.rtl_user_thread_start;
         ctx.Rcx = this->start_address;

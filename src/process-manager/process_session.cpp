@@ -189,7 +189,8 @@ namespace sogen
                 process->identity_ = {.process_id = record.process_id,
                                       .parent_process_id = record.parent_process_id,
                                       .native_environment = record.native_environment,
-                                      .compatibility_environment = record.compatibility_environment};
+                                      .compatibility_environment = record.compatibility_environment,
+                                      .command_line = record.command_line};
                 this->opened_processes[record.process_id] = process;
             }
             auto status = decode_status(record);
@@ -460,7 +461,7 @@ namespace sogen
         return result;
     }
 
-    process_session_lookup_result process_session::publish_process(const process_identity identity)
+    process_session_lookup_result process_session::publish_process(const process_identity& identity)
     {
         ProcessProtocol::SessionRequestT request{};
         request.operation = ProcessProtocol::SessionOperation_Publish;
@@ -470,6 +471,7 @@ namespace sogen
         request.update->parent_process_id = identity.parent_process_id;
         request.update->native_environment = identity.native_environment;
         request.update->compatibility_environment = identity.compatibility_environment;
+        request.update->command_line = identity.command_line;
         auto result = this->implementation_->lookup(request);
         if (result.error == process_error::communication_failure)
         {

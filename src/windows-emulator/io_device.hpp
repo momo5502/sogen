@@ -186,6 +186,12 @@ namespace sogen
             return false;
         }
 
+        virtual void cleanup(windows_emulator& win_emu, const object_reference& self)
+        {
+            (void)self;
+            this->cancel_io(win_emu, 0);
+        }
+
         virtual bool has_pending_io(uint32_t issuing_thread_id) const
         {
             (void)issuing_thread_id;
@@ -196,6 +202,12 @@ namespace sogen
         {
             (void)win_emu;
             (void)data;
+        }
+
+        // Before a restore unmaps the guest's memory, while the guest still maps what the device mapped into it.
+        virtual void prepare_for_state_restore(windows_emulator& win_emu)
+        {
+            (void)win_emu;
         }
 
         virtual void restore_after_state_restore(windows_emulator& win_emu)
@@ -221,6 +233,13 @@ namespace sogen
         }
 
         virtual bool suspends_at_frame_end() const
+        {
+            return false;
+        }
+
+        // A device that overrides work() has to return true: the scheduler calls work() only on those. It is read once,
+        // when the device is created or restored, so it can't follow whether work is pending.
+        virtual bool does_work() const
         {
             return false;
         }
@@ -332,7 +351,19 @@ namespace sogen
             return this->file_.use_count() == 1;
         }
 
-        void work(windows_emulator& win_emu) override;
+        bool does_work() const final
+        {
+            this->assert_validity();
+            return this->file_->does_work;
+        }
+
+        void work(windows_emulator& win_emu) final
+        {
+            this->assert_validity();
+            this->file_->device->work(win_emu);
+        }
+
+        void prepare_for_state_restore(windows_emulator& win_emu) override;
         void restore_after_state_restore(windows_emulator& win_emu) override;
         bool supports_serialization() const override;
         void prepare_serialization(windows_emulator& win_emu) override;
@@ -340,6 +371,7 @@ namespace sogen
         NTSTATUS io_control(windows_emulator& win_emu, const io_device_context& context) override;
         io_device_context prepare_io_context(const io_device_context& context) const override;
         bool cancel_io(windows_emulator& win_emu, uint64_t io_status_block, std::optional<uint32_t> issuing_thread_id = {}) override;
+        void cleanup(windows_emulator& win_emu, const object_reference& self) override;
         bool has_pending_io(uint32_t issuing_thread_id) const override;
         NTSTATUS set_completion_association(process_context& process, const emulator_thread* active_thread, handle completion_port,
                                             uint64_t key);
@@ -381,6 +413,7 @@ namespace sogen
             std::shared_ptr<void> provider{};
             std::unique_ptr<io_device> device{};
             bool external{};
+            bool does_work{};
             std::optional<device_completion_association> completion_association{};
             ULONG completion_notification_flags{};
 

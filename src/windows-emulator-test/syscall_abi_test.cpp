@@ -120,6 +120,68 @@ namespace sogen::test
         EXPECT_EQ(arm64_syscall_abi_instance().syscall_instruction_size(), 4u);
     }
 
+#if !defined(_M_ARM64)
+    TEST(SyscallAbiTest, X64CallbackCompletionReadsStackArgumentsFromTheTrapStack)
+    {
+        windows_emulator emu{create_x86_64_emulator_from_environment(),
+                             emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false}};
+        auto& cpu = emu.vcpu(0).x64_cpu();
+        const auto stack = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto trap_stack_pointer = stack + 0x800;
+        constexpr uint64_t expected = 0x123456789ABCDEF0;
+        cpu.reg(x86_register::rsp, trap_stack_pointer);
+        cpu.write_memory(trap_stack_pointer + 0x28, expected);
+
+        {
+            auto allocation = cpu.push_stack(std::array<uint64_t, 2>{1, 2});
+            const auto current_stack_pointer = cpu.read_stack_pointer();
+            EXPECT_NE(trap_stack_pointer, current_stack_pointer);
+
+            const syscall_context context{.win_emu = emu,
+                                          .emu = cpu,
+                                          .vcpu = emu.vcpu(0),
+                                          .proc = emu.process,
+                                          .is_callback_completion = true,
+                                          .trap_stack_pointer = trap_stack_pointer};
+            EXPECT_EQ(expected, get_syscall_argument(context, 4));
+            EXPECT_EQ(current_stack_pointer, cpu.read_stack_pointer());
+            EXPECT_NO_THROW(cpu.pop_stack(allocation));
+        }
+
+        EXPECT_EQ(trap_stack_pointer, cpu.read_stack_pointer());
+    }
+#endif
+
+    TEST(SyscallAbiTest, Arm64CallbackCompletionReadsStackArgumentsFromTheTrapStack)
+    {
+        windows_emulator emu{create_arm64_emulator(),
+                             emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false}};
+        auto& cpu = dynamic_cast<arm64_cpu&>(emu.vcpu(0).cpu);
+        const auto stack = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto trap_stack_pointer = stack + 0x800;
+        constexpr uint64_t expected = 0xFEDCBA9876543210;
+        cpu.reg(arm64_register::sp, trap_stack_pointer);
+        cpu.write_memory(trap_stack_pointer, expected);
+
+        {
+            auto allocation = cpu.push_stack(std::array<uint64_t, 2>{1, 2});
+            const auto current_stack_pointer = cpu.read_stack_pointer();
+            EXPECT_NE(trap_stack_pointer, current_stack_pointer);
+
+            const syscall_context context{.win_emu = emu,
+                                          .emu = cpu,
+                                          .vcpu = emu.vcpu(0),
+                                          .proc = emu.process,
+                                          .is_callback_completion = true,
+                                          .trap_stack_pointer = trap_stack_pointer};
+            EXPECT_EQ(expected, get_syscall_argument(context, 8));
+            EXPECT_EQ(current_stack_pointer, cpu.read_stack_pointer());
+            EXPECT_NO_THROW(cpu.pop_stack(allocation));
+        }
+
+        EXPECT_EQ(trap_stack_pointer, cpu.read_stack_pointer());
+    }
+
     TEST(SyscallAbiTest, MachineTypeSelectsTheAbi)
     {
         EXPECT_STREQ(syscall_abi_for(PEMachineType::AMD64).name(), "x86_64");

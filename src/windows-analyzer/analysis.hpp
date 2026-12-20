@@ -17,6 +17,11 @@ namespace sogen
     class windows_emulator;
     class analysis_reporter;
 
+    namespace symbols
+    {
+        class symbol_loader;
+    }
+
     using string_set = std::set<std::string, std::less<>>;
 
     struct analysis_settings
@@ -32,6 +37,7 @@ namespace sogen
         bool spoof_gpu_features{false};
         bool elevated{false};
         bool log_first_section_execution{false};
+        bool watch_rdtsc{false};
 
         string_set modules{};
         string_set ignored_functions{};
@@ -50,6 +56,8 @@ namespace sogen
     {
         const analysis_settings* settings{};
         windows_emulator* win_emu{};
+        symbols::symbol_loader* symbols{};
+        bool has_report_output{};
         std::vector<analysis_reporter*> reporters{};
 
         std::string output{};

@@ -413,6 +413,51 @@ namespace sogen::test
         }
     }
 
+    TEST_F(GuardPageTest, RejectsInvalidCacheModifiers)
+    {
+        constexpr uint32_t invalid_protections[]{
+            PAGE_READWRITE | PAGE_GUARD | PAGE_NOCACHE,
+            PAGE_READWRITE | PAGE_GUARD | PAGE_WRITECOMBINE,
+            PAGE_READWRITE | PAGE_NOCACHE | PAGE_WRITECOMBINE,
+            PAGE_NOACCESS | PAGE_NOCACHE,
+            PAGE_NOACCESS | PAGE_WRITECOMBINE,
+            PAGE_EXECUTE | PAGE_WRITECOMBINE,
+            PAGE_EXECUTE_READ | PAGE_WRITECOMBINE,
+            PAGE_EXECUTE_READWRITE | PAGE_WRITECOMBINE,
+            PAGE_EXECUTE_WRITECOPY | PAGE_WRITECOMBINE,
+        };
+        const auto page = this->committed(page_size, PAGE_READWRITE);
+        for (const auto protection : invalid_protections)
+        {
+            SCOPED_TRACE(protection);
+            EXPECT_EQ(STATUS_INVALID_PAGE_PROTECTION, this->allocate(0, page_size, MEM_RESERVE | MEM_COMMIT, protection).status);
+            EXPECT_EQ(STATUS_INVALID_PAGE_PROTECTION, this->protect(page, page_size, protection).status);
+            EXPECT_EQ(static_cast<DWORD>(PAGE_READWRITE), this->query(page).Protect);
+        }
+    }
+
+    TEST_F(GuardPageTest, ReportsCacheModifiersInCurrentAllocationAndOldProtections)
+    {
+        constexpr DWORD write_combined = PAGE_READWRITE | PAGE_WRITECOMBINE;
+        constexpr DWORD uncached = PAGE_EXECUTE_READWRITE | PAGE_NOCACHE;
+        const auto page = this->committed(page_size, write_combined);
+        const auto allocated = this->query(page);
+        EXPECT_EQ(write_combined, allocated.Protect);
+        EXPECT_EQ(write_combined, allocated.AllocationProtect);
+
+        const auto changed = this->protect(page, page_size, uncached);
+        ASSERT_EQ(STATUS_SUCCESS, changed.status);
+        EXPECT_EQ(write_combined, changed.old_protection);
+        const auto queried = this->query(page);
+        EXPECT_EQ(uncached, queried.Protect);
+        EXPECT_EQ(write_combined, queried.AllocationProtect);
+
+        const auto restored = this->protect(page, page_size, PAGE_READWRITE);
+        ASSERT_EQ(STATUS_SUCCESS, restored.status);
+        EXPECT_EQ(uncached, restored.old_protection);
+        EXPECT_EQ(static_cast<DWORD>(PAGE_READWRITE), this->query(page).Protect);
+    }
+
     TEST_F(GuardPageTest, QueriesReportTheGuardOfAllocatedAndProtectedPages)
     {
         constexpr std::array<uint32_t, 4> guarded_protections{PAGE_READONLY | PAGE_GUARD, PAGE_READWRITE | PAGE_GUARD,

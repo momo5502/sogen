@@ -54,7 +54,7 @@ namespace sogen::test
         ASSERT_EQ(window_handle, process.mouse_capture_window);
         ASSERT_EQ(1u, this->capture_count());
 
-        process.terminate_thread(*thread, STATUS_SUCCESS);
+        process.terminate_thread(*this->emu, *thread, STATUS_SUCCESS);
 
         EXPECT_EQ(hwnd{}, process.mouse_capture_window);
         EXPECT_EQ(0u, this->capture_count());

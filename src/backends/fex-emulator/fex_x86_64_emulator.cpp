@@ -40,22 +40,29 @@
 #endif
 #include <asm/hwcap.h>
 #include <dirent.h>
+#include <fcntl.h>
+#include <linux/memfd.h>
 #include <linux/prctl.h>
 #include <sys/auxv.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/sysmacros.h>
 #else
 #include <execinfo.h>
 #endif
 
 #ifdef __APPLE__
+#include <TargetConditionals.h>
 #include <sys/sysctl.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
 #include <mach/arm/thread_status.h>
 #include <libkern/OSCacheControl.h>
-#include <libproc.h>
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+#include <dlfcn.h>
 #endif
 
 #include <atomic>
@@ -63,9 +70,11 @@
 #include <bit>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -80,12 +89,12 @@
 #include <utility>
 #include <vector>
 #include <algorithm>
-#include <charconv>
 #include <ranges>
 #include <string_view>
 
 #include <utils/object.hpp>
 #include <utils/io.hpp>
+#include <utils/host_mappings.hpp>
 #include <utils/finally.hpp>
 #include <utils/host_watchpoints.hpp>
 #include <utils/shared_host_buffer.hpp>
@@ -108,7 +117,6 @@
 #if SOGEN_FEX_HYPERVISOR
 #include <hvf_arm64_emulator.hpp>
 
-#include <dlfcn.h>
 #include <mach-o/loader.h>
 #endif
 
@@ -193,48 +201,10 @@ namespace sogen::fex
 
         std::vector<host_reserved_range> read_host_mappings_linux(const uint64_t window_start, const uint64_t window_end)
         {
-            std::vector<std::byte> data;
-            if (!utils::io::read_file("/proc/self/maps", &data))
+            std::vector<host_reserved_range> ranges{};
+            for (const auto& mapping : utils::read_host_mappings(window_start, window_end))
             {
-                throw std::runtime_error("FEX backend failed to enumerate host mappings");
-            }
-
-            const std::string_view maps{reinterpret_cast<const char*>(data.data()), data.size()};
-
-            std::vector<host_reserved_range> ranges;
-
-            for (auto line : maps | std::views::split('\n'))
-            {
-                const auto dash = std::ranges::find(line, '-');
-                if (dash == line.end())
-                {
-                    continue;
-                }
-
-                uint64_t mapping_start, mapping_end;
-
-                const char* begin = std::to_address(line.begin());
-                const char* separator = std::to_address(dash);
-                const char* end = std::to_address(line.end());
-
-                const auto [p1, ec1] = std::from_chars(begin, separator, mapping_start, 16);
-                const auto [p2, ec2] = std::from_chars(separator + 1, end, mapping_end, 16);
-
-                if (ec1 != std::errc{} || ec2 != std::errc{})
-                {
-                    continue;
-                }
-
-                const auto hit_start = std::max(mapping_start, window_start);
-                const auto hit_end = std::min(mapping_end, window_end);
-
-                if (hit_start < hit_end)
-                {
-                    ranges.push_back({
-                        .address = hit_start,
-                        .size = static_cast<size_t>(hit_end - hit_start),
-                    });
-                }
+                ranges.push_back({.address = mapping.start, .size = static_cast<size_t>(mapping.end - mapping.start)});
             }
 
             return ranges;
@@ -352,6 +322,137 @@ namespace sogen::fex
             return ::mremap(reinterpret_cast<void*>(source), 0, size, MREMAP_MAYMOVE | MREMAP_FIXED, reinterpret_cast<void*>(target)) !=
                    MAP_FAILED;
         }
+
+#ifndef MFD_EXEC
+        constexpr unsigned int MFD_EXEC = 0x10U;
+#endif
+
+        // The 48-bit limit of an arm64 user address space; mmap hands out addresses up to it, which find_host_address_end
+        // does not report.
+        constexpr uint64_t guest_backing_size = uint64_t{1} << 48;
+
+        // The pages behind all guest memory. Every guest view is a mapping of this file at an offset equal to its own
+        // host address, so a second view of any part of guest memory is a plain mmap of the same offset, and one that
+        // the guest's mprotect of its own view does not affect.
+        class guest_backing_linux
+        {
+          public:
+            explicit guest_backing_linux(const uint64_t size)
+                : descriptor_(create_descriptor())
+            {
+                if (const auto limit = file_size_limit(); limit < size)
+                {
+                    ::close(this->descriptor_);
+                    throw std::runtime_error("FEX backend needs a file size limit of at least " + std::to_string(size) +
+                                             " bytes to back guest memory, but RLIMIT_FSIZE is " + std::to_string(limit));
+                }
+
+                if (::ftruncate(this->descriptor_, static_cast<off_t>(size)) != 0)
+                {
+                    const int error = errno;
+                    ::close(this->descriptor_);
+                    throw std::runtime_error(std::string("FEX backend failed to size the guest memory backing: ") + std::strerror(error));
+                }
+            }
+
+            ~guest_backing_linux()
+            {
+                ::close(this->descriptor_);
+            }
+
+            guest_backing_linux(const guest_backing_linux&) = delete;
+            guest_backing_linux& operator=(const guest_backing_linux&) = delete;
+
+            void* map(const uint64_t address, const size_t size, const int protection, const int flags) const
+            {
+                return ::mmap(reinterpret_cast<void*>(address), size, protection, MAP_SHARED | flags, this->descriptor_,
+                              static_cast<off_t>(address));
+            }
+
+            void* map_anywhere(const uint64_t address, const size_t size) const
+            {
+                return ::mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, this->descriptor_, static_cast<off_t>(address));
+            }
+
+            void discard(const uint64_t address, const size_t size) const
+            {
+                if (::fallocate(this->descriptor_, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(address),
+                                static_cast<off_t>(size)) != 0)
+                {
+                    throw std::runtime_error("FEX backend failed to release guest memory pages");
+                }
+            }
+
+          private:
+            int descriptor_{};
+
+            // The kernel rejects an explicit MFD_EXEC with EINVAL before Linux 6.3 and with EACCES under vm.memfd_noexec=2.
+            // Without it a memfd is non-executable only through execve; mapping it with PROT_EXEC is unaffected.
+            static int create_descriptor()
+            {
+                constexpr const char* name = "sogen-guest-memory";
+                long descriptor = ::syscall(SYS_memfd_create, name, static_cast<unsigned long>(MFD_CLOEXEC | MFD_EXEC));
+                if (descriptor < 0 && (errno == EINVAL || errno == EACCES))
+                {
+                    descriptor = ::syscall(SYS_memfd_create, name, static_cast<unsigned long>(MFD_CLOEXEC));
+                }
+
+                if (descriptor < 0)
+                {
+                    const int error = errno;
+                    throw std::runtime_error(std::string("FEX backend failed to create the guest memory backing: ") + std::strerror(error));
+                }
+
+                return static_cast<int>(descriptor);
+            }
+
+            // ftruncate beyond the limit raises SIGXFSZ, which kills the process instead of returning an error.
+            static uint64_t file_size_limit()
+            {
+                rlimit limit{};
+                if (::getrlimit(RLIMIT_FSIZE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY)
+                {
+                    return std::numeric_limits<uint64_t>::max();
+                }
+
+                return static_cast<uint64_t>(limit.rlim_cur);
+            }
+        };
+
+        // A mapping of the host pages behind a range of guest memory, made for the length of one host copy. The guest's
+        // own mapping keeps its protection, so a vCPU running guest code over the same pages is still faulted.
+        class private_host_alias
+        {
+          public:
+            private_host_alias(const guest_backing_linux& backing, const uint64_t host_address, const size_t size)
+                : offset_(static_cast<size_t>(host_address & (page_size - 1))),
+                  size_((this->offset_ + size + page_size - 1) & ~(page_size - 1)),
+                  alias_(backing.map_anywhere(host_address - this->offset_, this->size_))
+            {
+                if (this->alias_ == MAP_FAILED)
+                {
+                    throw std::runtime_error("FEX backend failed to alias host memory for a copy");
+                }
+            }
+
+            ~private_host_alias()
+            {
+                ::munmap(this->alias_, this->size_);
+            }
+
+            private_host_alias(const private_host_alias&) = delete;
+            private_host_alias& operator=(const private_host_alias&) = delete;
+
+            void* data() const
+            {
+                return static_cast<std::byte*>(this->alias_) + this->offset_;
+            }
+
+          private:
+            size_t offset_{};
+            size_t size_{};
+            void* alias_{};
+        };
 
         FEXCore::HostFeatures fetch_host_features_linux()
         {
@@ -509,6 +610,55 @@ namespace sogen::fex
             return (value + host_page_size_apple - 1) & ~(host_page_size_apple - 1);
         }
 
+        // Host code copies through this to memory the guest declared inaccessible, which leaves the protection that every
+        // vCPU runs under untouched. Hardware watchpoints match virtual addresses, so the guest's watched pages do not
+        // trigger on it.
+        class private_host_alias
+        {
+          public:
+            private_host_alias(const uint64_t host_address, const size_t size)
+                : source_(host_page_align_down_apple(host_address)),
+                  size_(static_cast<size_t>(host_page_align_up_apple(host_address + size) - this->source_)),
+                  offset_(static_cast<size_t>(host_address - this->source_))
+            {
+                vm_prot_t current_protection = VM_PROT_NONE;
+                vm_prot_t max_protection = VM_PROT_NONE;
+                vm_address_t alias = 0;
+                if (::vm_remap(mach_task_self(), &alias, this->size_, 0, VM_FLAGS_ANYWHERE, mach_task_self(), this->source_, FALSE,
+                               &current_protection, &max_protection, VM_INHERIT_NONE) != KERN_SUCCESS)
+                {
+                    throw std::runtime_error("FEX backend failed to alias host memory for a copy");
+                }
+
+                if (::vm_protect(mach_task_self(), alias, this->size_, FALSE, VM_PROT_READ | VM_PROT_WRITE) != KERN_SUCCESS)
+                {
+                    ::vm_deallocate(mach_task_self(), alias, this->size_);
+                    throw std::runtime_error("FEX backend failed to make the alias of host memory accessible");
+                }
+
+                this->alias_ = alias;
+            }
+
+            ~private_host_alias()
+            {
+                ::vm_deallocate(mach_task_self(), this->alias_, this->size_);
+            }
+
+            private_host_alias(const private_host_alias&) = delete;
+            private_host_alias& operator=(const private_host_alias&) = delete;
+
+            void* data() const
+            {
+                return reinterpret_cast<void*>(this->alias_ + this->offset_);
+            }
+
+          private:
+            uint64_t source_{};
+            size_t size_{};
+            size_t offset_{};
+            vm_address_t alias_{};
+        };
+
         void report_missing_watchpoints_once()
         {
             static std::once_flag reported;
@@ -520,6 +670,19 @@ namespace sogen::fex
                 }
             });
         }
+
+#if TARGET_OS_OSX
+        using set_thread_tso_fn = kern_return_t (*)(uint32_t);
+
+        set_thread_tso_fn find_thread_tso()
+        {
+            if (__builtin_available(macOS 26.5, *))
+            {
+                return reinterpret_cast<set_thread_tso_fn>(::dlsym(RTLD_DEFAULT, "thread_set_x86_64_compat"));
+            }
+            return nullptr;
+        }
+#endif
 
         constexpr size_t pages_per_host_page_apple = host_page_size_apple / page_size;
         constexpr uint64_t no_generation_apple = ~uint64_t{0};
@@ -842,6 +1005,22 @@ namespace sogen::fex
             }
 
             return memory_operation::write;
+        }
+
+        // Arm ARM, ESR_EL1 ISS for data aborts: DFSC 0b0011xx is a permission fault, 0b100001 an alignment fault. Darwin
+        // reports a store to a read-only page that is not resident as a translation fault (DFSC 0b0001xx) instead.
+        bool is_permission_fault(const uint64_t esr)
+        {
+            constexpr uint64_t fault_status_mask = 0x3C;
+            constexpr uint64_t permission_fault = 0x0C;
+            return (esr & fault_status_mask) == permission_fault;
+        }
+
+        bool is_alignment_fault(const uint64_t esr)
+        {
+            constexpr uint64_t fault_status_mask = 0x3F;
+            constexpr uint64_t alignment_fault = 0x21;
+            return (esr & fault_status_mask) == alignment_fault;
         }
 #endif
 
@@ -1262,9 +1441,9 @@ namespace sogen::fex
             // pthread_jit_write_protect_np is per-thread and exclusive with execute permission on this
             // thread's MAP_JIT pages: leaving it disabled past this call would fault the next guest
             // instruction fetch on this thread, not just widen an otherwise-harmless window.
-            ::pthread_jit_write_protect_np(0);
+            FEXCore::Allocator::SetJITWriteProtect(false);
             const uint64_t result = real(frame, record);
-            ::pthread_jit_write_protect_np(1);
+            FEXCore::Allocator::SetJITWriteProtect(true);
             return result;
         }
 
@@ -1526,8 +1705,8 @@ namespace sogen::fex
             return esr != nullptr && (esr->esr & esr_write_not_read) != 0;
         }
 
-        // arm64 kernels with 4KB pages have 39 or 48 virtual address bits, and ones with 64KB pages 42 or 52, but
-        // mmap hands out nothing above 47 bits unless asked to.
+        // arm64 kernels with 4KB pages have 39 or 48 virtual address bits, and ones with 64KB pages 42 or 52. The result
+        // is at most 47 bits, although mmap hands out addresses up to 48 bits.
         uint64_t find_host_address_end()
         {
             for (const int bits : {47, 42})
@@ -1990,6 +2169,13 @@ namespace sogen::fex
             if (!this->hypervisor_)
             {
                 report_missing_watchpoints_once();
+                // FEX's ordering setting applies to the whole context, not to an individual vCPU.
+#if TARGET_OS_OSX
+                if (vcpu_count == 1)
+                {
+                    this->set_thread_tso_ = find_thread_tso();
+                }
+#endif
             }
 #endif
             try
@@ -2184,17 +2370,11 @@ namespace sogen::fex
             }
         }
 
-        void ensure_single_vcpu_snapshot() const
-        {
-            if (this->vcpus_.size() > 1)
-            {
-                throw std::runtime_error("Multi-vCPU snapshots are not supported yet");
-            }
-        }
-
+        // Only vCPU 0's registers: the emulator saves the threads the other vCPUs run into their thread objects first
+        // (windows_emulator::prepare_serialization), and a vCPU holds nothing between threads that its threads do not
+        // carry, since save_registers is what a thread switch moves.
         void serialize_state(utils::buffer_serializer& buffer, bool /*is_snapshot*/) const override
         {
-            this->ensure_single_vcpu_snapshot();
             buffer.write_vector(this->save_registers());
             buffer.write(this->guest_arena_);
             buffer.write(this->low_guest_window_ != 0);
@@ -2204,7 +2384,6 @@ namespace sogen::fex
 
         void deserialize_state(utils::buffer_deserializer& buffer, bool /*is_snapshot*/) override
         {
-            this->ensure_single_vcpu_snapshot();
             const exclusive_tables_lock lock(this->tables_mutex_);
             const auto registers = buffer.read_vector<std::byte>();
             if (buffer.read<uint64_t>() != this->guest_arena_)
@@ -2285,13 +2464,25 @@ namespace sogen::fex
 
             // Host-side reads, e.g. of a snapshot, also cover memory the guest made inaccessible to itself.
             const bool needs_temporary_read = !this->range_has_permission(address, size, memory_permission::read);
+#ifdef __APPLE__
+            if (needs_temporary_read && !this->hypervisor_)
+            {
+                this->read_through_alias(address, data, size);
+                return true;
+            }
+
+            this->disarm_watchpoints_over_apple(address, size);
+#else
+            if (needs_temporary_read && this->range_is_backed_by_guest_memory(address, size))
+            {
+                this->read_through_alias(address, data, size);
+                return true;
+            }
+
             if (needs_temporary_read)
             {
                 this->set_temporary_access(address, size, memory_permission::read, true);
             }
-
-#ifdef __APPLE__
-            this->disarm_watchpoints_over_apple(address, size);
 #endif
 
             // memmove, not memcpy: callers (e.g. the PE loader's section copy) can hand this a source
@@ -2301,10 +2492,12 @@ namespace sogen::fex
                 std::memmove(static_cast<std::byte*>(data) + offset, reinterpret_cast<const void*>(host_address), span_size);
             });
 
+#ifndef __APPLE__
             if (needs_temporary_read)
             {
                 this->set_temporary_access(address, size, memory_permission::read, false);
             }
+#endif
             return true;
         }
 
@@ -2353,17 +2546,34 @@ namespace sogen::fex
             // sogen's loader writes guest memory it has already declared read-only (a PE section's raw
             // file bytes, regardless of the section's final protection). Unlike Unicorn's uc_mem_write,
             // this backend's guest VA == host VA is backed by real host mprotect state, so the write
-            // needs a temporary permission bump. Every page must be checked, not just the first: a write
+            // needs more access than the range grants. Every page must be checked, not just the first: a write
             // straddling into a read-only region would otherwise fault mid-memmove.
+#ifdef __APPLE__
+            const bool needs_temporary_write =
+                !this->range_is_writable(address, size) || !this->range_is_host_writable_apple(address, size);
+#else
             const bool needs_temporary_write = !this->range_is_writable(address, size);
+#endif
+
+#ifdef __APPLE__
+            if (needs_temporary_write && !this->hypervisor_)
+            {
+                this->write_through_alias(address, data, size);
+                return true;
+            }
+
+            this->disarm_watchpoints_over_apple(address, size);
+#else
+            if (needs_temporary_write && this->range_is_backed_by_guest_memory(address, size))
+            {
+                this->write_through_alias(address, data, size);
+                return true;
+            }
 
             if (needs_temporary_write)
             {
                 this->set_temporary_access(address, size, memory_permission::write, true);
             }
-
-#ifdef __APPLE__
-            this->disarm_watchpoints_over_apple(address, size);
 #endif
 
             // memmove, not memcpy: see try_read_memory - the source may overlap the guest destination.
@@ -2371,10 +2581,12 @@ namespace sogen::fex
                 std::memmove(reinterpret_cast<void*>(host_address), static_cast<const std::byte*>(data) + offset, span_size);
             });
 
+#ifndef __APPLE__
             if (needs_temporary_write)
             {
                 this->set_temporary_access(address, size, memory_permission::write, false);
             }
+#endif
             return true;
         }
 
@@ -2531,7 +2743,7 @@ namespace sogen::fex
 
             // Every 64-bit Mach-O executable reserves a __PAGEZERO segment spanning at least [0, 4GB),
             // an OS/linker convention enforced at the mmap syscall level rather than a listed VM region
-            // mach_vm_region reports: its first real hit starts well above 4GB (ASLR-dependent), yet
+            // vm_region_64 reports: its first real hit starts well above 4GB (ASLR-dependent), yet
             // mapping guest memory anywhere in the gap below still fails. So the whole gap up to the
             // scan's first real region is reserved rather than guessing a fixed size.
             //
@@ -2547,16 +2759,16 @@ namespace sogen::fex
                 ranges.push_back({.address = arena_base, .size = fex_internal_arena::arena_size});
             }
 
-            mach_vm_address_t address = 0;
+            vm_address_t address = 0;
             bool first_region = true;
             while (true)
             {
-                mach_vm_size_t size = 0;
+                vm_size_t size = 0;
                 vm_region_basic_info_data_64_t info{};
                 mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
                 mach_port_t object_name = MACH_PORT_NULL;
-                const kern_return_t result = mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
-                                                            reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
+                const kern_return_t result = vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64,
+                                                          reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name);
                 if (result != KERN_SUCCESS)
                 {
                     break;
@@ -2587,7 +2799,7 @@ namespace sogen::fex
                 // skipped - in instrumented builds only.
 #if defined(__has_feature)
 #if __has_feature(address_sanitizer)
-                constexpr mach_vm_size_t asan_shadow_region_threshold = 0x100000000ULL; // 4 GiB
+                constexpr vm_size_t asan_shadow_region_threshold = 0x100000000ULL; // 4 GiB
                 if (size >= asan_shadow_region_threshold)
                 {
                     address += size;
@@ -2611,13 +2823,13 @@ namespace sogen::fex
 
         static uint64_t first_host_mapping_apple()
         {
-            mach_vm_address_t address = 0;
-            mach_vm_size_t size = 0;
+            vm_address_t address = 0;
+            vm_size_t size = 0;
             vm_region_basic_info_data_64_t info{};
             mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
             mach_port_t object_name = MACH_PORT_NULL;
-            if (mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info),
-                               &info_count, &object_name) != KERN_SUCCESS)
+            if (vm_region_64(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info),
+                             &info_count, &object_name) != KERN_SUCCESS)
             {
                 return 0;
             }
@@ -2631,7 +2843,7 @@ namespace sogen::fex
                 return this->arena_layout_apple(address, address + size);
             }
 
-            // mach_vm_region's start-address parameter lets the kernel skip straight to the first region
+            // vm_region_64's start-address parameter lets the kernel skip straight to the first region
             // at or above the window, so this visits only regions actually inside it (usually none),
             // instead of re-walking every region in the process - a count that grows unbounded over a
             // long session. The arena and the __PAGEZERO gap are captured by the first full scan at
@@ -2639,8 +2851,8 @@ namespace sogen::fex
             // a foreign mapping in a gap an earlier guest unmap returned to the OS.
             std::vector<host_reserved_range> ranges;
 
-            const mach_vm_address_t window_start = address;
-            const mach_vm_address_t window_end = window_start + size;
+            const vm_address_t window_start = address;
+            const vm_address_t window_end = window_start + size;
 
             // Like the full scan: nothing below the process's first mapping can be allocated, not even the slice
             // between __PAGEZERO and the main executable.
@@ -2653,16 +2865,16 @@ namespace sogen::fex
                 ranges.push_back({.address = hit_start, .size = static_cast<size_t>(hit_end - hit_start)});
             }
 
-            mach_vm_address_t probe = window_start;
+            vm_address_t probe = window_start;
             while (probe < window_end)
             {
-                mach_vm_address_t region_addr = probe;
-                mach_vm_size_t region_size = 0;
+                vm_address_t region_addr = probe;
+                vm_size_t region_size = 0;
                 vm_region_basic_info_data_64_t info{};
                 mach_msg_type_number_t info_count = VM_REGION_BASIC_INFO_COUNT_64;
                 mach_port_t object_name = MACH_PORT_NULL;
-                if (mach_vm_region(mach_task_self(), &region_addr, &region_size, VM_REGION_BASIC_INFO_64,
-                                   reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name) != KERN_SUCCESS)
+                if (vm_region_64(mach_task_self(), &region_addr, &region_size, VM_REGION_BASIC_INFO_64,
+                                 reinterpret_cast<vm_region_info_t>(&info), &info_count, &object_name) != KERN_SUCCESS)
                 {
                     break;
                 }
@@ -2951,12 +3163,12 @@ namespace sogen::fex
             }
 #endif
 
-            mach_vm_address_t target_address = host_address;
+            vm_address_t target_address = host_address;
             vm_prot_t cur_protection = VM_PROT_NONE;
             vm_prot_t max_protection = VM_PROT_NONE;
-            const kern_return_t result = ::mach_vm_remap(mach_task_self(), &target_address, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE,
-                                                         mach_task_self(), reinterpret_cast<mach_vm_address_t>(host_pointer), FALSE,
-                                                         &cur_protection, &max_protection, VM_INHERIT_NONE);
+            const kern_return_t result =
+                ::vm_remap(mach_task_self(), &target_address, size, 0, VM_FLAGS_FIXED | VM_FLAGS_OVERWRITE, mach_task_self(),
+                           reinterpret_cast<vm_address_t>(host_pointer), FALSE, &cur_protection, &max_protection, VM_INHERIT_NONE);
             if (result != KERN_SUCCESS || target_address != host_address)
             {
                 throw std::runtime_error("FEX backend failed to alias host memory into the guest");
@@ -3093,7 +3305,8 @@ namespace sogen::fex
         {
             const exclusive_tables_lock lock(this->tables_mutex_);
             if (size == 0 || address % page_size != 0 || size % page_size != 0 || !this->is_range_mapped(address, size) ||
-                !this->range_has_permission(address, size, memory_permission::read_write))
+                !this->range_has_permission(address, size, memory_permission::read_write) ||
+                !this->range_is_backed_by_guest_memory(address, size))
             {
                 return false;
             }
@@ -3318,28 +3531,41 @@ namespace sogen::fex
             }
         }
 
+        bool flush_through_alias(const uint64_t address, const size_t size) const
+        {
+            try
+            {
+                this->for_each_host_span(address, size, [&](const uint64_t host_address, const size_t span_size, size_t) {
+                    const auto alias = this->alias_host_memory(host_address, span_size);
+                    flush_cache_lines(alias.data(), span_size);
+                });
+            }
+            catch (const std::runtime_error&)
+            {
+                return false;
+            }
+
+            return true;
+        }
+
         // Cleans and invalidates a stale chunk's cache lines, and leaves it write-protected unless the chunk is written
         // already, so that a write still marks it written. Cleaning makes the guest's unflushed writes visible as well,
-        // but the chunk keeps counting as written so that they are still flushed through the device.
+        // but the chunk keeps counting as written so that they are still flushed through the device. The flush goes through
+        // an alias, so that no vCPU can read the chunk before it is done and the guest's protection of its parts does not
+        // matter.
         bool bring_up_to_date(tracked_chunk& chunk, const uint64_t chunk_address, const size_t chunk_size) const
         {
+            if (!this->flush_through_alias(chunk_address, chunk_size))
+            {
+                return false;
+            }
+
             const auto access = chunk.written ? tracked_access::full : tracked_access::read_only;
             if (!this->restrict_protection(chunk_address, chunk_size, access))
             {
                 return false;
             }
 
-            // dc civac needs read access, which the guest may have taken away from parts of the chunk.
-            this->for_each_mapped_piece(
-                chunk_address, chunk_size, [&](const uint64_t piece_address, const size_t piece_size, const memory_permission permissions) {
-                    if ((permissions & memory_permission::read) != memory_permission::none)
-                    {
-                        this->for_each_host_span(piece_address, piece_size,
-                                                 [&](const uint64_t host_address, const size_t span_size, size_t) {
-                                                     flush_cache_lines(reinterpret_cast<const void*>(host_address), span_size);
-                                                 });
-                    }
-                });
             chunk.stale = false;
             return true;
         }
@@ -3485,8 +3711,8 @@ namespace sogen::fex
                 }
 
 #ifdef __APPLE__
-                mach_vm_address_t reserved = host_address;
-                const kern_return_t result = ::mach_vm_allocate(mach_task_self(), &reserved, span_size, VM_FLAGS_FIXED);
+                vm_address_t reserved = host_address;
+                const kern_return_t result = ::vm_allocate(mach_task_self(), &reserved, span_size, VM_FLAGS_FIXED);
                 if (result == KERN_NO_SPACE)
                 {
                     throw host_memory_collision{};
@@ -3501,12 +3727,11 @@ namespace sogen::fex
                 }
                 if (::mprotect(reinterpret_cast<void*>(host_address), span_size, PROT_NONE) != 0)
                 {
-                    ::mach_vm_deallocate(mach_task_self(), reserved, span_size);
+                    ::vm_deallocate(mach_task_self(), reserved, span_size);
                     throw std::runtime_error("FEX backend failed to protect a guest address reservation");
                 }
 #else
-                void* result = ::mmap(reinterpret_cast<void*>(host_address), span_size, PROT_NONE,
-                                      MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+                void* result = this->guest_backing_.map(host_address, span_size, PROT_NONE, MAP_FIXED_NOREPLACE);
                 if (result == MAP_FAILED && errno != EEXIST)
                 {
                     throw std::runtime_error("FEX backend failed to reserve guest address range at the host level");
@@ -3536,6 +3761,7 @@ namespace sogen::fex
             });
         }
 
+#ifdef __APPLE__
         static void replace_host_span(const uint64_t host_address, const size_t size, const int protection)
         {
             void* result = ::mmap(reinterpret_cast<void*>(host_address), size, protection,
@@ -3545,6 +3771,18 @@ namespace sogen::fex
                 throw std::runtime_error("FEX backend failed to replace a claimed host range");
             }
         }
+#else
+        void replace_host_span(const uint64_t host_address, const size_t size, const int protection) const
+        {
+            void* result = this->guest_backing_.map(host_address, size, protection, MAP_FIXED);
+            if (result == MAP_FAILED || reinterpret_cast<uint64_t>(result) != host_address)
+            {
+                throw std::runtime_error("FEX backend failed to replace a claimed host range");
+            }
+
+            this->guest_backing_.discard(host_address, size);
+        }
+#endif
 
         // Inside the low window a released range goes back to being reserved, so no other host allocation can
         // take it while the window still backs the guest's low 4GB.
@@ -3558,6 +3796,9 @@ namespace sogen::fex
                 else
                 {
                     ::munmap(reinterpret_cast<void*>(host_address), span_size);
+#ifndef __APPLE__
+                    this->guest_backing_.discard(host_address, span_size);
+#endif
                 }
             });
         }
@@ -3574,7 +3815,18 @@ namespace sogen::fex
                 throw std::logic_error("FEX backend must enable the low guest window before mapping guest memory below 4GB");
             }
 
-            void* window = ::mmap(nullptr, low_guest_window_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            void* const reservation = ::mmap(nullptr, low_guest_window_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+            void* window = reservation;
+#ifndef __APPLE__
+            if (reservation != MAP_FAILED)
+            {
+                window = this->guest_backing_.map(reinterpret_cast<uint64_t>(reservation), low_guest_window_size, PROT_NONE, MAP_FIXED);
+                if (window == MAP_FAILED)
+                {
+                    ::munmap(reservation, low_guest_window_size);
+                }
+            }
+#endif
             if (window == MAP_FAILED)
             {
                 throw std::runtime_error("FEX backend failed to reserve the host window for the guest's low 4GB");
@@ -3611,17 +3863,16 @@ namespace sogen::fex
         void reserve_guest_arena()
         {
 #ifdef __APPLE__
-            constexpr int flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+            void* arena = ::mmap(reinterpret_cast<void*>(guest_arena_base), guest_arena_size, PROT_NONE,
+                                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
 #else
             if (guest_arena_base + guest_arena_size > this->host_address_end_)
             {
                 return;
             }
 
-            constexpr int flags = MAP_FIXED_NOREPLACE | MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE;
+            void* arena = this->guest_backing_.map(guest_arena_base, guest_arena_size, PROT_NONE, MAP_FIXED_NOREPLACE);
 #endif
-
-            void* arena = ::mmap(reinterpret_cast<void*>(guest_arena_base), guest_arena_size, PROT_NONE, flags, -1, 0);
             if (arena == MAP_FAILED)
             {
                 return;
@@ -3761,27 +4012,93 @@ namespace sogen::fex
             return std::nullopt;
         }
 
+        private_host_alias alias_host_memory(const uint64_t host_address, const size_t size) const
+        {
+#ifdef __APPLE__
+            return private_host_alias(host_address, size);
+#else
+            return private_host_alias(this->guest_backing_, host_address, size);
+#endif
+        }
+
+        bool host_buffer_overlaps_guest_range(const void* buffer, const size_t size, const uint64_t address) const
+        {
+            const auto buffer_start = reinterpret_cast<uint64_t>(buffer);
+            bool overlaps = false;
+            this->for_each_host_span(address, size, [&](const uint64_t host_address, const size_t span_size, size_t) {
+                overlaps = overlaps || (buffer_start < host_address + span_size && host_address < buffer_start + size);
+            });
+            return overlaps;
+        }
+
+        // memmove cannot tell that the alias and a host buffer inside the guest range are the same pages, so such a
+        // buffer is staged outside the range first.
+        void write_through_alias(const uint64_t address, const void* data, const size_t size) const
+        {
+            std::vector<std::byte> staged{};
+            if (this->host_buffer_overlaps_guest_range(data, size, address))
+            {
+                const auto* bytes = static_cast<const std::byte*>(data);
+                staged.assign(bytes, bytes + size);
+                data = staged.data();
+            }
+
+            this->for_each_host_span(address, size, [&](const uint64_t host_address, const size_t span_size, const size_t offset) {
+                const auto alias = this->alias_host_memory(host_address, span_size);
+                std::memcpy(alias.data(), static_cast<const std::byte*>(data) + offset, span_size);
+            });
+        }
+
+        void read_through_alias(const uint64_t address, void* data, const size_t size) const
+        {
+            std::vector<std::byte> staged{};
+            auto* destination = static_cast<std::byte*>(data);
+            const bool overlaps = this->host_buffer_overlaps_guest_range(data, size, address);
+            if (overlaps)
+            {
+                staged.resize(size);
+                destination = staged.data();
+            }
+
+            this->for_each_host_span(address, size, [&](const uint64_t host_address, const size_t span_size, const size_t offset) {
+                const auto alias = this->alias_host_memory(host_address, span_size);
+                std::memcpy(destination + offset, alias.data(), span_size);
+            });
+
+            if (overlaps)
+            {
+                std::memmove(data, staged.data(), size);
+            }
+        }
+
+#ifndef __APPLE__
+        // Memory the guest maps from a driver (map_host_memory) is not part of the backing: it has no second view to
+        // copy through.
+        bool range_is_backed_by_guest_memory(const uint64_t address, const size_t size) const
+        {
+            uint64_t cursor = address;
+            const uint64_t end = address + size;
+
+            while (cursor < end)
+            {
+                const auto it = this->find_region_containing(cursor);
+                if (it == this->regions_.end() || !it->second.owned)
+                {
+                    return false;
+                }
+
+                cursor = it->first + it->second.size;
+            }
+
+            return true;
+        }
+
         // For loader-privileged writes: sogen itself writing guest memory it declared read-only, such as
         // a PE section's initial file content before its final permission is locked in. Needed because
         // this backend enforces the declared permission through real host protection, unlike Unicorn's
         // uc_mem_write, which operates on emulated memory independent of any host mprotect state.
         void set_temporary_access(uint64_t address, size_t size, const memory_permission added, bool enable) const
         {
-#ifdef __APPLE__
-            if (this->hypervisor_)
-            {
-                return;
-            }
-            const uint64_t start = host_page_align_down_apple(address);
-            const uint64_t end = host_page_align_up_apple(address + size);
-            for (uint64_t host_page = start; host_page < end; host_page += host_page_size_apple)
-            {
-                // The page stays claimed while it is accessible, so only its protection changes.
-                const auto declared = this->shadow_permission_apple(host_page).value_or(memory_permission::none);
-                ::mprotect(reinterpret_cast<void*>(this->to_host_address(host_page)), host_page_size_apple,
-                           to_prot_apple(enable ? declared | added : declared));
-            }
-#else
             // The range can span several regions_ entries with different declared permissions, so
             // both the bump and the restore work per intersecting entry.
             const uint64_t end = address + size;
@@ -3808,8 +4125,8 @@ namespace sogen::fex
                                              ::mprotect(reinterpret_cast<void*>(host_address), span_size, to_prot(perm));
                                          });
             }
-#endif
         }
+#endif
 
         // Keeps regions_ non-overlapping, the invariant is_range_mapped/range_is_writable rely on. The
         // guest memory manager commits a reserved region in gap-filling sub-ranges (several map_memory
@@ -3995,7 +4312,7 @@ namespace sogen::fex
             }
 
             if (::mprotect(reinterpret_cast<void*>(this->to_host_address(host_page_addr)), host_page_size_apple,
-                           to_prot_apple(*effective)) != 0)
+                           to_prot_apple(this->host_permission_apple(host_page_addr).value_or(memory_permission::none))) != 0)
             {
                 throw std::runtime_error("FEX backend failed to change memory protection");
             }
@@ -4014,6 +4331,113 @@ namespace sogen::fex
             }
 
             return effective;
+        }
+
+        // FEXCore's default SMCChecks=mtrack only reports translated pages; the frontend has to write-protect them
+        // and invalidate on the first store.
+        bool is_code_write_trapped_apple(const uint64_t host_page_addr) const
+        {
+            if (this->hypervisor_)
+            {
+                return false;
+            }
+
+            for (uint64_t page = host_page_addr; page < host_page_addr + host_page_size_apple; page += page_size)
+            {
+                const auto shadow = this->page_shadow_apple_.find(page);
+                if (shadow != this->page_shadow_apple_.end() && (shadow->second & memory_permission::write) != memory_permission::none &&
+                    this->code_pages_.contains(page))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        std::optional<memory_permission> host_permission_apple(const uint64_t host_page_addr) const
+        {
+            auto permission = this->shadow_permission_apple(host_page_addr);
+            if (permission && this->is_code_write_trapped_apple(host_page_addr))
+            {
+                *permission &= ~(memory_permission::write | memory_permission::exec);
+            }
+
+            return permission;
+        }
+
+        bool range_is_host_writable_apple(const uint64_t address, const size_t size) const
+        {
+            const uint64_t start = host_page_align_down_apple(address);
+            const uint64_t end = host_page_align_up_apple(address + size);
+            const auto first_code_page = this->code_pages_.lower_bound(start);
+            if (first_code_page == this->code_pages_.end() || *first_code_page >= end)
+            {
+                return true;
+            }
+
+            for (uint64_t host_page = start; host_page < end; host_page += host_page_size_apple)
+            {
+                if (this->is_code_write_trapped_apple(host_page))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        bool any_code_write_trapped_apple(const uint64_t first_host_page, const uint64_t last_host_page) const
+        {
+            for (uint64_t host_page = first_host_page; host_page <= last_host_page; host_page += host_page_size_apple)
+            {
+                if (this->is_code_write_trapped_apple(host_page))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+
+        bool handle_code_write_fault_apple(const uint64_t host_fault_address, const ucontext_t* uctx)
+        {
+            const uint64_t esr = uctx->uc_mcontext->__es.__esr;
+            const auto operation = memory_access_operation(esr);
+
+            // A misaligned read-modify-write atomic (SWPAL) reports an alignment fault with WnR clear, and its emulation
+            // stores to both aligned 16-byte halves of the operand with the tables lock held, so every host page the
+            // operand reaches has to be untrapped beforehand.
+            if (t_tables_access != tables_access::none || !operation || (*operation != memory_operation::write && !is_alignment_fault(esr)))
+            {
+                return false;
+            }
+
+            constexpr uint64_t atomic_operand_reach = 15;
+            const uint64_t fault_address = this->to_guest_address(host_fault_address);
+            const uint64_t first_host_page = host_page_align_down_apple(fault_address);
+            const uint64_t last_host_page =
+                is_alignment_fault(esr) ? host_page_align_down_apple(fault_address + atomic_operand_reach) : first_host_page;
+            {
+                const shared_tables_lock lock(this->tables_mutex_);
+                if (!this->any_code_write_trapped_apple(first_host_page, last_host_page))
+                {
+                    const auto permission = this->host_permission_apple(first_host_page).value_or(memory_permission::none);
+                    return is_permission_fault(esr) && (permission & memory_permission::write) != memory_permission::none;
+                }
+            }
+
+            const auto invalidation = this->lock_code_invalidation();
+            const exclusive_tables_lock lock(this->tables_mutex_);
+            for (uint64_t host_page = first_host_page; host_page <= last_host_page; host_page += host_page_size_apple)
+            {
+                if (this->is_code_write_trapped_apple(host_page))
+                {
+                    this->invalidate_code_range(host_page, host_page_size_apple);
+                }
+            }
+
+            return !is_alignment_fault(esr);
         }
 
         void sync_host_pages_covering_apple(uint64_t address, size_t size)
@@ -4056,21 +4480,18 @@ namespace sogen::fex
 
                 const uint64_t zero_start = std::max(address, host_page);
                 const size_t zero_size = static_cast<size_t>(std::min(end, host_page + host_page_size_apple) - zero_start);
-                const auto host_permission = this->shadow_permission_apple(host_page).value_or(memory_permission::none);
+                const auto host_permission = this->host_permission_apple(host_page).value_or(memory_permission::none);
                 const bool needs_temporary_write = (host_permission & memory_permission::write) == memory_permission::none;
 
-                if (needs_temporary_write)
+                if (needs_temporary_write && !this->hypervisor_)
                 {
-                    this->set_temporary_access(zero_start, zero_size, memory_permission::write, true);
+                    const auto alias = this->alias_host_memory(this->to_host_address(zero_start), zero_size);
+                    std::memset(alias.data(), 0, zero_size);
+                    continue;
                 }
 
                 this->disarm_watchpoints_over_apple(zero_start, zero_size);
                 std::memset(reinterpret_cast<void*>(this->to_host_address(zero_start)), 0, zero_size);
-
-                if (needs_temporary_write)
-                {
-                    this->set_temporary_access(zero_start, zero_size, memory_permission::write, false);
-                }
             }
         }
 
@@ -4438,6 +4859,20 @@ namespace sogen::fex
             return callbacks;
         }
 
+        std::vector<instruction_hook_callback> copy_instruction_hooks(const x86_hookable_instructions type) const
+        {
+            const shared_tables_lock lock(this->tables_mutex_);
+            std::vector<instruction_hook_callback> callbacks{};
+            for (const auto& [_, hook] : this->instruction_hooks_)
+            {
+                if (hook.type == type && hook.callback)
+                {
+                    callbacks.push_back(hook.callback);
+                }
+            }
+            return callbacks;
+        }
+
         // Called only from run(), in normal call context, right after ExecuteThread returns. The
         // return value tells run()'s loop whether ExecuteThread came back because a hook was deferred
         // or because of a genuine stop.
@@ -4455,7 +4890,8 @@ namespace sogen::fex
                 }
                 return true;
             case pending_fault_kind::interrupt:
-                if (dispatch.vector == invalid_opcode_vector && (this->run_trapped_instruction() || this->run_invalid_instruction_hooks()))
+                if (dispatch.vector == invalid_opcode_vector &&
+                    (this->run_trapped_instruction(vcpu) || this->run_invalid_instruction_hooks(vcpu)))
                 {
                     return true;
                 }
@@ -4626,9 +5062,9 @@ namespace sogen::fex
 
         // A trapped RDTSC, RDTSCP or CPUID: its hooks run, and unless one skips it, its native result is produced
         // here, since the compiled code no longer computes it.
-        bool run_trapped_instruction()
+        bool run_trapped_instruction(fex_vcpu& vcpu)
         {
-            const auto rip = this->reg(x86_register::rip);
+            const auto rip = vcpu.reg(x86_register::rip);
             std::array<uint8_t, 3> code{};
             if (!this->try_read_memory(rip, code.data(), code.size()) || code[0] != 0x0F)
             {
@@ -4656,9 +5092,9 @@ namespace sogen::fex
             }
 
             bool skip = false;
-            for (auto& [_, hook] : this->instruction_hooks_)
+            for (const auto& hook : this->copy_instruction_hooks(type))
             {
-                if (hook.type == type && hook.callback && hook.callback(*this, 0) == instruction_hook_continuation::skip_instruction)
+                if (hook(vcpu, 0) == instruction_hook_continuation::skip_instruction)
                 {
                     skip = true;
                 }
@@ -4666,54 +5102,53 @@ namespace sogen::fex
 
             if (!skip)
             {
-                this->run_native_instruction(type);
+                this->run_native_instruction(vcpu, type);
             }
 
-            this->reg(x86_register::rip, this->reg(x86_register::rip) + length);
+            vcpu.reg(x86_register::rip, vcpu.reg(x86_register::rip) + length);
             return true;
         }
 
-        bool run_invalid_instruction_hooks()
+        bool run_invalid_instruction_hooks(fex_vcpu& vcpu)
         {
-            const auto rip = this->reg(x86_register::rip);
+            const auto rip = vcpu.reg(x86_register::rip);
             bool consumed = false;
-            for (auto& [_, hook] : this->instruction_hooks_)
+            for (const auto& hook : this->copy_instruction_hooks(x86_hookable_instructions::invalid))
             {
-                if (hook.type == x86_hookable_instructions::invalid && hook.callback &&
-                    hook.callback(*this, 0) == instruction_hook_continuation::skip_instruction)
+                if (hook(vcpu, 0) == instruction_hook_continuation::skip_instruction)
                 {
                     consumed = true;
                 }
             }
 
-            if (consumed && this->reg(x86_register::rip) == rip)
+            if (consumed && vcpu.reg(x86_register::rip) == rip)
             {
-                this->reg(x86_register::rip, rip + 2);
+                vcpu.reg(x86_register::rip, rip + 2);
             }
 
             return consumed;
         }
 
-        void run_native_instruction(const x86_hookable_instructions type)
+        void run_native_instruction(fex_vcpu& vcpu, const x86_hookable_instructions type)
         {
             if (type == x86_hookable_instructions::cpuid)
             {
                 const auto result =
-                    this->context_->RunCPUIDFunction(this->reg<uint32_t>(x86_register::eax), this->reg<uint32_t>(x86_register::ecx));
-                this->reg(x86_register::rax, uint64_t{result.eax});
-                this->reg(x86_register::rbx, uint64_t{result.ebx});
-                this->reg(x86_register::rcx, uint64_t{result.ecx});
-                this->reg(x86_register::rdx, uint64_t{result.edx});
+                    this->context_->RunCPUIDFunction(vcpu.reg<uint32_t>(x86_register::eax), vcpu.reg<uint32_t>(x86_register::ecx));
+                vcpu.reg(x86_register::rax, uint64_t{result.eax});
+                vcpu.reg(x86_register::rbx, uint64_t{result.ebx});
+                vcpu.reg(x86_register::rcx, uint64_t{result.ecx});
+                vcpu.reg(x86_register::rdx, uint64_t{result.edx});
                 return;
             }
 
             const auto ticks = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
-            this->reg(x86_register::rax, ticks & 0xFFFFFFFF);
-            this->reg(x86_register::rdx, ticks >> 32);
+            vcpu.reg(x86_register::rax, ticks & 0xFFFFFFFF);
+            vcpu.reg(x86_register::rdx, ticks >> 32);
             if (type == x86_hookable_instructions::rdtscp)
             {
-                this->reg(x86_register::rcx, uint64_t{0});
+                vcpu.reg(x86_register::rcx, uint64_t{0});
             }
         }
 
@@ -4795,6 +5230,7 @@ namespace sogen::fex
         void create_vm()
         {
             this->vm_ = hvf::create_arm64_emulator(1);
+            this->context_->SetHardwareTSOSupport(hvf::enable_hardware_tso(*this->vm_));
             hvf::set_el0_exception_handler(*this->vm_, [this](arm64_cpu& cpu, const hvf::el0_exception& exception) {
                 return this->handle_vm_exception(cpu, exception);
             });
@@ -4931,7 +5367,7 @@ namespace sogen::fex
                 return false;
             }
 
-            return this->deliver_host_signal(cpu, signal, code, address);
+            return this->deliver_host_signal(cpu, signal, code, address, exception.syndrome);
         }
 
         void perform_host_call(arm64_cpu& cpu, const size_t index)
@@ -4963,7 +5399,7 @@ namespace sogen::fex
             cpu.reg(arm64_register::pc, cpu.reg(arm64_register::x30));
         }
 
-        bool deliver_host_signal(arm64_cpu& cpu, const int signal, const int code, const uint64_t address)
+        bool deliver_host_signal(arm64_cpu& cpu, const int signal, const int code, const uint64_t address, const uint64_t syndrome)
         {
             __darwin_mcontext64 machine{};
             ucontext_t context{};
@@ -4985,6 +5421,7 @@ namespace sogen::fex
             machine.__ns.__fpsr = cpu.reg<uint32_t>(arm64_register::fpsr);
             machine.__ns.__fpcr = cpu.reg<uint32_t>(arm64_register::fpcr);
             machine.__es.__far = address;
+            machine.__es.__esr = static_cast<uint32_t>(syndrome);
 
             siginfo_t info{};
             info.si_signo = signal;
@@ -5277,7 +5714,7 @@ namespace sogen::fex
 #ifdef __APPLE__
                 if (in_code_buffer)
                 {
-                    ::pthread_jit_write_protect_np(0);
+                    FEXCore::Allocator::SetJITWriteProtect(false);
                 }
                 auto* gprs = reinterpret_cast<uint64_t*>(&uctx->uc_mcontext->__ss);
 #else
@@ -5288,7 +5725,7 @@ namespace sogen::fex
 #ifdef __APPLE__
                 if (in_code_buffer)
                 {
-                    ::pthread_jit_write_protect_np(1);
+                    FEXCore::Allocator::SetJITWriteProtect(true);
                 }
 #endif
                 if (skip)
@@ -5414,6 +5851,13 @@ namespace sogen::fex
                 return false;
             }
 
+#ifdef __APPLE__
+            if ((sig == SIGSEGV || sig == SIGBUS) && this->handle_code_write_fault_apple(reinterpret_cast<uint64_t>(info->si_addr), uctx))
+            {
+                return true;
+            }
+#endif
+
             const shared_tables_lock lock(this->tables_mutex_);
             return this->handle_vcpu_fault_signal(*t_running_vcpu, sig, info, uctx);
         }
@@ -5525,7 +5969,7 @@ namespace sogen::fex
                     const auto host_pc = get_host_pc(uctx);
                     if (fault_addr == host_pc && this->host_pc_in_dispatcher(host_pc))
                     {
-                        ::pthread_jit_write_protect_np(1);
+                        FEXCore::Allocator::SetJITWriteProtect(true);
                         return true;
                     }
                 }
@@ -5575,7 +6019,7 @@ namespace sogen::fex
                     if (retry_count < max_write_protect_retries)
                     {
                         ++retry_count;
-                        ::pthread_jit_write_protect_np(0);
+                        FEXCore::Allocator::SetJITWriteProtect(false);
                         return true;
                     }
                 }
@@ -5641,7 +6085,7 @@ namespace sogen::fex
                         ++retry_count;
                         const uint64_t faulting_pc = get_host_pc(uctx);
                         const bool is_instruction_fetch = (faulting_pc == fault_addr_u64);
-                        ::pthread_jit_write_protect_np(is_instruction_fetch ? 1 : 0);
+                        FEXCore::Allocator::SetJITWriteProtect(is_instruction_fetch);
                         return true;
                     }
                 }
@@ -5738,6 +6182,37 @@ namespace sogen::fex
             return true;
         }
 
+#if defined(__APPLE__) && TARGET_OS_OSX
+        bool enable_thread_tso()
+        {
+            if (!this->set_thread_tso_)
+            {
+                return false;
+            }
+
+            if (this->set_thread_tso_(1) != KERN_SUCCESS)
+            {
+                this->set_thread_tso_ = nullptr;
+                if (this->hardware_tso_codegen_)
+                {
+                    // This host thread must not execute blocks compiled while TSO was active.
+                    const auto invalidation = this->lock_code_invalidation();
+                    this->context_->SetHardwareTSOSupport(false);
+                    this->clear_code_cache();
+                    this->hardware_tso_codegen_ = false;
+                }
+                return false;
+            }
+
+            if (!this->hardware_tso_codegen_)
+            {
+                this->context_->SetHardwareTSOSupport(true);
+                this->hardware_tso_codegen_ = true;
+            }
+            return true;
+        }
+#endif
+
         void run(fex_vcpu& vcpu, size_t count)
         {
             if (count != 0)
@@ -5760,6 +6235,16 @@ namespace sogen::fex
                 vcpu.start_in_vm();
                 return;
             }
+#endif
+
+#if defined(__APPLE__) && TARGET_OS_OSX
+            const auto disable_thread_tso = this->enable_thread_tso() ? this->set_thread_tso_ : nullptr;
+            const auto leave_thread_tso = utils::finally([disable_thread_tso] {
+                if (disable_thread_tso)
+                {
+                    disable_thread_tso(0);
+                }
+            });
 #endif
 
             const auto signal_stack = vcpu.use_signal_stack();
@@ -5962,7 +6447,7 @@ namespace sogen::fex
                 // Invalidating a range can synchronously delink already-linked call sites (AddBlockLink's
                 // delinker callbacks), writing into a MAP_JIT buffer - the same per-thread write-protect
                 // requirement as exit_function_link_jit_write_wrapper.
-                ::pthread_jit_write_protect_np(0);
+                FEXCore::Allocator::SetJITWriteProtect(false);
 #endif
                 this->context_->InvalidateCodeBuffersCodeRange(address, size);
                 for (const auto& vcpu : this->vcpus_)
@@ -5973,12 +6458,51 @@ namespace sogen::fex
                     }
                 }
 #ifdef __APPLE__
-                ::pthread_jit_write_protect_np(1);
+                FEXCore::Allocator::SetJITWriteProtect(true);
 #endif
             }
 
+#ifdef __APPLE__
+            std::vector<uint64_t> trapped_host_pages{};
+            for (auto page = this->code_pages_.lower_bound(address & ~(page_size - 1));
+                 page != this->code_pages_.end() && *page < address + size; ++page)
+            {
+                const auto host_page = host_page_align_down_apple(*page);
+                if ((trapped_host_pages.empty() || trapped_host_pages.back() != host_page) && this->is_code_write_trapped_apple(host_page))
+                {
+                    trapped_host_pages.push_back(host_page);
+                }
+            }
+#endif
+
             this->code_pages_.erase(this->code_pages_.lower_bound(address & ~(page_size - 1)),
                                     this->code_pages_.lower_bound(address + size));
+
+#ifdef __APPLE__
+            for (const auto host_page : trapped_host_pages)
+            {
+                if (this->shadow_permission_apple(host_page) && this->host_range_is_claimed(host_page, host_page_size_apple))
+                {
+                    this->sync_host_page_apple(host_page);
+                }
+            }
+#endif
+        }
+
+        void add_code_page(const uint64_t page)
+        {
+            if (!this->code_pages_.insert(page).second)
+            {
+                return;
+            }
+
+#ifdef __APPLE__
+            const auto host_page = host_page_align_down_apple(page);
+            if (this->is_code_write_trapped_apple(host_page))
+            {
+                this->sync_host_page_apple(host_page);
+            }
+#endif
         }
 
         bool range_has_code(uint64_t address, size_t size) const
@@ -6008,6 +6532,10 @@ namespace sogen::fex
 
         fextl::unique_ptr<FEXCore::Context::Context> context_{};
         std::vector<std::unique_ptr<fex_vcpu>> vcpus_;
+#if defined(__APPLE__) && TARGET_OS_OSX
+        set_thread_tso_fn set_thread_tso_ = nullptr;
+        bool hardware_tso_codegen_ = false;
+#endif
 
         std::unique_ptr<fex_syscall_handler> syscall_handler_{};
         // Does no fault handling; the plain base only carries the dispatcher config
@@ -6039,6 +6567,7 @@ namespace sogen::fex
 
 #ifdef __linux__
         uint64_t host_address_end_{find_host_address_end()};
+        guest_backing_linux guest_backing_{guest_backing_size};
 #endif
         uint64_t guest_arena_{};
 
@@ -6572,7 +7101,7 @@ namespace sogen::fex
         const exclusive_tables_lock lock(this->emulator_.tables_mutex_);
         for (uint64_t page = start & ~(page_size - 1); page < start + length; page += page_size)
         {
-            this->emulator_.code_pages_.insert(page);
+            this->emulator_.add_code_page(page);
         }
     }
 

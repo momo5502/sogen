@@ -44,7 +44,7 @@ namespace sogen::test
 
         network::address ipv6_address(const std::string_view text, const uint32_t scope_id)
         {
-            network::address address{text, AF_INET6};
+            auto address = network::address::resolve_address(text, AF_INET6);
             address.get_in6_addr().sin6_scope_id = scope_id;
             return address;
         }
@@ -127,7 +127,7 @@ namespace sogen::test
 
     TEST_F(AfdAddressListTest, ListsTheIpv4AddressesAsTransportAddresses)
     {
-        this->factory->ipv4 = {network::address{"172.31.32.1"}, network::address{"192.168.178.66"}};
+        this->factory->ipv4 = {network::address{"172.31.32.1", 0}, network::address{"192.168.178.66", 0}};
 
         ASSERT_EQ(STATUS_SUCCESS, this->query(win_af_inet, 0x400));
         EXPECT_EQ(4u + (2 * ipv4_entry_size), this->information());
@@ -151,7 +151,7 @@ namespace sogen::test
 
     TEST_F(AfdAddressListTest, ShortOutputGetsTheCountAndTheWholeAddressesThatFit)
     {
-        this->factory->ipv4 = {network::address{"172.31.32.1"}, network::address{"172.30.48.1"}, network::address{"192.168.17.1"}};
+        this->factory->ipv4 = {network::address{"172.31.32.1", 0}, network::address{"172.30.48.1", 0}, network::address{"192.168.17.1", 0}};
         constexpr ULONG required = 4 + (3 * ipv4_entry_size);
 
         ASSERT_EQ(STATUS_BUFFER_OVERFLOW, this->query(win_af_inet, 4 + ipv4_entry_size + ipv4_entry_size - 1));
@@ -168,7 +168,7 @@ namespace sogen::test
 
     TEST_F(AfdAddressListTest, RejectsAnOutputWithoutRoomForTheCountOrAMissingFamily)
     {
-        this->factory->ipv4 = {network::address{"192.168.178.66"}};
+        this->factory->ipv4 = {network::address{"192.168.178.66", 0}};
 
         EXPECT_EQ(STATUS_INVALID_PARAMETER, this->query(win_af_inet, sizeof(int32_t) - 1));
         EXPECT_EQ(0u, this->information());
@@ -179,7 +179,7 @@ namespace sogen::test
 
     TEST_F(AfdAddressListTest, OtherFamiliesHaveNoAddresses)
     {
-        this->factory->ipv4 = {network::address{"192.168.178.66"}};
+        this->factory->ipv4 = {network::address{"192.168.178.66", 0}};
         this->factory->ipv6 = {ipv6_address("2a02:8071:9187:6c40:53d6:e57f:566e:e8c7", 0)};
 
         for (const uint16_t family : std::to_array<uint16_t>({0, 1}))

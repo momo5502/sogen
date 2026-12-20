@@ -5,6 +5,7 @@
 #include "io_device.hpp"
 #include "memory_manager.hpp"
 #include "shared_sync_state.hpp"
+#include "object_wait_list.hpp"
 #include "filesystem/guest_file.hpp"
 
 #include <algorithm>
@@ -176,6 +177,40 @@ namespace sogen
         }
     };
 
+    struct dxgk_shared_object : ref_counted_object
+    {
+        void serialize_object(utils::buffer_serializer&) const override
+        {
+        }
+
+        void deserialize_object(utils::buffer_deserializer&) override
+        {
+        }
+    };
+
+    struct composition_binding
+    {
+        uint64_t window{};
+        object_reference present_limit_semaphore{};
+    };
+
+    struct composition_surface : ref_counted_object
+    {
+        composition_binding binding{};
+
+        void serialize_object(utils::buffer_serializer& buffer) const override
+        {
+            buffer.write(this->binding.window);
+            buffer.write(this->binding.present_limit_semaphore);
+        }
+
+        void deserialize_object(utils::buffer_deserializer& buffer) override
+        {
+            buffer.read(this->binding.window);
+            buffer.read(this->binding.present_limit_semaphore);
+        }
+    };
+
     struct event : ref_counted_object
     {
         EVENT_TYPE type{};
@@ -236,11 +271,15 @@ namespace sogen
             return this->shared->name();
         }
 
+        // A shared event keeps no waiters: another process can set it.
+        object_wait_list waiters{};
+
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
             buffer.write(this->is_signaled());
             buffer.write(this->type);
             buffer.write(this->name);
+            this->waiters.serialize(buffer);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -248,6 +287,7 @@ namespace sogen
             buffer.read(this->signaled_);
             buffer.read(this->type);
             buffer.read(this->name);
+            this->waiters.deserialize(buffer);
             this->shared.reset();
         }
 
@@ -468,12 +508,14 @@ namespace sogen
         hwnd owner_handle{};
         std::u16string name{};
         std::u16string class_name{};
+        std::u16string class_key{};
         int32_t width{};
         int32_t height{};
         int32_t x{};
         int32_t y{};
         uint32_t ex_style{};
         uint32_t style{};
+        bool restore_to_maximized{};
         uint32_t context_help_id{};
         RECT update_rect{};
         bool update_pending{};
@@ -602,12 +644,14 @@ namespace sogen
             buffer.write(this->owner_handle);
             buffer.write(this->name);
             buffer.write(this->class_name);
+            buffer.write(this->class_key);
             buffer.write(this->width);
             buffer.write(this->height);
             buffer.write(this->x);
             buffer.write(this->y);
             buffer.write(this->ex_style);
             buffer.write(this->style);
+            buffer.write(this->restore_to_maximized);
             buffer.write(this->context_help_id);
             buffer.write(this->update_rect);
             buffer.write(this->update_pending);
@@ -633,12 +677,14 @@ namespace sogen
             buffer.read(this->owner_handle);
             buffer.read(this->name);
             buffer.read(this->class_name);
+            buffer.read(this->class_key);
             buffer.read(this->width);
             buffer.read(this->height);
             buffer.read(this->x);
             buffer.read(this->y);
             buffer.read(this->ex_style);
             buffer.read(this->style);
+            buffer.read(this->restore_to_maximized);
             buffer.read(this->context_help_id);
             buffer.read(this->update_rect);
             buffer.read(this->update_pending);
@@ -1031,6 +1077,8 @@ namespace sogen
         std::u16string name{};
         // Set once a handle to the mutant is passed to another process.
         std::optional<shared_sync_state> shared{};
+        // A shared mutant keeps no waiters: another process can release it.
+        object_wait_list waiters{};
 
         // Thread IDs are only unique within a process, so ownership names both.
         static uint64_t make_owner(const uint32_t process_id, const uint32_t thread_id)
@@ -1211,6 +1259,7 @@ namespace sogen
             buffer.write(current.owner);
             buffer.write(current.abandoned);
             buffer.write(this->name);
+            this->waiters.serialize(buffer);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -1219,6 +1268,7 @@ namespace sogen
             buffer.read(this->local_.owner);
             buffer.read(this->local_.abandoned);
             buffer.read(this->name);
+            this->waiters.deserialize(buffer);
             this->shared.reset();
             this->local_.owner_host_process = 0;
         }
@@ -1309,6 +1359,11 @@ namespace sogen
         std::vector<directory_change_watch> change_watches{};
         std::optional<device_completion_association> completion_association{};
         ULONG completion_notification_flags{};
+
+        std::u16string volume_device_name() const
+        {
+            return windows_path{static_cast<char>('a' + this->drive_number - 1), {}}.volume_device_name();
+        }
 
         bool is_file() const
         {
@@ -1474,6 +1529,7 @@ namespace sogen
         std::u16string name{};
         uint32_t current_count{};
         uint32_t max_count{};
+        object_wait_list waiters{};
 
         bool try_lock()
         {
@@ -1505,6 +1561,7 @@ namespace sogen
             buffer.write(this->name);
             buffer.write(this->current_count);
             buffer.write(this->max_count);
+            this->waiters.serialize(buffer);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -1512,6 +1569,7 @@ namespace sogen
             buffer.read(this->name);
             buffer.read(this->current_count);
             buffer.read(this->max_count);
+            this->waiters.deserialize(buffer);
         }
     };
 
@@ -1527,6 +1585,8 @@ namespace sogen
         // reference here would cycle port -> packet -> factory -> port and keep all three alive after the last handle closes.
         object_reference worker_factory{};
         bool worker_factory_release{};
+        // The packet a shut down factory posts for its waiting workers; whoever removes it, it is posted again while workers wait.
+        bool worker_factory_shutdown{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -1536,6 +1596,7 @@ namespace sogen
             buffer.write(this->wait_packet_reference);
             buffer.write(this->worker_factory);
             buffer.write(this->worker_factory_release);
+            buffer.write(this->worker_factory_shutdown);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -1546,6 +1607,7 @@ namespace sogen
             buffer.read(this->wait_packet_reference);
             buffer.read(this->worker_factory);
             buffer.read(this->worker_factory_release);
+            buffer.read(this->worker_factory_shutdown);
         }
     };
 
@@ -1662,13 +1724,10 @@ namespace sogen
         uint64_t stack_commit{};
         bool shutdown{};
 
-        int64_t timeout{};
-        int64_t retry_timeout{};
         int64_t idle_timeout{};
         uint32_t binding_count{};
         uint32_t thread_minimum{};
         uint32_t thread_maximum{};
-        uint32_t paused{};
         uint32_t thread_base_priority{};
         uint32_t timeout_waiters{};
         uint32_t flags{};
@@ -1681,10 +1740,16 @@ namespace sogen
         bool release_pending{};
         std::vector<handle> worker_threads{};
         uint32_t pending_worker_count{};
+        uint32_t inactive_worker_count{};
+        uint32_t removed_worker_count{};
+        std::vector<handle> removed_workers{};
+        std::vector<handle> starting_workers{};
         // ExpTryEnterWorkerFactoryAwayMode: a factory with bindings and no worker waiting on its port is away, and while
         // the port has nothing queued it waits for the port's next packet to start a worker (the queue notification).
         bool away_mode{};
         bool away_notification{};
+        bool worker_created{};
+        bool shutdown_wake_posted{};
 
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
@@ -1696,13 +1761,10 @@ namespace sogen
             buffer.write(this->stack_reserve);
             buffer.write(this->stack_commit);
             buffer.write(this->shutdown);
-            buffer.write(this->timeout);
-            buffer.write(this->retry_timeout);
             buffer.write(this->idle_timeout);
             buffer.write(this->binding_count);
             buffer.write(this->thread_minimum);
             buffer.write(this->thread_maximum);
-            buffer.write(this->paused);
             buffer.write(this->thread_base_priority);
             buffer.write(this->timeout_waiters);
             buffer.write(this->flags);
@@ -1714,8 +1776,14 @@ namespace sogen
             buffer.write(this->release_pending);
             buffer.write_vector(this->worker_threads);
             buffer.write(this->pending_worker_count);
+            buffer.write(this->inactive_worker_count);
+            buffer.write(this->removed_worker_count);
+            buffer.write_vector(this->removed_workers);
+            buffer.write_vector(this->starting_workers);
             buffer.write(this->away_mode);
             buffer.write(this->away_notification);
+            buffer.write(this->worker_created);
+            buffer.write(this->shutdown_wake_posted);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -1728,13 +1796,10 @@ namespace sogen
             buffer.read(this->stack_reserve);
             buffer.read(this->stack_commit);
             buffer.read(this->shutdown);
-            buffer.read(this->timeout);
-            buffer.read(this->retry_timeout);
             buffer.read(this->idle_timeout);
             buffer.read(this->binding_count);
             buffer.read(this->thread_minimum);
             buffer.read(this->thread_maximum);
-            buffer.read(this->paused);
             buffer.read(this->thread_base_priority);
             buffer.read(this->timeout_waiters);
             buffer.read(this->flags);
@@ -1746,8 +1811,14 @@ namespace sogen
             buffer.read(this->release_pending);
             buffer.read_vector(this->worker_threads);
             buffer.read(this->pending_worker_count);
+            buffer.read(this->inactive_worker_count);
+            buffer.read(this->removed_worker_count);
+            buffer.read_vector(this->removed_workers);
+            buffer.read_vector(this->starting_workers);
             buffer.read(this->away_mode);
             buffer.read(this->away_notification);
+            buffer.read(this->worker_created);
+            buffer.read(this->shutdown_wake_posted);
         }
     };
 

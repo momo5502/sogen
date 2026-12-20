@@ -181,6 +181,8 @@ namespace sogen
         {
             throw std::runtime_error("Device factory returned no device");
         }
+
+        this->does_work = this->device->does_work();
     }
 
     io_device_container::io_device_container(std::u16string device, windows_emulator& win_emu, const io_device_creation_data& data)
@@ -225,8 +227,7 @@ namespace sogen
         {
             if (auto* e = win_emu.process.get_object_as<sogen::event>(request.event); e)
             {
-                e->set_signaled(true);
-                win_emu.wake_idle_vcpu();
+                win_emu.signal_event(*e);
             }
         }
 
@@ -369,6 +370,12 @@ namespace sogen
         return this->file_->device->cancel_io(win_emu, io_status_block, issuing_thread_id);
     }
 
+    void io_device_container::cleanup(windows_emulator& win_emu, const object_reference& self)
+    {
+        this->assert_validity();
+        this->file_->device->cleanup(win_emu, self);
+    }
+
     bool io_device_container::has_pending_io(const uint32_t issuing_thread_id) const
     {
         this->assert_validity();
@@ -408,10 +415,10 @@ namespace sogen
         release_completion_association(process, this->file_->completion_association);
     }
 
-    void io_device_container::work(windows_emulator& win_emu)
+    void io_device_container::prepare_for_state_restore(windows_emulator& win_emu)
     {
         this->assert_validity();
-        this->file_->device->work(win_emu);
+        this->file_->device->prepare_for_state_restore(win_emu);
     }
 
     void io_device_container::restore_after_state_restore(windows_emulator& win_emu)

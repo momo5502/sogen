@@ -45,6 +45,7 @@ namespace sogen
                 thread.suspended -= resumed;
                 if (resumed != 0 && thread.suspended == 0)
                 {
+                    thread.resume_object_wait(c.win_emu);
                     c.win_emu.wake_idle_vcpu();
                 }
                 return;
@@ -77,6 +78,16 @@ namespace sogen
             if (object && handle_store->attributes_of(h).protect_from_close)
             {
                 return STATUS_HANDLE_NOT_CLOSABLE;
+            }
+
+            if (value.type == handle_types::composition_surface)
+            {
+                auto* surface = c.proc.composition_surfaces.get(h);
+                if (surface && surface->ref_count == 1)
+                {
+                    c.proc.release_object(surface->binding.present_limit_semaphore);
+                    surface->binding = {};
+                }
             }
 
             if (value.type == handle_types::thread_state_change)
@@ -118,14 +129,16 @@ namespace sogen
             if (value.type == handle_types::device)
             {
                 auto* device = c.proc.devices.get(h);
-                if (device && device->ref_count == 1)
+                if (device && device->ref_count == 1 && device->is_last_file_reference())
                 {
-                    const auto* pipe = device->is_last_file_reference() ? device->get_internal_device<named_pipe>() : nullptr;
-                    if (pipe)
+                    device->cleanup(c.win_emu, c.proc.reference_of(h));
+                    if (const auto* pipe = device->get_internal_device<named_pipe>())
                     {
-                        device->cancel_io(c.win_emu, 0);
                         pipe->complete_waits_if_last_server_end(c.win_emu);
                     }
+                }
+                if (device && device->ref_count == 1)
+                {
                     device->release_references(c.proc);
                 }
             }
@@ -1383,7 +1396,8 @@ namespace sogen
 
             auto& t = c.thread();
             t.await_objects = {c.proc.reference_of(resolved_handle)};
-            t.await_any = false;
+            // KeWaitForSingleObject waits with WaitAny, so KeSetEvent ends the wait right away.
+            t.await_any = true;
 
             if (timeout.value() && !t.await_time.has_value())
             {

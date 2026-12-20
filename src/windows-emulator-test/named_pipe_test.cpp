@@ -32,6 +32,9 @@ namespace sogen::syscalls
                                emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, ULONG share_access,
                                ULONG open_options);
+    NTSTATUS handle_NtQueryInformationFile(const syscall_context& c, handle file_handle,
+                                           emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
+                                           uint64_t file_information, uint32_t length, uint32_t info_class);
 }
 
 namespace sogen::test
@@ -330,6 +333,69 @@ namespace sogen::test
         EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
     }
 
+    TEST_F(NamedPipeTest, SchedulerPassCompletesPendingListen)
+    {
+        auto& server = this->pipe(this->reader);
+        server.unopened_peer = this->pipe(this->writer).endpoint;
+        auto context = this->request(this->reader, 0);
+        context.io_control_code = FSCTL_PIPE_LISTEN;
+        ASSERT_EQ(STATUS_PENDING, server.io_control(*this->emu, context));
+        auto client = std::move(server.unopened_peer);
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
+    }
+
+    TEST_F(NamedPipeTest, SchedulerPassCompletesPendingListenAfterRestore)
+    {
+        this->pipe(this->reader).unopened_peer = this->pipe(this->writer).endpoint;
+        auto context = this->request(this->reader, 0);
+        context.io_control_code = FSCTL_PIPE_LISTEN;
+        ASSERT_EQ(STATUS_PENDING, this->pipe(this->reader).io_control(*this->emu, context));
+        utils::buffer_serializer snapshot;
+        this->emu->process.devices.get(this->reader)->serialize(snapshot);
+        utils::buffer_deserializer input{snapshot};
+        input.register_factory<guest_machine_wrapper>([&] { return guest_machine_wrapper{this->emu->emu()}; });
+        input.register_factory<windows_emulator_wrapper>([&] { return windows_emulator_wrapper{*this->emu}; });
+        this->emu->process.devices.get(this->reader)->deserialize(input);
+        auto client = std::move(this->pipe(this->reader).unopened_peer);
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
+    }
+
+    TEST_F(NamedPipeTest, SchedulerPassCompletesPendingListenOfAPipeOpenedAfterAPass)
+    {
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        auto endpoints = utils::host_pipe::create_pair(false, 4096);
+        const auto server_handle = this->store_pipe(std::move(endpoints.first), FILE_READ_DATA);
+        auto& server = this->pipe(server_handle);
+        server.unopened_peer = std::move(endpoints.second);
+        auto context = this->request(server_handle, 0);
+        context.io_control_code = FSCTL_PIPE_LISTEN;
+        ASSERT_EQ(STATUS_PENDING, server.io_control(*this->emu, context));
+        auto client = std::move(server.unopened_peer);
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
+    }
+
+    TEST_F(NamedPipeTest, SchedulerPassCompletesPendingListenOfAPipeOpenedBeforeAnotherIsClosed)
+    {
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        const auto devices = this->emu->process.devices.size();
+        // Stored before the other pipe closes, so that it can't take the closed one's place at the same address.
+        auto endpoints = utils::host_pipe::create_pair(false, 4096);
+        const auto server_handle = this->store_pipe(std::move(endpoints.first), FILE_READ_DATA);
+        EXPECT_EQ(STATUS_SUCCESS, this->close(this->writer));
+        ASSERT_EQ(devices, this->emu->process.devices.size());
+        auto& server = this->pipe(server_handle);
+        server.unopened_peer = std::move(endpoints.second);
+        auto context = this->request(server_handle, 0);
+        context.io_control_code = FSCTL_PIPE_LISTEN;
+        ASSERT_EQ(STATUS_PENDING, server.io_control(*this->emu, context));
+        auto client = std::move(server.unopened_peer);
+        EXPECT_TRUE(this->emu->perform_thread_switch(this->emu->vcpu(0)));
+        EXPECT_EQ(STATUS_SUCCESS, context.io_status_block.read().Status);
+    }
+
     TEST_F(NamedPipeTest, PendingReadCompletesWithEventAndCompletionPort)
     {
         const auto completion = this->emu->process.io_completions.store(io_completion{});
@@ -536,6 +602,30 @@ namespace sogen::test
             EXPECT_EQ(this->pipe(output.read()).name, u"\\Device\\NamedPipe\\");
             EXPECT_FALSE(this->pipe(output.read()).endpoint);
             EXPECT_EQ(this->close(output.read()), STATUS_SUCCESS);
+        }
+    }
+
+    TEST_F(NamedPipeTest, FileNameInformationReturnsTheNameRelativeToNpfs)
+    {
+        this->pipe(this->reader).name = u"\\Device\\NamedPipe\\msys-1234-pty0-from-master";
+        constexpr std::u16string_view expected = u"\\msys-1234-pty0-from-master";
+        constexpr auto name_offset = offsetof(FILE_NAME_INFORMATION, FileName);
+        const syscall_context syscall{
+            .win_emu = *this->emu, .emu = this->emu->vcpu(0).cpu, .vcpu = this->emu->vcpu(0), .proc = this->emu->process};
+        const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> iosb{this->emu->memory, this->storage};
+        const auto output = this->storage + 0x100;
+
+        for (const size_t chars_to_copy : {size_t{8}, expected.size()})
+        {
+            const auto length = static_cast<ULONG>(name_offset + chars_to_copy * sizeof(char16_t));
+            const auto status = chars_to_copy == expected.size() ? STATUS_SUCCESS : STATUS_BUFFER_OVERFLOW;
+            ASSERT_EQ(status, syscalls::handle_NtQueryInformationFile(syscall, this->reader, iosb, output, length, FileNameInformation));
+            EXPECT_EQ(status, iosb.read().Status);
+            EXPECT_EQ(length, iosb.read().Information);
+            EXPECT_EQ(expected.size() * sizeof(char16_t), this->emu->memory.read_memory<ULONG>(output));
+            std::array<char16_t, expected.size()> name{};
+            this->emu->memory.read_memory(output + name_offset, name.data(), length - name_offset);
+            EXPECT_EQ(expected.substr(0, chars_to_copy), std::u16string_view(name.data(), chars_to_copy));
         }
     }
 

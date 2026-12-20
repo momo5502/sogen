@@ -36,7 +36,7 @@ namespace sogen
 
             if (old_count == 1)
             {
-                c.win_emu.wake_idle_vcpu();
+                c.win_emu.hand_over_mutant(*mutant);
             }
 
             return STATUS_SUCCESS;

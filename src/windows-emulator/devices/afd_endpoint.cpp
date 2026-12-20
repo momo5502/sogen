@@ -395,6 +395,7 @@ namespace sogen
             // The polled sockets by identity, captured when the poll is queued: closing or reusing a handle value must not
             // redirect the poll. Not retained, so a socket reports local close once its last handle closes and it is gone.
             std::vector<object_reference> polled_sockets{};
+            bool issued_on_closed_socket{};
 
             pending_poll(memory_interface& emu)
                 : context(emu)
@@ -414,6 +415,13 @@ namespace sogen
             {
             }
 
+            // IopQueueIrpForServiceTail links a request on the file object, which closing its last handle cancels, only with an
+            // APC context and no event or APC routine on a file with a completion port; any other is linked on the thread.
+            bool queued_on_file() const
+            {
+                return this->retained_completion_port && this->context.apc_context && !this->retained_event && !this->context.apc_routine;
+            }
+
             void serialize(utils::buffer_serializer& buffer) const
             {
                 this->context.serialize(buffer);
@@ -422,6 +430,7 @@ namespace sogen
                 buffer.write(this->retained_event);
                 buffer.write(this->retained_completion_port);
                 buffer.write_vector(this->polled_sockets);
+                buffer.write(this->issued_on_closed_socket);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
@@ -432,6 +441,7 @@ namespace sogen
                 buffer.read(this->retained_event);
                 buffer.read(this->retained_completion_port);
                 buffer.read_vector(this->polled_sockets);
+                buffer.read(this->issued_on_closed_socket);
             }
         };
 
@@ -489,6 +499,7 @@ namespace sogen
             std::optional<afd_creation_data> creation_data{};
             std::optional<bool> require_poll_{};
             std::optional<io_device_context> delayed_ioctl_{};
+            std::optional<std::vector<EMU_WSABUF<Traits>>> pended_receive_buffers_{};
             object_reference retained_event_{};
             object_reference retained_completion_port_{};
             std::optional<std::chrono::steady_clock::time_point> timeout_{};
@@ -566,7 +577,7 @@ namespace sogen
 
                 for (auto it = this->pending_polls_.begin(); it != this->pending_polls_.end();)
                 {
-                    if ((io_status_block && it->context.io_status_block.value() != io_status_block) ||
+                    if (it->issued_on_closed_socket || (io_status_block && it->context.io_status_block.value() != io_status_block) ||
                         (issuing_thread_id && it->context.issuing_thread_id != *issuing_thread_id))
                     {
                         ++it;
@@ -591,6 +602,79 @@ namespace sogen
                 return true;
             }
 
+            // Like AfdCleanupCore: every poll watching this socket, whichever socket it was issued on, completes with
+            // AFD_POLL_LOCAL_CLOSE (AfdIndicatePollEvent) before the requests still pending on this one are cancelled. Polls
+            // that Windows keeps on the thread, not on the file, outlive the close.
+            void cleanup(windows_emulator& win_emu, const object_reference& self) override
+            {
+                for (auto& [index, device] : win_emu.process.devices)
+                {
+                    if (auto* endpoint = device.template get_internal_device<afd_endpoint>())
+                    {
+                        endpoint->complete_polls_watching(win_emu, self);
+                    }
+                }
+
+                this->hand_thread_polls_to_watched_socket(win_emu);
+                this->cancel_io(win_emu, 0);
+            }
+
+            void hand_thread_polls_to_watched_socket(windows_emulator& win_emu)
+            {
+                for (auto it = this->pending_polls_.begin(); it != this->pending_polls_.end();)
+                {
+                    afd_endpoint* watched = nullptr;
+                    if (!it->queued_on_file())
+                    {
+                        for (const auto& socket : it->polled_sockets)
+                        {
+                            const auto* device = win_emu.process.get_object_as<io_device_container>(socket);
+                            auto* endpoint = device ? device->template get_internal_device<afd_endpoint>() : nullptr;
+                            if (endpoint && endpoint != this && endpoint->s_)
+                            {
+                                watched = endpoint;
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!watched)
+                    {
+                        ++it;
+                        continue;
+                    }
+
+                    it->issued_on_closed_socket = true;
+                    watched->pending_polls_.push_back(std::move(*it));
+                    it = this->pending_polls_.erase(it);
+                }
+            }
+
+            void complete_polls_watching(windows_emulator& win_emu, const object_reference& closed)
+            {
+                const auto is_closed = [&](const object_reference& socket) {
+                    return socket.type == closed.type && socket.index == closed.index;
+                };
+
+                for (auto it = this->pending_polls_.begin(); it != this->pending_polls_.end();)
+                {
+                    if (std::ranges::none_of(it->polled_sockets, is_closed))
+                    {
+                        ++it;
+                        continue;
+                    }
+
+                    write_poll_result(win_emu, it->context, it->polled_sockets.size(), [&](const size_t index) -> ULONG {
+                        return is_closed(it->polled_sockets[index]) ? AFD_POLL_LOCAL_CLOSE : 0;
+                    });
+
+                    this->complete_io(win_emu, it->context, STATUS_SUCCESS);
+                    io_completion_wait::release_reference(win_emu.process, it->retained_event);
+                    io_completion_wait::release_reference(win_emu.process, it->retained_completion_port);
+                    it = this->pending_polls_.erase(it);
+                }
+            }
+
             void release_references(process_context& process) override
             {
                 io_completion_wait::release_reference(process, this->retained_event_);
@@ -608,8 +692,7 @@ namespace sogen
                 write_io_status(context, status);
                 if (auto* event = win_emu.process.get_object_as<sogen::event>(context.event))
                 {
-                    event->set_signaled(true);
-                    win_emu.wake_idle_vcpu();
+                    win_emu.signal_event(*event);
                 }
                 io_device::queue_io_completion(win_emu, context);
             }
@@ -678,6 +761,7 @@ namespace sogen
                 this->timeout_ = {};
                 this->require_poll_ = {};
                 this->delayed_ioctl_ = {};
+                this->pended_receive_buffers_ = {};
                 this->connect_data_sent_ = {};
             }
 
@@ -790,6 +874,11 @@ namespace sogen
                 }
             }
 
+            bool does_work() const override
+            {
+                return true;
+            }
+
             void work(windows_emulator& win_emu) override
             {
                 this->work_pending_polls(win_emu);
@@ -831,8 +920,7 @@ namespace sogen
 
                         if (auto* event = win_emu.process.get_object_as<sogen::event>(this->event_select_event_))
                         {
-                            event->set_signaled(true);
-                            win_emu.wake_idle_vcpu();
+                            win_emu.signal_event(*event);
                         }
                     }
                 }
@@ -878,6 +966,7 @@ namespace sogen
 
                 buffer.read_optional(this->require_poll_);
                 buffer.read_optional(this->delayed_ioctl_);
+                buffer.read_optional(this->pended_receive_buffers_);
                 buffer.read(this->retained_completion_port_);
                 buffer.read_optional(this->timeout_);
                 buffer.read(this->non_blocking_);
@@ -910,6 +999,7 @@ namespace sogen
                 buffer.write_optional(this->creation_data);
                 buffer.write_optional(this->require_poll_);
                 buffer.write_optional(this->delayed_ioctl_);
+                buffer.write_optional(this->pended_receive_buffers_);
                 buffer.write(this->retained_completion_port_);
                 buffer.write_optional(this->timeout_);
                 buffer.write(this->non_blocking_);
@@ -1551,36 +1641,43 @@ namespace sogen
 
                 auto& emu = win_emu.emu();
 
-                if (c.input_buffer_length < sizeof(AFD_RECV_INFO<Traits>))
-                {
-                    return STATUS_BUFFER_TOO_SMALL;
-                }
-
-                const auto receive_info = emu.read_memory<AFD_RECV_INFO<Traits>>(c.input_buffer);
-
-                if (!receive_info.BufferArray || receive_info.BufferCount == 0)
-                {
-                    return STATUS_INVALID_PARAMETER;
-                }
-
-                if (receive_info.BufferCount > max_stream_buffer_count)
-                {
-                    return STATUS_INVALID_PARAMETER;
-                }
-
+                // AFD captures the buffer descriptors when the request arrives; the caller's descriptor array (often on its
+                // stack) is gone by the time a pended receive completes. The captured ones belong to the pended receive only.
                 std::vector<EMU_WSABUF<Traits>> buffers{};
-                buffers.reserve(receive_info.BufferCount);
-
-                size_t transfer_size = 0;
-                for (ULONG i = 0; i < receive_info.BufferCount; ++i)
+                if (this->executing_delayed_ioctl_ && this->pended_receive_buffers_)
                 {
-                    const auto wsabuf = emu.read_memory<EMU_WSABUF<Traits>>(receive_info.BufferArray + (i * sizeof(EMU_WSABUF<Traits>)));
-                    if (!wsabuf.buf && wsabuf.len != 0)
+                    buffers = std::move(*this->pended_receive_buffers_);
+                    this->pended_receive_buffers_.reset();
+                }
+                else
+                {
+                    if (c.input_buffer_length < sizeof(AFD_RECV_INFO<Traits>))
+                    {
+                        return STATUS_BUFFER_TOO_SMALL;
+                    }
+
+                    const auto receive_info = emu.read_memory<AFD_RECV_INFO<Traits>>(c.input_buffer);
+                    if (!receive_info.BufferArray || receive_info.BufferCount == 0 || receive_info.BufferCount > max_stream_buffer_count)
                     {
                         return STATUS_INVALID_PARAMETER;
                     }
 
-                    buffers.push_back(wsabuf);
+                    buffers.reserve(receive_info.BufferCount);
+                    for (ULONG i = 0; i < receive_info.BufferCount; ++i)
+                    {
+                        const auto wsabuf =
+                            emu.read_memory<EMU_WSABUF<Traits>>(receive_info.BufferArray + (i * sizeof(EMU_WSABUF<Traits>)));
+                        if (!wsabuf.buf && wsabuf.len != 0)
+                        {
+                            return STATUS_INVALID_PARAMETER;
+                        }
+                        buffers.push_back(wsabuf);
+                    }
+                }
+
+                size_t transfer_size = 0;
+                for (const auto& wsabuf : buffers)
+                {
                     transfer_size += std::min<size_t>(wsabuf.len, max_stream_transfer_bytes - transfer_size);
                     if (transfer_size == max_stream_transfer_bytes)
                     {
@@ -1603,7 +1700,12 @@ namespace sogen
                     const auto error = this->s_->get_last_error();
                     if (error == SERR(EWOULDBLOCK))
                     {
-                        return this->pend_or_would_block(win_emu, c, true);
+                        const auto status = this->pend_or_would_block(win_emu, c, true);
+                        if (status == STATUS_PENDING)
+                        {
+                            this->pended_receive_buffers_ = std::move(buffers);
+                        }
+                        return status;
                     }
 
                     if (error == SERR(ECONNRESET))
@@ -1787,7 +1889,7 @@ namespace sogen
                 {
                     if (!endpoints[index])
                     {
-                        afd_events[index] = handles[index].PollEvents & AFD_POLL_LOCAL_CLOSE;
+                        afd_events[index] = AFD_POLL_LOCAL_CLOSE;
                     }
                 }
 
@@ -1818,29 +1920,35 @@ namespace sogen
                     return STATUS_PENDING;
                 }
 
+                write_poll_result(win_emu, c, afd_events.size(), [&](const size_t index) { return afd_events[index]; });
+                return STATUS_SUCCESS;
+            }
+
+            static void write_poll_result(windows_emulator& win_emu, const io_device_context& c, const size_t entry_count,
+                                          const auto& events_at)
+            {
                 constexpr auto info_size = offsetof(AFD_POLL_INFO<Traits>, Handles);
                 const emulator_object<AFD_POLL_HANDLE_INFO<Traits>> handle_info_obj{win_emu.emu(), c.input_buffer + info_size};
 
                 size_t current_index = 0;
 
-                for (size_t source_index = 0; source_index < afd_events.size(); ++source_index)
+                for (size_t source_index = 0; source_index < entry_count; ++source_index)
                 {
-                    if (afd_events[source_index] == 0)
+                    const ULONG events = events_at(source_index);
+                    if (events == 0)
                     {
                         continue;
                     }
 
                     auto entry = handle_info_obj.read(source_index);
-                    entry.PollEvents = afd_events[source_index];
+                    entry.PollEvents = events;
                     entry.Status = STATUS_SUCCESS;
 
                     handle_info_obj.write(entry, current_index++);
                 }
 
                 const emulator_object<AFD_POLL_INFO<Traits>> info_obj{win_emu.emu(), c.input_buffer};
-                info_obj.access([&](AFD_POLL_INFO<Traits>& info) {
-                    info.NumberOfHandles = static_cast<ULONG>(current_index); //
-                });
+                info_obj.access([&](AFD_POLL_INFO<Traits>& info) { info.NumberOfHandles = static_cast<ULONG>(current_index); });
 
                 if (c.io_status_block)
                 {
@@ -1848,8 +1956,6 @@ namespace sogen
                     block.Information = info_size + (sizeof(AFD_POLL_HANDLE_INFO<Traits>) * current_index);
                     c.io_status_block.write(block);
                 }
-
-                return STATUS_SUCCESS;
             }
 
             NTSTATUS ioctl_poll(windows_emulator& win_emu, const io_device_context& c)

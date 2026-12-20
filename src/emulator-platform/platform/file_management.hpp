@@ -69,6 +69,7 @@
 #define FILE_NON_DIRECTORY_FILE        0x00000040
 #define FILE_CREATE_TREE_CONNECTION    0x00000080
 #define FILE_DELETE_ON_CLOSE           0x00001000
+#define FILE_OPEN_BY_FILE_ID           0x00002000
 
 #define FILE_USE_FILE_POINTER_POSITION 0xfffffffe
 #define FILE_WRITE_TO_END_OF_FILE      0xffffffff
@@ -91,6 +92,7 @@
 namespace sogen
 {
 
+#define FILE_ATTRIBUTE_ARCHIVE                     0x00000020
 #define FILE_ATTRIBUTE_NORMAL                      0x00000080
 #define FILE_ATTRIBUTE_DIRECTORY                   0x00000010
 
@@ -167,6 +169,20 @@ namespace sogen
     } FSINFOCLASS, *PFSINFOCLASS;
 
     using FS_INFORMATION_CLASS = enum _FSINFOCLASS;
+
+    typedef enum _STORAGE_RESERVE_ID
+    {
+        StorageReserveIdNone = 0,
+        StorageReserveIdHard,
+        StorageReserveIdSoft,
+        StorageReserveIdUpdateScratch,
+        StorageReserveIdMax
+    } STORAGE_RESERVE_ID, *PSTORAGE_RESERVE_ID;
+
+    typedef struct _FILE_STORAGE_RESERVE_ID_INFORMATION
+    {
+        STORAGE_RESERVE_ID StorageReserveId;
+    } FILE_STORAGE_RESERVE_ID_INFORMATION, *PFILE_STORAGE_RESERVE_ID_INFORMATION;
 
     typedef enum _FILE_INFORMATION_CLASS
     {
@@ -311,6 +327,37 @@ namespace sogen
         WorkerFactoryThreadCpuSets,
         MaxWorkerFactoryInfoClass
     };
+
+    template <typename Traits>
+    struct WORKER_FACTORY_BASIC_INFORMATION
+    {
+        LARGE_INTEGER Timeout;
+        LARGE_INTEGER RetryTimeout;
+        LARGE_INTEGER IdleTimeout;
+        BOOLEAN Paused;
+        BOOLEAN TimerSet;
+        BOOLEAN QueuedToExWorker;
+        BOOLEAN MayCreate;
+        BOOLEAN CreateInProgress;
+        BOOLEAN InsertedIntoQueue;
+        BOOLEAN Shutdown;
+        ULONG BindingCount;
+        ULONG ThreadMinimum;
+        ULONG ThreadMaximum;
+        ULONG PendingWorkerCount;
+        ULONG WaitingWorkerCount;
+        ULONG TotalWorkerCount;
+        ULONG ReleaseCount;
+        LONGLONG InfiniteWaitGoal;
+        Traits::PVOID StartRoutine;
+        Traits::PVOID StartParameter;
+        Traits::HANDLE ProcessId;
+        Traits::SIZE_T StackReserve;
+        Traits::SIZE_T StackCommit;
+        NTSTATUS LastThreadCreationStatus;
+    };
+
+    static_assert(sizeof(WORKER_FACTORY_BASIC_INFORMATION<EmulatorTraits<Emu64>>) == 120);
 
     constexpr auto WORKER_FACTORY_FLAG_LOADER_POOL = 0x1; // real name is unknown
 

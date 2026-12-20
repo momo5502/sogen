@@ -67,7 +67,7 @@ namespace sogen
         subprocess_process_manager(subprocess_process_manager&&) = delete;
         subprocess_process_manager& operator=(subprocess_process_manager&&) = delete;
 
-        void initialize_current_process(process_identity identity, uint32_t initial_thread_id = 8) override;
+        void initialize_current_process(const process_identity& identity, uint32_t initial_thread_id = 8) override;
         process_session_endpoint session_endpoint() const;
         std::optional<guest_id_result> allocate_thread_id(uint32_t requested_id = {}) override;
         void notify_current_process_exit(uint64_t exit_code) override;

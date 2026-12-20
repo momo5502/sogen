@@ -18,12 +18,14 @@
 #include "analysis_reporter.hpp"
 #include "jsonl_reporter.hpp"
 #include "stdout_file_reporter.hpp"
+#include <windows-symbols/symbol_loader.hpp>
 #include "tenet_tracer.hpp"
 #include <subprocess_process_manager.hpp>
 
 #include <utils/finally.hpp>
 #include <utils/interupt_handler.hpp>
 #include <utils/executable_path.hpp>
+#include <utils/string.hpp>
 
 #if defined(OS_EMSCRIPTEN) && !defined(SOGEN_EMSCRIPTEN_SUPPORT_NODEJS)
 #include <event_handler.hpp>
@@ -37,6 +39,8 @@ namespace sogen
 {
     namespace
     {
+        using namespace symbols; // NOLINT(google-build-using-namespace)
+
         std::filesystem::path get_current_binary_dir()
         {
             return utils::get_current_executable_path().parent_path();
@@ -47,7 +51,7 @@ namespace sogen
             static const std::map<std::string, backend_type> backends{
                 {"unicorn", backend_type::unicorn}, {"icicle", backend_type::icicle}, {"whp", backend_type::whp},
                 {"kvm", backend_type::kvm},         {"fex", backend_type::fex},       {"hvf", backend_type::hvf},
-                {"seccomp", backend_type::seccomp},
+                {"seccomp", backend_type::seccomp}, {"umi", backend_type::umi},
             };
             return backends;
         }
@@ -98,6 +102,8 @@ namespace sogen
             std::string whp_execution_hook_mode{"auto"};
             std::optional<backend_type> backend{};
             network::network_mode network{network::network_mode::offline};
+            bool steam_app_tickets{false};
+            bool enable_children{false};
             std::optional<bool> instruction_precision{};
             bool native_timing{false};
             bool keep_guest_time{false};
@@ -115,13 +121,63 @@ namespace sogen
             filesystem_mode root_mode{default_root_mode};
             std::vector<mount_spec> mounts{};
             utils::unordered_insensitive_u16string_map<std::u16string> environment{};
+            symbol_options symbols{};
         };
 
 #ifndef OS_EMSCRIPTEN
-        std::vector<std::string> create_managed_process_arguments(const analysis_options& options, const uint16_t port,
-                                                                  const std::string& token, const uint64_t child_id)
+        // Only options the sandbox defines: it stops parsing at the first one it does not know and drops the rest.
+        std::vector<std::string> create_sandbox_arguments(const analysis_options& options, const uint16_t port, const std::string& token)
         {
             std::vector<std::string> arguments{"--managed-process-port", std::to_string(port), "--managed-process-token", token};
+            arguments.emplace_back("--network");
+            arguments.emplace_back(network::to_string(options.network));
+            if (options.steam_app_tickets)
+            {
+                arguments.emplace_back("--steam-app-tickets");
+            }
+            if (options.spoof_gpu_features)
+            {
+                arguments.emplace_back("--spoof-gpu-features");
+            }
+            if (options.elevated)
+            {
+                arguments.emplace_back("--elevated");
+            }
+            if (options.enable_children)
+            {
+                arguments.emplace_back("--enable-children");
+            }
+
+            const auto add_path = [&](const std::string_view option, const std::filesystem::path& path) {
+                if (!path.empty())
+                {
+                    arguments.emplace_back(option);
+                    arguments.push_back(path.string());
+                }
+            };
+            add_path("--emulation", options.emulation_root);
+            add_path("--registry", options.registry_path);
+            add_path("--snapshot-dir", options.snapshot_directory);
+            for (const auto& registry_file : options.registry_files)
+            {
+                arguments.emplace_back("--reg-file");
+                arguments.push_back(registry_file.string());
+            }
+            arguments.emplace_back("--root-mode");
+            arguments.emplace_back(to_string(options.root_mode));
+            for (const auto& mount : options.mounts)
+            {
+                arguments.emplace_back("--mount");
+                arguments.push_back(render_mount_spec(mount));
+            }
+
+            return arguments;
+        }
+
+        std::vector<std::string> create_analyzer_arguments(const analysis_options& options, const uint16_t port, const std::string& token,
+                                                           const uint64_t child_id)
+        {
+            auto arguments = create_sandbox_arguments(options, port, token);
             if (options.trace_children)
             {
                 arguments.insert(arguments.end(), {"--trace-children", "--backend", "whp"});
@@ -134,6 +190,7 @@ namespace sogen
                 add_flag("--very-concise", options.skip_generic_activity);
                 add_flag("--concise", options.concise_logging);
                 add_flag("--verbose", options.verbose_logging);
+                add_flag("--watch-rdtsc", options.watch_rdtsc);
                 const auto add_output = [&](const std::string_view option, std::filesystem::path path) {
                     if (!path.empty())
                     {
@@ -164,16 +221,6 @@ namespace sogen
                     arguments.push_back(name->first);
                 }
             }
-            arguments.emplace_back("--network");
-            arguments.emplace_back(network::to_string(options.network));
-            if (options.spoof_gpu_features)
-            {
-                arguments.emplace_back("--spoof-gpu-features");
-            }
-            if (options.elevated)
-            {
-                arguments.emplace_back("--elevated");
-            }
             if (options.reproducible)
             {
                 arguments.emplace_back("--reproducible");
@@ -185,29 +232,6 @@ namespace sogen
             if (options.native_timing)
             {
                 arguments.emplace_back("--native-timing");
-            }
-
-            const auto add_path = [&](const std::string_view option, const std::filesystem::path& path) {
-                if (!path.empty())
-                {
-                    arguments.emplace_back(option);
-                    arguments.push_back(path.string());
-                }
-            };
-            add_path("--emulation", options.emulation_root);
-            add_path("--registry", options.registry_path);
-            add_path("--snapshot-dir", options.snapshot_directory);
-            for (const auto& registry_file : options.registry_files)
-            {
-                arguments.emplace_back("--reg-file");
-                arguments.push_back(registry_file.string());
-            }
-            arguments.emplace_back("--root-mode");
-            arguments.emplace_back(to_string(options.root_mode));
-            for (const auto& mount : options.mounts)
-            {
-                arguments.emplace_back("--mount");
-                arguments.push_back(render_mount_spec(mount));
             }
 
             return arguments;
@@ -371,16 +395,17 @@ namespace sogen
             auto& win_emu = state->win_emu_;
             return state->win_emu_.emu().hook_memory_write(
                 process_params.value() + offsetof(RTL_USER_PROCESS_PARAMETERS64, Environment), 0x8,
-                [&win_emu, install = std::move(install_env_access_hook)](cpu_interface&, const uint64_t address, const void*, size_t) {
-                    const auto new_process_params = get_process_params(win_emu);
+                win_emu.dispatch_memory_access(
+                    [&win_emu, install = std::move(install_env_access_hook)](cpu_interface&, const uint64_t address, const void*, size_t) {
+                        const auto new_process_params = get_process_params(win_emu);
 
-                    const auto target_address = new_process_params.value() + offsetof(RTL_USER_PROCESS_PARAMETERS64, Environment);
+                        const auto target_address = new_process_params.value() + offsetof(RTL_USER_PROCESS_PARAMETERS64, Environment);
 
-                    if (address == target_address)
-                    {
-                        install();
-                    }
-                });
+                        if (address == target_address)
+                        {
+                            install();
+                        }
+                    }));
         }
 
         void watch_system_objects(analysis_context& c, const std::set<std::string, std::less<>>& modules, const bool verbose,
@@ -418,20 +443,21 @@ namespace sogen
 
             win_emu.emu().hook_memory_write(
                 win_emu.process.peb64.value() + offsetof(PEB64, ProcessParameters), 0x8,
-                [state, emit_object_access, update_env = std::move(update_env_hook)](cpu_interface&, const uint64_t, const void*, size_t) {
+                win_emu.dispatch_memory_access([state, emit_object_access, update_env = std::move(update_env_hook)](
+                                                   cpu_interface&, const uint64_t, const void*, size_t) {
                     const auto new_ptr = state->win_emu_.process.peb64.read().ProcessParameters;
                     state->params_hook_ = watch_object<RTL_USER_PROCESS_PARAMETERS64>(
                         state->win_emu_, state->modules_, new_ptr, state->verbose_, emit_object_access, state->params_state_);
                     update_env();
-                });
+                }));
 
-            win_emu.emu().hook_memory_write(win_emu.process.peb64.value() + offsetof(PEB64, Ldr), 0x8,
-                                            [state, emit_object_access](cpu_interface&, const uint64_t, const void*, size_t) {
-                                                const auto new_ptr = state->win_emu_.process.peb64.read().Ldr;
-                                                state->ldr_hook_ =
-                                                    watch_object<PEB_LDR_DATA64>(state->win_emu_, state->modules_, new_ptr, state->verbose_,
-                                                                                 emit_object_access, state->ldr_state_);
-                                            });
+            win_emu.emu().hook_memory_write(
+                win_emu.process.peb64.value() + offsetof(PEB64, Ldr), 0x8,
+                win_emu.dispatch_memory_access([state, emit_object_access](cpu_interface&, const uint64_t, const void*, size_t) {
+                    const auto new_ptr = state->win_emu_.process.peb64.read().Ldr;
+                    state->ldr_hook_ = watch_object<PEB_LDR_DATA64>(state->win_emu_, state->modules_, new_ptr, state->verbose_,
+                                                                    emit_object_access, state->ldr_state_);
+                }));
         }
 
         bool read_yes_no_answer()
@@ -688,8 +714,10 @@ namespace sogen
                                                                     : get_x86_64_emulator_backend_from_environment();
         }
 
-        // Under a hypervisor, precision turns every guest instruction into a VM exit, so it has to be asked for there.
-        // Reproducible runs keep it: their clock advances with the executed instruction count. Without --backend the
+        // Under HVF, precision turns every guest instruction into a VM exit, so it defaults off there. Umi also
+        // leaves translated code before every instruction, but the analyzer keeps precision for instruction-level
+        // callbacks. Multi-vCPU runs default it off because precision requires one vCPU. Reproducible runs keep it on
+        // every backend because their clock advances with the executed instruction count. Without --backend the
         // backend comes from the environment, and which environment answers depends on the guest machine, so a run
         // whose machine is not known yet keeps precision.
         bool uses_instruction_precision(const analysis_options& options, const std::optional<PEMachineType> machine)
@@ -704,6 +732,11 @@ namespace sogen
                 return true;
             }
 
+            if (options.vcpu_count > 1)
+            {
+                return false;
+            }
+
             const auto backend = options.backend ? *options.backend : backend_from_environment_for(*machine);
 
             return backend != backend_type::hvf;
@@ -711,7 +744,7 @@ namespace sogen
 
 #ifdef __APPLE__
         // KUSER_SHARED_DATA lies inside the __PAGEZERO segment of every 64-bit macOS process, so it cannot be mapped as plain
-        // memory and every read has to be emulated; there --native-timing only drops the rdtsc trap, as in the sandbox.
+        // memory and every read has to be emulated, as in the sandbox.
         constexpr bool kusd_needs_intercept = true;
 #else
         constexpr bool kusd_needs_intercept = false;
@@ -725,19 +758,35 @@ namespace sogen
             {
                 backend = backend_from_environment_for(*machine);
             }
+            const auto precision = uses_instruction_precision(options, machine);
+            // Umi precision uses native timing: its Windows KUSD is the host's page, and on Linux trapping the page
+            // would require unsupported MMIO.
+            const auto native_umi_precision = precision && backend == backend_type::umi;
+            // Elsewhere the emulator keeps the page plain where its interrupt thread can keep the time current.
+            std::optional<bool> kusd_interception{};
+            if (native_umi_precision)
+            {
+                kusd_interception = false;
+            }
+            else if (kusd_needs_intercept || backend == backend_type::seccomp)
+            {
+                kusd_interception = true;
+            }
             return {
                 .use_relative_time = options.reproducible,
-                .use_instruction_precision = uses_instruction_precision(options, machine),
-                .intercept_rdtsc = options.native_timing ? std::optional{false} : std::nullopt,
-                .intercept_kusd = kusd_needs_intercept || backend == backend_type::seccomp || !options.native_timing,
+                .use_instruction_precision = precision,
+                .intercept_rdtsc = (options.native_timing || backend == backend_type::umi) ? std::optional{false} : std::nullopt,
+                .intercept_kusd = kusd_interception,
                 .keep_guest_time_across_snapshots = options.keep_guest_time,
                 .emulation_root = options.emulation_root,
                 .registry_directory = options.registry_path,
                 .root_mode = options.root_mode,
                 .mounts = options.mounts,
                 .network = options.network,
+                .steam_app_tickets = options.steam_app_tickets,
                 .spoof_gpu_features = options.spoof_gpu_features,
                 .elevated = options.elevated,
+                .allow_child_processes = options.enable_children,
             };
         }
 
@@ -927,9 +976,13 @@ namespace sogen
             {
                 throw std::runtime_error("--trace-children requires an x86 or x64 target with the WHP backend");
             }
+            const auto sandboxed_children = use_sandbox && !options.trace_children;
             manager = std::make_unique<subprocess_process_manager>(
-                get_managed_process_executable(use_sandbox && !options.trace_children),
-                [&](const auto port, const auto& token) { return create_managed_process_arguments(options, port, token, ++child_counter); },
+                get_managed_process_executable(sandboxed_children),
+                [&, sandboxed_children](const auto port, const auto& token) {
+                    return sandboxed_children ? create_sandbox_arguments(options, port, token)
+                                              : create_analyzer_arguments(options, port, token, ++child_counter);
+                },
                 create_subprocess_launcher(),
                 options.managed_process ? options.managed_process->request().session : process_session_endpoint{});
 #endif
@@ -983,6 +1036,7 @@ namespace sogen
             });
 #endif
             context.win_emu = win_emu.get();
+            context.has_report_output = !options.report_path.empty();
 
             std::vector<std::unique_ptr<analysis_reporter>> reporters{};
             reporters.emplace_back(create_console_reporter(win_emu->log, console_reporter_settings{
@@ -1050,6 +1104,19 @@ namespace sogen
 
             register_analysis_callbacks(context);
             watch_system_objects(context, options.modules, options.verbose_logging, options.concise_logging);
+
+#if SOGEN_ENABLE_SYMBOLS
+            std::optional<symbol_loader> symbols{};
+            if (options.symbols.enabled())
+            {
+                auto symbol_options = options.symbols;
+                symbol_options.verbose_logging = options.verbose_logging;
+                symbol_options.interesting_modules = options.modules;
+                symbols.emplace(*win_emu, std::move(symbol_options),
+                                [&context](const symbol_event& event) { context.emit_event(analysis_event{event}); });
+                context.symbols = &*symbols;
+            }
+#endif
 
             const auto& exe = *win_emu->mod_manager.executable;
             const auto is_whp = win_emu->emu().get_name() == "Windows Hypervisor Platform";
@@ -1208,8 +1275,10 @@ namespace sogen
                         });
                     };
 
-                    win_emu->emu().hook_memory_read(section.region.start, section.region.length, std::move(read_handler));
-                    win_emu->emu().hook_memory_write(section.region.start, section.region.length, std::move(write_handler));
+                    win_emu->emu().hook_memory_read(section.region.start, section.region.length,
+                                                    win_emu->dispatch_memory_access(std::move(read_handler)));
+                    win_emu->emu().hook_memory_write(section.region.start, section.region.length,
+                                                     win_emu->dispatch_memory_access(std::move(write_handler)));
                 }
             }
 
@@ -1280,22 +1349,29 @@ namespace sogen
             app.add_flag("-t,--tenet-trace", options.tenet_trace, "Enable Tenet tracer");
             app.add_flag("--first-exec", options.log_first_section_execution, "Print first executions of sections");
             app.add_flag("--inst-summary", options.instruction_summary, "Print a summary of executed instructions of the analyzed modules");
+            app.add_flag("--watch-rdtsc", options.watch_rdtsc,
+                         "Report RDTSC and RDTSCP in the analyzed modules; each one then exits to the analyzer");
             app.add_flag("--skip-syscalls", options.skip_syscalls, "Skip the logging of regular syscalls");
             auto* const reproducible_option =
                 app.add_flag("--reproducible", options.reproducible, "Stub clocks and other mechanisms to make executions reproducible");
             app.add_flag("--native-timing", options.native_timing,
-                         "Let the guest read the host timestamp counter and a periodically refreshed KUSER_SHARED_DATA without "
-                         "trapping (faster, timing is no longer exact); on macOS and seccomp KUSER_SHARED_DATA stays trapped and "
-                         "only the counter runs natively")
+                         "Let the guest read the host timestamp counter without trapping (faster, timing is no longer exact)")
                 ->excludes(reproducible_option);
             app.add_flag("--keep-guest-time", options.keep_guest_time,
                          "Keep the guest's time across snapshots: its clocks stand still while the process is saved or loaded "
                          "and continue from the save, as a game that times out without its server needs");
+            app.add_flag("--steam-app-tickets", options.steam_app_tickets,
+                         "Let the guest obtain encrypted app tickets from Steam. They authenticate your Steam account to the game's "
+                         "publisher, as DRM such as Denuvo needs. Requires --network live");
             app.add_flag("--spoof-gpu-features", options.spoof_gpu_features,
                          "Report Vulkan features DXVK requires even if the GPU lacks them (e.g. Mali)");
             app.add_flag("--elevated", options.elevated, "Run the process with an elevated administrator token");
+            app.add_flag("--enable-children", options.enable_children,
+                         "Let the process start child processes; without it creating one fails with STATUS_CHILD_PROCESS_BLOCKED, as "
+                         "under Windows' child process policy");
             app.add_flag("--inst-precision,!--no-inst-precision", options.instruction_precision,
-                         "Enable or disable per-instruction precision (default: on, off on HVF unless --reproducible)");
+                         "Enable or disable per-instruction precision (default: on, off on HVF or with multiple vCPUs unless "
+                         "--reproducible)");
             app.add_flag("--call-count", options.prepend_call_count, "Prefix function and syscall lines with a traced-call count");
 #ifndef OS_EMSCRIPTEN
             app.add_flag("--trace-children", options.trace_children, "Run managed child processes in the analyzer with tracing enabled");
@@ -1320,6 +1396,28 @@ namespace sogen
             app.add_option("--whp-exec-hook", options.whp_execution_hook_mode, "WHP memory execution hook mode")
                 ->capture_default_str()
                 ->check(CLI::IsMember({"auto", "int3"}));
+
+#if SOGEN_ENABLE_SYMBOLS
+            std::string symbol_use_value{"callers"};
+            app.add_option("--symbol-use", symbol_use_value, "Use loaded symbols for trace, callers, or all")
+                ->expected(0, 1)
+                ->default_val("callers")
+                ->check(CLI::IsMember({"trace", "callers", "all"}));
+
+            std::vector<std::string> symbol_sources{};
+            app.add_option("--symbol-source", symbol_sources, "Add a symbol source: [MODULE=]pdb, [MODULE=]pdb:PATH, or [MODULE=]map:PATH")
+                ->expected(1, -1)
+                ->allow_extra_args(false);
+
+            std::vector<std::string> symbol_servers{};
+            app.add_option("--symbol-server", symbol_servers, "Add a symbol server searched before Microsoft's public server")
+                ->expected(1, -1)
+                ->allow_extra_args(false);
+
+            std::string symbol_cache{};
+            app.add_option("--symbol-cache", symbol_cache, "Set Sogen's download cache for PDB symbol files");
+#endif
+
             app.add_option("-r,--registry", options.registry_path, "Set registry path");
 #ifndef OS_EMSCRIPTEN
             app.add_option("--registry-state", options.registry_state, "Load registry overlay state and save it after the guest exits");
@@ -1346,8 +1444,9 @@ namespace sogen
                 ->check(CLI::IsMember({"offline", "live"}));
 
             std::string backend_name{};
-            app.add_option("--backend", backend_name, "Select CPU backend: unicorn, icicle, whp, kvm, fex, hvf or seccomp (overrides env)")
-                ->check(CLI::IsMember({"unicorn", "icicle", "whp", "kvm", "fex", "hvf", "seccomp"}));
+            app.add_option("--backend", backend_name,
+                           "Select CPU backend: unicorn, icicle, whp, kvm, fex, hvf, seccomp or umi (overrides env)")
+                ->check(CLI::IsMember({"unicorn", "icicle", "whp", "kvm", "fex", "hvf", "seccomp", "umi"}));
 
             std::vector<std::string> tracked_modules{};
             app.add_option("-m,--module", tracked_modules, "Specify module(s) to track")->allow_extra_args(false);
@@ -1391,12 +1490,78 @@ namespace sogen
                     throw std::runtime_error("GDB debugging requires --vcpus 1");
                 }
 
+                if (options.tenet_trace && options.vcpu_count > 1)
+                {
+                    throw std::runtime_error("--tenet-trace requires --vcpus 1");
+                }
+
                 options.network = network::parse_network_mode(network_name);
+                if (options.steam_app_tickets && options.network != network::network_mode::live)
+                {
+                    throw std::runtime_error("--steam-app-tickets requires --network live");
+                }
 
                 if (!backend_name.empty())
                 {
                     options.backend = get_backend_names().at(backend_name);
                 }
+
+#if SOGEN_ENABLE_SYMBOLS
+                if (symbol_use_value == "trace")
+                {
+                    options.symbols.use_mode = symbol_use_mode::trace;
+                }
+                else if (symbol_use_value == "all")
+                {
+                    options.symbols.use_mode = symbol_use_mode::all;
+                }
+
+                for (const auto& source : symbol_sources)
+                {
+                    if (source == "pdb")
+                    {
+                        options.symbols.pdb.auto_lookup = true;
+                    }
+                    else if (source.ends_with("=pdb") && source.size() > 4)
+                    {
+                        options.symbols.pdb.inputs.emplace_back(pdb_symbol_input{.module = source.substr(0, source.size() - 4)});
+                    }
+                    else if (source.starts_with("pdb:") && source.size() > 4)
+                    {
+                        options.symbols.pdb.inputs.emplace_back(pdb_symbol_input{.path = source.substr(4)});
+                    }
+                    else if (const auto pdb_separator = source.find("=pdb:");
+                             pdb_separator != std::string::npos && pdb_separator > 0 && pdb_separator + 5 < source.size())
+                    {
+                        options.symbols.pdb.inputs.emplace_back(
+                            pdb_symbol_input{.module = source.substr(0, pdb_separator), .path = source.substr(pdb_separator + 5)});
+                    }
+                    else if (source.starts_with("map:") && source.size() > 4)
+                    {
+                        options.symbols.maps.emplace_back(map_symbol_input{.path = source.substr(4)});
+                    }
+                    else if (const auto separator = source.find("=map:");
+                             separator != std::string::npos && separator > 0 && separator + 5 < source.size())
+                    {
+                        options.symbols.maps.emplace_back(
+                            map_symbol_input{.module = source.substr(0, separator), .path = source.substr(separator + 5)});
+                    }
+                    else
+                    {
+                        throw std::runtime_error("Invalid --symbol-source: expected [MODULE=]pdb, [MODULE=]pdb:PATH, or [MODULE=]map:PATH");
+                    }
+                }
+
+                for (auto& symbol_server : symbol_servers)
+                {
+                    options.symbols.pdb.symbol_servers.emplace_back(std::move(symbol_server));
+                }
+
+                if (!symbol_cache.empty())
+                {
+                    options.symbols.pdb.symbol_cache = std::filesystem::path(symbol_cache);
+                }
+#endif
 
                 for (auto& module_name : tracked_modules)
                 {
