@@ -630,6 +630,7 @@ namespace sogen
         this->gdi_dc_save_states.clear();
         this->gdi_bitmap_surfaces.clear();
         this->gdi_fonts.clear();
+        this->gdi_font_resources.clear();
         this->gdi_regions.clear();
         this->gdi_palettes.clear();
         this->gdi_window_surfaces.clear();
@@ -818,7 +819,10 @@ namespace sogen
         const auto ansi_class_name = this->ansi_code_page.encode(class_name);
         const auto name_offset = std::max<uint64_t>(sizeof(USER_CLASS), user_class_extra_offset + class_extra);
         const auto cls_size = static_cast<size_t>(page_align_up(name_offset + ansi_class_name.size() + 1));
-        const auto cls_ptr = memory.allocate_memory(cls_size, memory_permission::read);
+        const auto start = this->is_wow64_process ? DEFAULT_ALLOCATION_ADDRESS_32BIT : 0;
+        const auto highest_address = this->is_wow64_process ? uint64_t{0xFFFFFFFF} : MAX_ALLOCATION_ADDRESS;
+        const auto cls_ptr = memory.allocate_memory(cls_size, memory_permission::read, false, start, memory_region_kind::private_allocation,
+                                                    highest_address);
         if (!cls_ptr)
         {
             return 0;
@@ -1260,6 +1264,7 @@ namespace sogen
         buffer.write_map(this->gdi_dc_save_states);
         buffer.write_map(this->gdi_bitmap_surfaces);
         buffer.write_map(this->gdi_fonts);
+        buffer.write(this->gdi_font_resources);
         buffer.write_map(this->gdi_regions);
         buffer.write_map(this->gdi_palettes);
         buffer.write_map(this->gdi_window_surfaces);
@@ -1407,6 +1412,7 @@ namespace sogen
         buffer.read_map(this->gdi_dc_save_states);
         buffer.read_map(this->gdi_bitmap_surfaces);
         buffer.read_map(this->gdi_fonts);
+        buffer.read(this->gdi_font_resources);
         buffer.read_map(this->gdi_regions);
         buffer.read_map(this->gdi_palettes);
         buffer.read_map(this->gdi_window_surfaces);

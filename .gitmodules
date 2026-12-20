@@ -69,6 +69,10 @@
 [submodule "deps/libadrenotools"]
 	path = deps/libadrenotools
 	url = https://github.com/bylaws/libadrenotools.git
+[submodule "deps/freetype"]
+	path = deps/freetype
+	url = https://github.com/freetype/freetype.git
+	shallow = true
 [submodule "deps/raw_pdb"]
 	path = deps/raw_pdb
 	url = https://github.com/MolecularMatters/raw_pdb.git
