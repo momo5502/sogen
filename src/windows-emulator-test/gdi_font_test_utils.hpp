@@ -96,7 +96,7 @@ namespace sogen::test::font_fixture
         return data;
     }
 
-    // 按 OpenType SFNT/cmap/glyf 格式构造独立测试数据，不包含任何已发布字体的字节。
+    // This synthetic OpenType fixture contains no bytes from a published font.
     inline bytes make_font(const std::u16string& family = u"Sogen Fixture", const bool chinese = true, const bool bold = false)
     {
         std::map<std::string, bytes> tables{};

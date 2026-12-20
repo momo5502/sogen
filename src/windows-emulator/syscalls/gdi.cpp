@@ -746,7 +746,7 @@ namespace sogen
                 return addr != 0;
             }
 
-            // native 与 WoW64 gdi32 都使用 64 位字体槽；WoW64 写入的是符号扩展后的句柄。
+            // Both native and WoW64 gdi32 use a 64-bit font slot; WoW64 writes a sign-extended handle.
             void write_dc_font(const syscall_context& c, const uint64_t dc_attr, const uint32_t font)
             {
                 const auto value = static_cast<uint64_t>(static_cast<int64_t>(static_cast<int32_t>(font)));
