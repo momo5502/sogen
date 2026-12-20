@@ -76,7 +76,7 @@ namespace sogen
 
             c.proc.mark_exited(c.win_emu, error_status);
             c.win_emu.callbacks.on_exception();
-            c.emu.stop();
+            c.win_emu.stop();
 
             return STATUS_SUCCESS;
         }
@@ -141,7 +141,7 @@ namespace sogen
 
             c.proc.mark_exited(c.win_emu, record.ExceptionCode);
             c.win_emu.callbacks.on_exception();
-            c.emu.stop();
+            c.win_emu.stop();
 
             return STATUS_SUCCESS;
         }
