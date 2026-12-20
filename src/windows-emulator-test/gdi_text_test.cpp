@@ -88,7 +88,7 @@ namespace sogen::test
         {
             this->store("fixture.ttf", font_fixture::make_font());
             const auto logfont = this->request();
-            const auto run = gdi_text::layout(this->source(), logfont, u"A中文", gdi_text::glyph_input::characters, {}, false, 8);
+            const auto run = gdi_text::layout(this->source(), logfont, u"A\u4E2D\u6587", gdi_text::glyph_input::characters, {}, false, 8);
 
             ASSERT_TRUE(run.physical);
             EXPECT_EQ(run.ascent, 16);
@@ -150,7 +150,7 @@ namespace sogen::test
             this->store("latin.ttf", font_fixture::make_font(u"Fixture Latin", false));
             this->store("cjk.ttf", font_fixture::make_font(u"Fixture CJK"));
             const auto logfont = this->request(u"Fixture Latin");
-            const auto run = gdi_text::layout(this->source(), logfont, u"A中", gdi_text::glyph_input::characters, {}, false, 8);
+            const auto run = gdi_text::layout(this->source(), logfont, u"A\u4E2D", gdi_text::glyph_input::characters, {}, false, 8);
 
             ASSERT_TRUE(run.physical);
             ASSERT_EQ(run.cells.size(), 2);
@@ -166,7 +166,7 @@ namespace sogen::test
         {
             this->store("latin.ttf", font_fixture::make_font(u"Fixture Latin", false));
             const auto logfont = this->request(u"Fixture Latin");
-            const auto run = gdi_text::layout(this->source(), logfont, u"中", gdi_text::glyph_input::characters, {}, false, 8);
+            const auto run = gdi_text::layout(this->source(), logfont, u"\u4E2D", gdi_text::glyph_input::characters, {}, false, 8);
 
             ASSERT_TRUE(run.physical);
             ASSERT_EQ(run.cells.size(), 1);
@@ -302,13 +302,13 @@ namespace sogen::test
         TEST_F(GdiTextTest, MeasuresFallbackWithAnUnavailablePhysicalFont)
         {
             const auto font = this->request();
-            const auto run = gdi_text::layout(this->source(), font, u"A中文", gdi_text::glyph_input::characters, {}, false, 8);
+            const auto run = gdi_text::layout(this->source(), font, u"A\u4E2D\u6587", gdi_text::glyph_input::characters, {}, false, 8);
             EXPECT_FALSE(run.physical);
             ASSERT_EQ(run.cells.size(), 3u);
             EXPECT_EQ(run.width, 24);
 
             size_t visited = 0;
-            const auto measured = gdi_text::measure(this->source(), font, u"A中文", gdi_text::glyph_input::characters, {}, false, 8,
+            const auto measured = gdi_text::measure(this->source(), font, u"A\u4E2D\u6587", gdi_text::glyph_input::characters, {}, false, 8,
                                                     [&](const gdi_text::measured_cell& cell) { visited += cell.unit_count; });
             EXPECT_FALSE(measured.physical);
             EXPECT_EQ(measured.width, 24);
@@ -318,12 +318,12 @@ namespace sogen::test
         TEST_F(GdiTextTest, MeasuresDeterministicallyWithoutAFont)
         {
             const auto measured =
-                gdi_text::measure(this->source(), std::nullopt, u"A中", gdi_text::glyph_input::characters, {}, false, 8, {});
+                gdi_text::measure(this->source(), std::nullopt, u"A\u4E2D", gdi_text::glyph_input::characters, {}, false, 8, {});
             EXPECT_FALSE(measured.physical);
             EXPECT_EQ(measured.width, 16);
 
             std::vector<gdi_text::measured_cell> cells{};
-            gdi_text::measure(this->source(), std::nullopt, u"A中", gdi_text::glyph_input::characters, {}, false, 8,
+            gdi_text::measure(this->source(), std::nullopt, u"A\u4E2D", gdi_text::glyph_input::characters, {}, false, 8,
                               [&](const gdi_text::measured_cell& cell) { cells.push_back(cell); });
             ASSERT_EQ(cells.size(), 2);
             EXPECT_EQ(cells[0].origin, 0);
