@@ -19,6 +19,7 @@ namespace sogen
         enum class glyph_input : uint8_t
         {
             characters,
+            utf16_units,
             indices,
         };
 
@@ -41,7 +42,7 @@ namespace sogen
             int32_t advance_26_6{};
             int32_t bearing_x_26_6{};
             int32_t width_26_6{};
-            int32_t shift_y{};
+            int64_t shift_y{};
             int64_t origin{};
             uint32_t unit_count{1};
         };

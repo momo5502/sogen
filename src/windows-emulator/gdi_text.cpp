@@ -122,15 +122,16 @@ namespace sogen::gdi_text
             return advances_have_y && index < advances.size() ? advances[index] : 0;
         };
 
+        int64_t shift = 0;
         for (size_t offset = 0; offset < text.size();)
         {
-            const auto decoded =
-                input == glyph_input::indices ? decoded_character{static_cast<char32_t>(text[offset]), 1} : decode_character(text, offset);
+            const auto decoded = input == glyph_input::characters ? decode_character(text, offset)
+                                                                  : decoded_character{static_cast<char32_t>(text[offset]), 1};
             auto& cell = result.cells.emplace_back();
             cell.origin = result.width;
             cell.unit_count = decoded.units;
 
-            int32_t shift = 0;
+            cell.shift_y = shift;
             for (size_t unit = 0; unit < decoded.units; ++unit)
             {
                 const auto index = offset + unit;
@@ -140,7 +141,6 @@ namespace sogen::gdi_text
                 }
                 shift += shift_at(index);
             }
-            cell.shift_y = shift;
 
             if (input == glyph_input::indices)
             {
@@ -172,7 +172,7 @@ namespace sogen::gdi_text
                 {
                     index = lookup_glyph(source, *font, decoded.codepoint);
                 }
-                if (strict && index == 0 && decoded.codepoint != 0)
+                if (strict && index == 0 && decoded.codepoint != 0 && !(decoded.codepoint >= 0xD800 && decoded.codepoint <= 0xDFFF))
                 {
                     if (const auto fallback = source.select(logfont, decoded.codepoint))
                     {

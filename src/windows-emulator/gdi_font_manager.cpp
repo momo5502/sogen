@@ -385,6 +385,8 @@ namespace sogen
         library_pointer library{};
         std::map<uint32_t, std::unique_ptr<font_file>> files{};
         std::map<selection_key, gdi_font_reference> selections{};
+        std::set<selection_key> selection_misses{};
+        std::map<std::u16string, std::vector<std::u16string>> directory_names{};
         std::list<glyph_key> recent{};
         std::map<glyph_key, cached_glyph> glyphs{};
         size_t file_bytes{};
@@ -502,12 +504,12 @@ namespace sogen
             }
             const auto id = static_cast<uint32_t>(this->files.size() + 1);
             const auto selected = this->choose(*file, id, family, request, character, exact);
-            if (!selected)
-            {
-                return std::nullopt;
-            }
             if (this->files.size() >= maximum_files || file->bytes.size() > maximum_total_bytes - this->file_bytes)
             {
+                if (!selected)
+                {
+                    return std::nullopt;
+                }
                 throw std::length_error("Font resource limit exceeded");
             }
             const auto size = file->bytes.size();
@@ -552,6 +554,10 @@ namespace sogen
         if (const auto selected = state.selections.find(key); selected != state.selections.end())
         {
             return selected->second;
+        }
+        if (state.selection_misses.contains(key))
+        {
+            return std::nullopt;
         }
         const auto remember = [&](std::optional<gdi_font_reference> ref) {
             if (ref && state.selections.size() < maximum_selections)
@@ -617,13 +623,18 @@ namespace sogen
                 add(candidate.is_absolute() ? candidate : folder / candidate);
             }
         }
-        auto names = source.list_directory_names(folder);
-        if (names.size() > 4096)
+        auto listing = state.directory_names.find(folder.u16string());
+        if (listing == state.directory_names.end())
         {
-            throw std::length_error("Font directory limit exceeded");
+            auto names = source.list_directory_names(folder);
+            if (names.size() > 4096)
+            {
+                throw std::length_error("Font directory limit exceeded");
+            }
+            std::ranges::sort(names, {}, [](const auto& name) { return normalized(name); });
+            listing = state.directory_names.emplace(folder.u16string(), std::move(names)).first;
         }
-        std::ranges::sort(names, {}, [](const auto& name) { return normalized(name); });
-        for (const auto& name : names)
+        for (const auto& name : listing->second)
         {
             const auto lower = normalized(name);
             if (lower.ends_with(u".ttf") || lower.ends_with(u".ttc") || lower.ends_with(u".otf"))
@@ -673,6 +684,10 @@ namespace sogen
                     return remember(selected);
                 }
             }
+        }
+        if (state.selection_misses.size() < maximum_selections)
+        {
+            state.selection_misses.insert(key);
         }
         return std::nullopt;
     }

@@ -1933,14 +1933,20 @@ namespace sogen
                                       });
             }
 
-            void draw_text(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int x, const int y,
-                           const std::u16string_view text, const uint32_t color, const RECT* clip = nullptr, const int32_t* dx = nullptr)
+            void draw_text(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const POINT origin, const std::u16string_view text,
+                           const uint32_t color, const RECT* clip, const std::span<const int32_t> advances, const bool pdy)
             {
-                int pen_x = x;
+                int64_t pen_x = origin.x;
+                int64_t pen_y = origin.y;
                 for (size_t i = 0; i < text.size(); ++i)
                 {
-                    draw_text_glyph(surface, visible, pen_x, y, static_cast<char32_t>(text[i]), color, clip);
-                    pen_x += dx != nullptr ? dx[i] : k_text_cell_width;
+                    draw_text_glyph(surface, visible, clamp_to_long(pen_x), clamp_to_long(pen_y), static_cast<char32_t>(text[i]), color,
+                                    clip);
+                    pen_x += advances.empty() ? k_text_cell_width : advances[pdy ? 2 * i : i];
+                    if (pdy && !advances.empty())
+                    {
+                        pen_y += advances[2 * i + 1];
+                    }
                 }
             }
 
@@ -1995,11 +2001,10 @@ namespace sogen
 
                 const auto cell_x = static_cast<int64_t>(origin.x) + cell.origin;
                 const auto baseline = static_cast<int64_t>(origin.y) + run.ascent + cell.shift_y;
-                if (!bitmap || bitmap->width == 0 || bitmap->height == 0 ||
-                    bitmap->coverage.size() < static_cast<size_t>(bitmap->width) * bitmap->height)
+                if (!bitmap || bitmap->coverage.size() < static_cast<size_t>(bitmap->width) * bitmap->height)
                 {
-                    draw_text_glyph(surface, visible, clamp_to_long(cell_x), clamp_to_long(static_cast<int64_t>(origin.y)), U'?', color,
-                                    clip);
+                    draw_text_glyph(surface, visible, clamp_to_long(cell_x), clamp_to_long(static_cast<int64_t>(origin.y) + cell.shift_y),
+                                    U'?', color, clip);
                     return;
                 }
 
@@ -2018,19 +2023,23 @@ namespace sogen
             // Both the direct ExtTextOutW and the batched text_out land here: `origin` is the top-left of the run's
             // em box, `run` carries the physical font cells (or physical == false, meaning the legacy 8x16 font).
             void draw_text_run(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible,
-                               const gdi_text::run& run, const std::u16string_view text, std::span<const int32_t> advances,
+                               const gdi_text::run& run, const std::u16string_view text, std::span<const int32_t> advances, const bool pdy,
                                const POINT origin, const uint32_t foreground, const uint32_t background, const bool opaque,
                                const RECT* clip)
             {
                 const auto run_height = static_cast<int64_t>(run.ascent) + run.descent;
                 if (opaque && run.width > 0 && run_height > 0)
                 {
-                    fill_rect(surface, visible, origin.x, origin.y, origin.x + run.width, origin.y + run_height, background);
+                    const int64_t right = origin.x + run.width;
+                    const int64_t bottom = origin.y + run_height;
+                    fill_rect(surface, visible, clip ? std::max(origin.x, clip->left) : origin.x,
+                              clip ? std::max(origin.y, clip->top) : origin.y, clip ? std::min<int64_t>(right, clip->right) : right,
+                              clip ? std::min<int64_t>(bottom, clip->bottom) : bottom, background);
                 }
 
                 if (!run.physical)
                 {
-                    draw_text(surface, visible, origin.x, origin.y, text, foreground, clip, advances.empty() ? nullptr : advances.data());
+                    draw_text(surface, visible, origin, text, foreground, clip, advances, pdy);
                     return;
                 }
 
@@ -2090,6 +2099,7 @@ namespace sogen
                     result.ascent = static_cast<int32_t>(k_default_font_ascent);
                     result.descent = static_cast<int32_t>(k_default_font_descent);
                     result.em_height = static_cast<int32_t>(k_default_font_height);
+                    result.width = 0;
                     for (size_t i = 0; i < text.size(); ++i)
                     {
                         result.width += advances.empty() ? k_text_cell_width : advances[advances_have_y ? i * 2 : i];
@@ -2114,32 +2124,14 @@ namespace sogen
                 bool physical{false};
             };
 
-            // Whole-unit share of a value amortized over a multi-unit cell, keeping the per-unit parts summing to it.
-            int64_t amortized_part(const int64_t whole, const uint32_t unit, const uint32_t unit_count)
-            {
-                return whole * static_cast<int64_t>(unit + 1) / unit_count - whole * static_cast<int64_t>(unit) / unit_count;
-            }
-
             measured_text measure_text_for_dc(const syscall_context& c, const hdc dc, const std::u16string_view text,
                                               const gdi_text::glyph_input input, const gdi_text::measure_visitor& visit)
             {
-                measured_text result{};
-                try
-                {
-                    const auto measured =
-                        gdi_text::measure(make_font_source(c), logfont_for_dc(c, dc), text, input, {}, false, k_text_cell_width, visit);
-                    result.width = measured.width;
-                    result.physical = measured.physical;
-                    if (measured.physical)
-                    {
-                        result.height = measured.ascent + measured.descent;
-                    }
-                }
-                catch (...)
-                {
-                }
-
-                return result;
+                const auto measured =
+                    gdi_text::measure(make_font_source(c), logfont_for_dc(c, dc), text, input, {}, false, k_text_cell_width, visit);
+                return {.width = measured.width,
+                        .height = measured.physical ? measured.ascent + measured.descent : static_cast<int32_t>(k_default_font_height),
+                        .physical = measured.physical};
             }
 
             bool is_stock_object_selected(const syscall_context& c, const hdc dc, const uint32_t attr_offset, const uint32_t stock_index)
@@ -2439,7 +2431,7 @@ namespace sogen
                                 const auto origin = align_text_origin(text_out->x + text_out->viewport_org.x + origin_x,
                                                                       text_out->y + text_out->viewport_org.y + origin_y,
                                                                       text_out->text_align, run.width, run.ascent, run.descent);
-                                draw_text_run(c, *surface, visible, run, text, advances, origin, colorref_to_bgra(text_out->foreground),
+                                draw_text_run(c, *surface, visible, run, text, advances, pdy, origin, colorref_to_bgra(text_out->foreground),
                                               colorref_to_bgra(text_out->background), text_out->bk_mode == k_bk_mode_opaque,
                                               has_rect && (text_out->options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr);
                             }
@@ -5472,7 +5464,7 @@ namespace sogen
             }
 
             if (static_cast<uint64_t>(char_count) > max_text_extent_chars ||
-                !is_readable_range(c.win_emu.memory, text, static_cast<uint64_t>(char_count) * sizeof(char16_t)))
+                !is_readable_range(c.win_emu, text, static_cast<uint64_t>(char_count) * sizeof(char16_t)))
             {
                 return FALSE;
             }
@@ -5539,7 +5531,7 @@ namespace sogen
                 const auto measured = measure_text_for_dc(c, dc, glyphs, input, [&](const gdi_text::measured_cell& cell) {
                     for (uint32_t unit = 0; unit < cell.unit_count; ++unit)
                     {
-                        cumulative.push_back(clamp_extent(cell.origin + amortized_part(cell.advance, unit, cell.unit_count)));
+                        cumulative.push_back(clamp_extent(cell.origin + cell.advance * (unit + 1) / cell.unit_count));
                     }
                 });
 
@@ -5559,7 +5551,7 @@ namespace sogen
                     return FALSE;
                 }
 
-                const auto extent_count = fit ? fitting : static_cast<ULONG>(glyphs.size());
+                const auto extent_count = fit ? fitting : static_cast<ULONG>(cumulative.size());
                 if (extents != 0 && extent_count != 0 && !write_entries_up_to_fault(c, extents, cumulative.data(), extent_count))
                 {
                     return FALSE;
@@ -5599,31 +5591,27 @@ namespace sogen
 
             try
             {
-                const auto input = (flags & k_gcw_indices) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::characters;
+                const auto input = (flags & k_gcw_indices) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::utf16_units;
                 const auto as_integer = (flags & k_gcw_int) != 0;
                 std::vector<int32_t> widths{};
                 std::vector<float> float_widths{};
                 measure_text_for_dc(c, dc, text, input, [&](const gdi_text::measured_cell& cell) {
-                    for (uint32_t unit = 0; unit < cell.unit_count; ++unit)
+                    if (as_integer)
                     {
-                        const auto width = static_cast<int32_t>(amortized_part(cell.advance, unit, cell.unit_count));
-                        if (as_integer)
-                        {
-                            widths.push_back(width);
-                        }
-                        else
-                        {
-                            float_widths.push_back(static_cast<float>(width));
-                        }
+                        widths.push_back(static_cast<int32_t>(cell.advance));
+                    }
+                    else
+                    {
+                        float_widths.push_back(static_cast<float>(cell.advance));
                     }
                 });
 
                 if (as_integer)
                 {
-                    return write_entries_up_to_fault(c, buffer, widths.data(), char_count) ? TRUE : FALSE;
+                    return write_entries_up_to_fault(c, buffer, widths.data(), static_cast<UINT>(widths.size())) ? TRUE : FALSE;
                 }
 
-                return write_entries_up_to_fault(c, buffer, float_widths.data(), char_count) ? TRUE : FALSE;
+                return write_entries_up_to_fault(c, buffer, float_widths.data(), static_cast<UINT>(float_widths.size())) ? TRUE : FALSE;
             }
             catch (...)
             {
@@ -5657,34 +5645,30 @@ namespace sogen
 
             try
             {
-                const auto input = (flags & k_gcabcw_indices) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::characters;
+                const auto input = (flags & k_gcabcw_indices) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::utf16_units;
                 const auto as_integer = (flags & k_gcabcw_int) != 0;
                 std::vector<ABC> metrics{};
                 std::vector<ABCFLOAT> float_metrics{};
                 measure_text_for_dc(c, dc, text, input, [&](const gdi_text::measured_cell& cell) {
-                    for (uint32_t unit = 0; unit < cell.unit_count; ++unit)
+                    if (as_integer)
                     {
-                        const auto a = static_cast<int32_t>(amortized_part(cell.a, unit, cell.unit_count));
-                        const auto b = static_cast<int32_t>(amortized_part(cell.b, unit, cell.unit_count));
-                        const auto abc_c = static_cast<int32_t>(amortized_part(cell.c, unit, cell.unit_count));
-                        if (as_integer)
-                        {
-                            metrics.push_back({.abcA = a, .abcB = static_cast<UINT>(b), .abcC = abc_c});
-                        }
-                        else
-                        {
-                            float_metrics.push_back(
-                                {.abcfA = static_cast<float>(a), .abcfB = static_cast<float>(b), .abcfC = static_cast<float>(abc_c)});
-                        }
+                        metrics.push_back(
+                            {.abcA = static_cast<LONG>(cell.a), .abcB = static_cast<UINT>(cell.b), .abcC = static_cast<LONG>(cell.c)});
+                    }
+                    else
+                    {
+                        float_metrics.push_back({.abcfA = static_cast<float>(cell.a),
+                                                 .abcfB = static_cast<float>(cell.b),
+                                                 .abcfC = static_cast<float>(cell.c)});
                     }
                 });
 
                 if (as_integer)
                 {
-                    return write_entries_up_to_fault(c, buffer, metrics.data(), char_count) ? TRUE : FALSE;
+                    return write_entries_up_to_fault(c, buffer, metrics.data(), static_cast<UINT>(metrics.size())) ? TRUE : FALSE;
                 }
 
-                return write_entries_up_to_fault(c, buffer, float_metrics.data(), char_count) ? TRUE : FALSE;
+                return write_entries_up_to_fault(c, buffer, float_metrics.data(), static_cast<UINT>(float_metrics.size())) ? TRUE : FALSE;
             }
             catch (...)
             {
@@ -5816,8 +5800,8 @@ namespace sogen
                 };
                 const auto glyph_character = static_cast<char16_t>(
                     character >= debug_font::first_codepoint && character <= debug_font::last_codepoint ? character : u'.');
-                draw_text(glyph_surface, gdi::clip_region::whole(glyph_width, glyph_height), 0, 0, std::u16string_view{&glyph_character, 1},
-                          0xFFFFFFFFu);
+                draw_text(glyph_surface, gdi::clip_region::whole(glyph_width, glyph_height), {}, std::u16string_view{&glyph_character, 1},
+                          0xFFFFFFFFu, nullptr, {}, false);
 
                 if (glyph_format == ggo_bitmap)
                 {
@@ -6914,7 +6898,7 @@ namespace sogen
             }
 
             if (text == 0 || count > k_maximum_text_out_chars ||
-                !is_readable_range(c.win_emu.memory, text, static_cast<uint64_t>(count) * sizeof(char16_t)))
+                !is_readable_range(c.win_emu, text, static_cast<uint64_t>(count) * sizeof(char16_t)))
             {
                 return FALSE;
             }
@@ -6960,8 +6944,9 @@ namespace sogen
                 const auto run = layout_for_dc(c, dc, std::nullopt, glyphs, input, advances, pdy);
                 run_width = run.width;
                 const auto origin = align_text_origin(ref_x + origin_x, ref_y + origin_y, text_align, run.width, run.ascent, run.descent);
-                draw_text_run(c, *surface, visible, run, glyphs, advances, origin, get_dc_text_color(c, dc), get_dc_background_color(c, dc),
-                              bk_mode == k_bk_mode_opaque, has_rect && (options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr);
+                draw_text_run(c, *surface, visible, run, glyphs, advances, pdy, origin, get_dc_text_color(c, dc),
+                              get_dc_background_color(c, dc), bk_mode == k_bk_mode_opaque,
+                              has_rect && (options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr);
             }
             catch (...)
             {
@@ -9327,28 +9312,20 @@ namespace sogen
             }
             else
             {
-                const auto source = make_font_source(c);
                 const auto mark_missing = (flags & k_ggi_mark_nonexisting_glyphs) != 0;
-                for (size_t offset = 0; offset < count;)
+                for (size_t offset = 0; offset < count; ++offset)
                 {
-                    const auto decoded = gdi_text::decode_character(std::u16string_view(characters.data(), count), offset);
                     uint32_t index = 0;
                     try
                     {
-                        index = c.proc.gdi_font_resources.glyph_index(*font, decoded.codepoint);
+                        index = c.proc.gdi_font_resources.glyph_index(*font, characters[offset]);
                     }
                     catch (...)
                     {
                         index = 0;
                     }
 
-                    const auto value = static_cast<uint16_t>(index != 0 ? index : (mark_missing ? 0xFFFF : 0));
-                    for (uint32_t unit = 0; unit < decoded.units; ++unit)
-                    {
-                        indices[offset + unit] = value;
-                    }
-
-                    offset += decoded.units;
+                    indices[offset] = static_cast<uint16_t>(index != 0 ? index : (mark_missing ? 0xFFFF : 0));
                 }
             }
 

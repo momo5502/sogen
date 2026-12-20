@@ -190,6 +190,13 @@ namespace sogen::test
             EXPECT_TRUE(run.cells[1].missing);
             EXPECT_EQ(run.cells[2].origin, 16);
             EXPECT_EQ(run.width, 24);
+
+            const auto units = gdi_text::layout(this->source(), logfont, view, gdi_text::glyph_input::utf16_units, {}, false, 8);
+            ASSERT_EQ(units.cells.size(), 4);
+            EXPECT_TRUE(units.cells[1].missing);
+            EXPECT_TRUE(units.cells[2].missing);
+            EXPECT_EQ(units.cells[3].origin, 24);
+            EXPECT_EQ(units.width, 32);
         }
 
         TEST_F(GdiTextTest, AppliesSignedAdvancesAndPdyShifts)
@@ -207,13 +214,14 @@ namespace sogen::test
             EXPECT_EQ(run.width, 38);
 
             const std::array pdy{10, 2, 20, -3};
-            const auto shifted = gdi_text::layout(this->source(), logfont, u"AB", gdi_text::glyph_input::characters, pdy, true, 8);
-            ASSERT_EQ(shifted.cells.size(), 2);
+            const auto shifted = gdi_text::layout(this->source(), logfont, u"ABC", gdi_text::glyph_input::characters, pdy, true, 8);
+            ASSERT_EQ(shifted.cells.size(), 3);
             EXPECT_EQ(shifted.cells[0].advance, 10);
-            EXPECT_EQ(shifted.cells[0].shift_y, 2);
+            EXPECT_EQ(shifted.cells[0].shift_y, 0);
             EXPECT_EQ(shifted.cells[1].advance, 20);
-            EXPECT_EQ(shifted.cells[1].shift_y, -3);
-            EXPECT_EQ(shifted.width, 30);
+            EXPECT_EQ(shifted.cells[1].shift_y, 2);
+            EXPECT_EQ(shifted.cells[2].shift_y, -1);
+            EXPECT_EQ(shifted.width, 38);
         }
 
         TEST_F(GdiTextTest, MeasuresCumulativeWidthsPerUnit)
