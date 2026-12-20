@@ -1,4 +1,4 @@
-#include "emulation_test_utils.hpp"
+#include "std_include.hpp"
 #include "gdi_font_test_utils.hpp"
 
 #include <file_system.hpp>
@@ -6,7 +6,6 @@
 #include <gdi_text.hpp>
 #include <registry/registry_manager.hpp>
 
-#include <atomic>
 #include <fstream>
 
 namespace sogen::test

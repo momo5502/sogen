@@ -1,9 +1,5 @@
-#include "emulation_test_utils.hpp"
+#include "std_include.hpp"
 #include "code_page_test_utils.hpp"
-
-#include <syscall_utils.hpp>
-
-#include <atomic>
 
 namespace sogen::syscalls
 {
@@ -162,7 +158,7 @@ namespace sogen::test
         };
     }
 
-    // Windows 11 26100 原生临时 DC 的结果；同时核验了 native/WoW64 gdi32 的共享属性和选字批记录布局。
+    // Windows 11 build 26100 results for a temporary DC, with shared attributes and font-selection batch records checked on native and WoW64.
     TEST_P(GdiCharsetTest, ReportsSelectedCharsetAndUpdatesClientCodePageCache)
     {
         const std::array rows{

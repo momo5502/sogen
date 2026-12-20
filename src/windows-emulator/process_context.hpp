@@ -184,7 +184,7 @@ namespace sogen
     struct gdi_dc_state
     {
         uint32_t selected_bitmap{};
-        // gdi32 可先写共享字体槽；这里保存批处理同步后的内核选择，用于返回旧字体。
+        // gdi32 can update the shared font slot before the batch flush; keep the kernel selection for returning the previous font.
         uint32_t selected_font{};
         hwnd target_window{};
         int32_t current_x{};

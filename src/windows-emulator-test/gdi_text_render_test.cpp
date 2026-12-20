@@ -1,11 +1,9 @@
-#include "emulation_test_utils.hpp"
+#include "std_include.hpp"
 #include "code_page_test_utils.hpp"
 #include "gdi_font_test_utils.hpp"
 
 #include <gdi_font_manager.hpp>
-#include <syscall_utils.hpp>
 
-#include <atomic>
 #include <fstream>
 
 namespace sogen::syscalls
