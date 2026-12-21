@@ -5,6 +5,10 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 100
+    groups:
+      submodule-dependencies:
+        patterns:
+          - "*"
     ignore:
       # Submodule updates follow the newest tag without version filtering, so 4.x cannot be excluded on its own.
       # Mbed TLS 4.x no longer commits its generated sources (building it needs Perl and Jinja2), so the 3.6 LTS
@@ -16,12 +20,20 @@ updates:
     schedule:
       interval: monthly
     open-pull-requests-limit: 100
+    groups:
+      github-actions-dependencies:
+        patterns:
+          - "*"
 
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
       interval: monthly
     open-pull-requests-limit: 100
+    groups:
+      pip-dependencies:
+        patterns:
+          - "*"
 
   - package-ecosystem: "npm"
     directory: "/page"
@@ -37,8 +49,22 @@ updates:
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major"]
 
+  - package-ecosystem: "pub"
+    directory: "/app"
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 100
+    groups:
+      flutter-dependencies:
+        patterns:
+          - "*"
+
   - package-ecosystem: "cargo"
     directory: "/src/backends/icicle-emulator/icicle-bridge/"
     schedule:
       interval: monthly
     open-pull-requests-limit: 100
+    groups:
+      icicle-dependencies:
+        patterns:
+          - "*"
