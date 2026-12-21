@@ -4,7 +4,7 @@
 
 import * as flatbuffers from 'flatbuffers';
 
-import { State } from '../debugger/state.js';
+import { State } from './state.js';
 
 
 export class GetStateResponse implements flatbuffers.IUnpackableObject<GetStateResponseT> {

@@ -4,25 +4,25 @@
 
 import * as flatbuffers from 'flatbuffers';
 
-import { ApplicationExit, ApplicationExitT } from '../debugger/application-exit.js';
-import { DebugCommandRequest, DebugCommandRequestT } from '../debugger/debug-command-request.js';
-import { DebugCommandResponse, DebugCommandResponseT } from '../debugger/debug-command-response.js';
-import { EmulationStatus, EmulationStatusT } from '../debugger/emulation-status.js';
-import { Event, unionToEvent, unionListToEvent } from '../debugger/event.js';
-import { GetMemoryRegionsRequest, GetMemoryRegionsRequestT } from '../debugger/get-memory-regions-request.js';
-import { GetMemoryRegionsResponse, GetMemoryRegionsResponseT } from '../debugger/get-memory-regions-response.js';
-import { GetStateRequest, GetStateRequestT } from '../debugger/get-state-request.js';
-import { GetStateResponse, GetStateResponseT } from '../debugger/get-state-response.js';
-import { PauseRequest, PauseRequestT } from '../debugger/pause-request.js';
-import { ReadMemoryRequest, ReadMemoryRequestT } from '../debugger/read-memory-request.js';
-import { ReadMemoryResponse, ReadMemoryResponseT } from '../debugger/read-memory-response.js';
-import { ReadRegisterRequest, ReadRegisterRequestT } from '../debugger/read-register-request.js';
-import { ReadRegisterResponse, ReadRegisterResponseT } from '../debugger/read-register-response.js';
-import { RunRequest, RunRequestT } from '../debugger/run-request.js';
-import { WriteMemoryRequest, WriteMemoryRequestT } from '../debugger/write-memory-request.js';
-import { WriteMemoryResponse, WriteMemoryResponseT } from '../debugger/write-memory-response.js';
-import { WriteRegisterRequest, WriteRegisterRequestT } from '../debugger/write-register-request.js';
-import { WriteRegisterResponse, WriteRegisterResponseT } from '../debugger/write-register-response.js';
+import { ApplicationExit, ApplicationExitT } from './application-exit.js';
+import { DebugCommandRequest, DebugCommandRequestT } from './debug-command-request.js';
+import { DebugCommandResponse, DebugCommandResponseT } from './debug-command-response.js';
+import { EmulationStatus, EmulationStatusT } from './emulation-status.js';
+import { Event, unionToEvent, unionListToEvent } from './event.js';
+import { GetMemoryRegionsRequest, GetMemoryRegionsRequestT } from './get-memory-regions-request.js';
+import { GetMemoryRegionsResponse, GetMemoryRegionsResponseT } from './get-memory-regions-response.js';
+import { GetStateRequest, GetStateRequestT } from './get-state-request.js';
+import { GetStateResponse, GetStateResponseT } from './get-state-response.js';
+import { PauseRequest, PauseRequestT } from './pause-request.js';
+import { ReadMemoryRequest, ReadMemoryRequestT } from './read-memory-request.js';
+import { ReadMemoryResponse, ReadMemoryResponseT } from './read-memory-response.js';
+import { ReadRegisterRequest, ReadRegisterRequestT } from './read-register-request.js';
+import { ReadRegisterResponse, ReadRegisterResponseT } from './read-register-response.js';
+import { RunRequest, RunRequestT } from './run-request.js';
+import { WriteMemoryRequest, WriteMemoryRequestT } from './write-memory-request.js';
+import { WriteMemoryResponse, WriteMemoryResponseT } from './write-memory-response.js';
+import { WriteRegisterRequest, WriteRegisterRequestT } from './write-register-request.js';
+import { WriteRegisterResponse, WriteRegisterResponseT } from './write-register-response.js';
 
 
 export class DebugEvent implements flatbuffers.IUnpackableObject<DebugEventT> {

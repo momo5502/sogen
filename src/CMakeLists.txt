@@ -1,3 +1,5 @@
+add_custom_target(generate-flatbuffer)
+
 add_subdirectory(common)
 add_subdirectory(version)
 add_subdirectory(gpu-bridge-protocol)

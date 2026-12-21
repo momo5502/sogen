@@ -8,9 +8,9 @@
 
 // Ensure the included flatbuffers.h is the same version as when this file was
 // generated, otherwise it may not be compatible.
-static_assert(FLATBUFFERS_VERSION_MAJOR == 25 &&
+static_assert(FLATBUFFERS_VERSION_MAJOR == 26 &&
               FLATBUFFERS_VERSION_MINOR == 12 &&
-              FLATBUFFERS_VERSION_REVISION == 19,
+              FLATBUFFERS_VERSION_REVISION == 11,
              "Non-compatible flatbuffers version included");
 
 namespace Debugger {
@@ -577,308 +577,6 @@ inline ::flatbuffers::Offset<GetStateRequest> CreateGetStateRequest(
 }
 
 ::flatbuffers::Offset<GetStateRequest> CreateGetStateRequest(::flatbuffers::FlatBufferBuilder &_fbb, const GetStateRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
-
-struct GetMemoryRegionsRequestT : public ::flatbuffers::NativeTable {
-  typedef GetMemoryRegionsRequest TableType;
-};
-
-struct GetMemoryRegionsRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
-  typedef GetMemoryRegionsRequestT NativeTableType;
-  typedef GetMemoryRegionsRequestBuilder Builder;
-  template <bool B = false>
-  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
-    return VerifyTableStart(verifier) &&
-           verifier.EndTable();
-  }
-  GetMemoryRegionsRequestT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
-  void UnPackTo(GetMemoryRegionsRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
-  static ::flatbuffers::Offset<GetMemoryRegionsRequest> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
-};
-
-struct GetMemoryRegionsRequestBuilder {
-  typedef GetMemoryRegionsRequest Table;
-  ::flatbuffers::FlatBufferBuilder &fbb_;
-  ::flatbuffers::uoffset_t start_;
-  explicit GetMemoryRegionsRequestBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
-        : fbb_(_fbb) {
-    start_ = fbb_.StartTable();
-  }
-  ::flatbuffers::Offset<GetMemoryRegionsRequest> Finish() {
-    const auto end = fbb_.EndTable(start_);
-    auto o = ::flatbuffers::Offset<GetMemoryRegionsRequest>(end);
-    return o;
-  }
-};
-
-inline ::flatbuffers::Offset<GetMemoryRegionsRequest> CreateGetMemoryRegionsRequest(
-    ::flatbuffers::FlatBufferBuilder &_fbb) {
-  GetMemoryRegionsRequestBuilder builder_(_fbb);
-  return builder_.Finish();
-}
-
-::flatbuffers::Offset<GetMemoryRegionsRequest> CreateGetMemoryRegionsRequest(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
-
-struct GetMemoryRegionsResponseT : public ::flatbuffers::NativeTable {
-  typedef GetMemoryRegionsResponse TableType;
-  std::vector<uint8_t> regions{};
-};
-
-struct GetMemoryRegionsResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
-  typedef GetMemoryRegionsResponseT NativeTableType;
-  typedef GetMemoryRegionsResponseBuilder Builder;
-  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
-    VT_REGIONS = 4
-  };
-  const ::flatbuffers::Vector<uint8_t> *regions() const {
-    return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_REGIONS);
-  }
-  ::flatbuffers::Vector<uint8_t> *mutable_regions() {
-    return GetPointer<::flatbuffers::Vector<uint8_t> *>(VT_REGIONS);
-  }
-  template <bool B = false>
-  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
-    return VerifyTableStart(verifier) &&
-           VerifyOffset(verifier, VT_REGIONS) &&
-           verifier.VerifyVector(regions()) &&
-           verifier.EndTable();
-  }
-  GetMemoryRegionsResponseT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
-  void UnPackTo(GetMemoryRegionsResponseT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
-  static ::flatbuffers::Offset<GetMemoryRegionsResponse> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsResponseT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
-};
-
-struct GetMemoryRegionsResponseBuilder {
-  typedef GetMemoryRegionsResponse Table;
-  ::flatbuffers::FlatBufferBuilder &fbb_;
-  ::flatbuffers::uoffset_t start_;
-  void add_regions(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> regions) {
-    fbb_.AddOffset(GetMemoryRegionsResponse::VT_REGIONS, regions);
-  }
-  explicit GetMemoryRegionsResponseBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
-        : fbb_(_fbb) {
-    start_ = fbb_.StartTable();
-  }
-  ::flatbuffers::Offset<GetMemoryRegionsResponse> Finish() {
-    const auto end = fbb_.EndTable(start_);
-    auto o = ::flatbuffers::Offset<GetMemoryRegionsResponse>(end);
-    return o;
-  }
-};
-
-inline ::flatbuffers::Offset<GetMemoryRegionsResponse> CreateGetMemoryRegionsResponse(
-    ::flatbuffers::FlatBufferBuilder &_fbb,
-    ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> regions = 0) {
-  GetMemoryRegionsResponseBuilder builder_(_fbb);
-  builder_.add_regions(regions);
-  return builder_.Finish();
-}
-
-inline ::flatbuffers::Offset<GetMemoryRegionsResponse> CreateGetMemoryRegionsResponseDirect(
-    ::flatbuffers::FlatBufferBuilder &_fbb,
-    const std::vector<uint8_t> *regions = nullptr) {
-  auto regions__ = regions ? _fbb.CreateVector<uint8_t>(*regions) : 0;
-  return Debugger::CreateGetMemoryRegionsResponse(
-      _fbb,
-      regions__);
-}
-
-::flatbuffers::Offset<GetMemoryRegionsResponse> CreateGetMemoryRegionsResponse(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
-
-struct DebugCommandRequestT : public ::flatbuffers::NativeTable {
-  typedef DebugCommandRequest TableType;
-  uint32_t id = 0;
-  uint32_t kind = 0;
-  std::vector<uint8_t> payload{};
-};
-
-struct DebugCommandRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
-  typedef DebugCommandRequestT NativeTableType;
-  typedef DebugCommandRequestBuilder Builder;
-  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
-    VT_ID = 4,
-    VT_KIND = 6,
-    VT_PAYLOAD = 8
-  };
-  uint32_t id() const {
-    return GetField<uint32_t>(VT_ID, 0);
-  }
-  bool mutate_id(uint32_t _id = 0) {
-    return SetField<uint32_t>(VT_ID, _id, 0);
-  }
-  uint32_t kind() const {
-    return GetField<uint32_t>(VT_KIND, 0);
-  }
-  bool mutate_kind(uint32_t _kind = 0) {
-    return SetField<uint32_t>(VT_KIND, _kind, 0);
-  }
-  const ::flatbuffers::Vector<uint8_t> *payload() const {
-    return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_PAYLOAD);
-  }
-  ::flatbuffers::Vector<uint8_t> *mutable_payload() {
-    return GetPointer<::flatbuffers::Vector<uint8_t> *>(VT_PAYLOAD);
-  }
-  template <bool B = false>
-  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
-    return VerifyTableStart(verifier) &&
-           VerifyField<uint32_t>(verifier, VT_ID, 4) &&
-           VerifyField<uint32_t>(verifier, VT_KIND, 4) &&
-           VerifyOffset(verifier, VT_PAYLOAD) &&
-           verifier.VerifyVector(payload()) &&
-           verifier.EndTable();
-  }
-  DebugCommandRequestT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
-  void UnPackTo(DebugCommandRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
-  static ::flatbuffers::Offset<DebugCommandRequest> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
-};
-
-struct DebugCommandRequestBuilder {
-  typedef DebugCommandRequest Table;
-  ::flatbuffers::FlatBufferBuilder &fbb_;
-  ::flatbuffers::uoffset_t start_;
-  void add_id(uint32_t id) {
-    fbb_.AddElement<uint32_t>(DebugCommandRequest::VT_ID, id, 0);
-  }
-  void add_kind(uint32_t kind) {
-    fbb_.AddElement<uint32_t>(DebugCommandRequest::VT_KIND, kind, 0);
-  }
-  void add_payload(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> payload) {
-    fbb_.AddOffset(DebugCommandRequest::VT_PAYLOAD, payload);
-  }
-  explicit DebugCommandRequestBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
-        : fbb_(_fbb) {
-    start_ = fbb_.StartTable();
-  }
-  ::flatbuffers::Offset<DebugCommandRequest> Finish() {
-    const auto end = fbb_.EndTable(start_);
-    auto o = ::flatbuffers::Offset<DebugCommandRequest>(end);
-    return o;
-  }
-};
-
-inline ::flatbuffers::Offset<DebugCommandRequest> CreateDebugCommandRequest(
-    ::flatbuffers::FlatBufferBuilder &_fbb,
-    uint32_t id = 0,
-    uint32_t kind = 0,
-    ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> payload = 0) {
-  DebugCommandRequestBuilder builder_(_fbb);
-  builder_.add_payload(payload);
-  builder_.add_kind(kind);
-  builder_.add_id(id);
-  return builder_.Finish();
-}
-
-inline ::flatbuffers::Offset<DebugCommandRequest> CreateDebugCommandRequestDirect(
-    ::flatbuffers::FlatBufferBuilder &_fbb,
-    uint32_t id = 0,
-    uint32_t kind = 0,
-    const std::vector<uint8_t> *payload = nullptr) {
-  auto payload__ = payload ? _fbb.CreateVector<uint8_t>(*payload) : 0;
-  return Debugger::CreateDebugCommandRequest(
-      _fbb,
-      id,
-      kind,
-      payload__);
-}
-
-::flatbuffers::Offset<DebugCommandRequest> CreateDebugCommandRequest(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
-
-struct DebugCommandResponseT : public ::flatbuffers::NativeTable {
-  typedef DebugCommandResponse TableType;
-  uint32_t id = 0;
-  bool ok = false;
-  std::vector<uint8_t> payload{};
-};
-
-struct DebugCommandResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
-  typedef DebugCommandResponseT NativeTableType;
-  typedef DebugCommandResponseBuilder Builder;
-  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
-    VT_ID = 4,
-    VT_OK = 6,
-    VT_PAYLOAD = 8
-  };
-  uint32_t id() const {
-    return GetField<uint32_t>(VT_ID, 0);
-  }
-  bool mutate_id(uint32_t _id = 0) {
-    return SetField<uint32_t>(VT_ID, _id, 0);
-  }
-  bool ok() const {
-    return GetField<uint8_t>(VT_OK, 0) != 0;
-  }
-  bool mutate_ok(bool _ok = 0) {
-    return SetField<uint8_t>(VT_OK, static_cast<uint8_t>(_ok), 0);
-  }
-  const ::flatbuffers::Vector<uint8_t> *payload() const {
-    return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_PAYLOAD);
-  }
-  ::flatbuffers::Vector<uint8_t> *mutable_payload() {
-    return GetPointer<::flatbuffers::Vector<uint8_t> *>(VT_PAYLOAD);
-  }
-  template <bool B = false>
-  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
-    return VerifyTableStart(verifier) &&
-           VerifyField<uint32_t>(verifier, VT_ID, 4) &&
-           VerifyField<uint8_t>(verifier, VT_OK, 1) &&
-           VerifyOffset(verifier, VT_PAYLOAD) &&
-           verifier.VerifyVector(payload()) &&
-           verifier.EndTable();
-  }
-  DebugCommandResponseT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
-  void UnPackTo(DebugCommandResponseT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
-  static ::flatbuffers::Offset<DebugCommandResponse> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandResponseT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
-};
-
-struct DebugCommandResponseBuilder {
-  typedef DebugCommandResponse Table;
-  ::flatbuffers::FlatBufferBuilder &fbb_;
-  ::flatbuffers::uoffset_t start_;
-  void add_id(uint32_t id) {
-    fbb_.AddElement<uint32_t>(DebugCommandResponse::VT_ID, id, 0);
-  }
-  void add_ok(bool ok) {
-    fbb_.AddElement<uint8_t>(DebugCommandResponse::VT_OK, static_cast<uint8_t>(ok), 0);
-  }
-  void add_payload(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> payload) {
-    fbb_.AddOffset(DebugCommandResponse::VT_PAYLOAD, payload);
-  }
-  explicit DebugCommandResponseBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
-        : fbb_(_fbb) {
-    start_ = fbb_.StartTable();
-  }
-  ::flatbuffers::Offset<DebugCommandResponse> Finish() {
-    const auto end = fbb_.EndTable(start_);
-    auto o = ::flatbuffers::Offset<DebugCommandResponse>(end);
-    return o;
-  }
-};
-
-inline ::flatbuffers::Offset<DebugCommandResponse> CreateDebugCommandResponse(
-    ::flatbuffers::FlatBufferBuilder &_fbb,
-    uint32_t id = 0,
-    bool ok = false,
-    ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> payload = 0) {
-  DebugCommandResponseBuilder builder_(_fbb);
-  builder_.add_payload(payload);
-  builder_.add_id(id);
-  builder_.add_ok(ok);
-  return builder_.Finish();
-}
-
-inline ::flatbuffers::Offset<DebugCommandResponse> CreateDebugCommandResponseDirect(
-    ::flatbuffers::FlatBufferBuilder &_fbb,
-    uint32_t id = 0,
-    bool ok = false,
-    const std::vector<uint8_t> *payload = nullptr) {
-  auto payload__ = payload ? _fbb.CreateVector<uint8_t>(*payload) : 0;
-  return Debugger::CreateDebugCommandResponse(
-      _fbb,
-      id,
-      ok,
-      payload__);
-}
-
-::flatbuffers::Offset<DebugCommandResponse> CreateDebugCommandResponse(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
 
 struct GetStateResponseT : public ::flatbuffers::NativeTable {
   typedef GetStateResponse TableType;
@@ -1808,6 +1506,308 @@ inline ::flatbuffers::Offset<EmulationStatus> CreateEmulationStatus(
 
 ::flatbuffers::Offset<EmulationStatus> CreateEmulationStatus(::flatbuffers::FlatBufferBuilder &_fbb, const EmulationStatusT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
 
+struct GetMemoryRegionsRequestT : public ::flatbuffers::NativeTable {
+  typedef GetMemoryRegionsRequest TableType;
+};
+
+struct GetMemoryRegionsRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef GetMemoryRegionsRequestT NativeTableType;
+  typedef GetMemoryRegionsRequestBuilder Builder;
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           verifier.EndTable();
+  }
+  GetMemoryRegionsRequestT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  void UnPackTo(GetMemoryRegionsRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  static ::flatbuffers::Offset<GetMemoryRegionsRequest> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+};
+
+struct GetMemoryRegionsRequestBuilder {
+  typedef GetMemoryRegionsRequest Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  explicit GetMemoryRegionsRequestBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<GetMemoryRegionsRequest> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<GetMemoryRegionsRequest>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<GetMemoryRegionsRequest> CreateGetMemoryRegionsRequest(
+    ::flatbuffers::FlatBufferBuilder &_fbb) {
+  GetMemoryRegionsRequestBuilder builder_(_fbb);
+  return builder_.Finish();
+}
+
+::flatbuffers::Offset<GetMemoryRegionsRequest> CreateGetMemoryRegionsRequest(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+
+struct GetMemoryRegionsResponseT : public ::flatbuffers::NativeTable {
+  typedef GetMemoryRegionsResponse TableType;
+  std::vector<uint8_t> regions{};
+};
+
+struct GetMemoryRegionsResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef GetMemoryRegionsResponseT NativeTableType;
+  typedef GetMemoryRegionsResponseBuilder Builder;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_REGIONS = 4
+  };
+  const ::flatbuffers::Vector<uint8_t> *regions() const {
+    return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_REGIONS);
+  }
+  ::flatbuffers::Vector<uint8_t> *mutable_regions() {
+    return GetPointer<::flatbuffers::Vector<uint8_t> *>(VT_REGIONS);
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyOffset(verifier, VT_REGIONS) &&
+           verifier.VerifyVector(regions()) &&
+           verifier.EndTable();
+  }
+  GetMemoryRegionsResponseT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  void UnPackTo(GetMemoryRegionsResponseT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  static ::flatbuffers::Offset<GetMemoryRegionsResponse> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsResponseT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+};
+
+struct GetMemoryRegionsResponseBuilder {
+  typedef GetMemoryRegionsResponse Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_regions(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> regions) {
+    fbb_.AddOffset(GetMemoryRegionsResponse::VT_REGIONS, regions);
+  }
+  explicit GetMemoryRegionsResponseBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<GetMemoryRegionsResponse> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<GetMemoryRegionsResponse>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<GetMemoryRegionsResponse> CreateGetMemoryRegionsResponse(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> regions = 0) {
+  GetMemoryRegionsResponseBuilder builder_(_fbb);
+  builder_.add_regions(regions);
+  return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<GetMemoryRegionsResponse> CreateGetMemoryRegionsResponseDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    const std::vector<uint8_t> *regions = nullptr) {
+  auto regions__ = regions ? _fbb.CreateVector<uint8_t>(*regions) : 0;
+  return Debugger::CreateGetMemoryRegionsResponse(
+      _fbb,
+      regions__);
+}
+
+::flatbuffers::Offset<GetMemoryRegionsResponse> CreateGetMemoryRegionsResponse(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+
+struct DebugCommandRequestT : public ::flatbuffers::NativeTable {
+  typedef DebugCommandRequest TableType;
+  uint32_t id = 0;
+  uint32_t kind = 0;
+  std::vector<uint8_t> payload{};
+};
+
+struct DebugCommandRequest FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef DebugCommandRequestT NativeTableType;
+  typedef DebugCommandRequestBuilder Builder;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_ID = 4,
+    VT_KIND = 6,
+    VT_PAYLOAD = 8
+  };
+  uint32_t id() const {
+    return GetField<uint32_t>(VT_ID, 0);
+  }
+  bool mutate_id(uint32_t _id = 0) {
+    return SetField<uint32_t>(VT_ID, _id, 0);
+  }
+  uint32_t kind() const {
+    return GetField<uint32_t>(VT_KIND, 0);
+  }
+  bool mutate_kind(uint32_t _kind = 0) {
+    return SetField<uint32_t>(VT_KIND, _kind, 0);
+  }
+  const ::flatbuffers::Vector<uint8_t> *payload() const {
+    return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_PAYLOAD);
+  }
+  ::flatbuffers::Vector<uint8_t> *mutable_payload() {
+    return GetPointer<::flatbuffers::Vector<uint8_t> *>(VT_PAYLOAD);
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<uint32_t>(verifier, VT_ID, 4) &&
+           VerifyField<uint32_t>(verifier, VT_KIND, 4) &&
+           VerifyOffset(verifier, VT_PAYLOAD) &&
+           verifier.VerifyVector(payload()) &&
+           verifier.EndTable();
+  }
+  DebugCommandRequestT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  void UnPackTo(DebugCommandRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  static ::flatbuffers::Offset<DebugCommandRequest> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+};
+
+struct DebugCommandRequestBuilder {
+  typedef DebugCommandRequest Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_id(uint32_t id) {
+    fbb_.AddElement<uint32_t>(DebugCommandRequest::VT_ID, id, 0);
+  }
+  void add_kind(uint32_t kind) {
+    fbb_.AddElement<uint32_t>(DebugCommandRequest::VT_KIND, kind, 0);
+  }
+  void add_payload(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> payload) {
+    fbb_.AddOffset(DebugCommandRequest::VT_PAYLOAD, payload);
+  }
+  explicit DebugCommandRequestBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<DebugCommandRequest> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<DebugCommandRequest>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<DebugCommandRequest> CreateDebugCommandRequest(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint32_t id = 0,
+    uint32_t kind = 0,
+    ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> payload = 0) {
+  DebugCommandRequestBuilder builder_(_fbb);
+  builder_.add_payload(payload);
+  builder_.add_kind(kind);
+  builder_.add_id(id);
+  return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<DebugCommandRequest> CreateDebugCommandRequestDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint32_t id = 0,
+    uint32_t kind = 0,
+    const std::vector<uint8_t> *payload = nullptr) {
+  auto payload__ = payload ? _fbb.CreateVector<uint8_t>(*payload) : 0;
+  return Debugger::CreateDebugCommandRequest(
+      _fbb,
+      id,
+      kind,
+      payload__);
+}
+
+::flatbuffers::Offset<DebugCommandRequest> CreateDebugCommandRequest(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+
+struct DebugCommandResponseT : public ::flatbuffers::NativeTable {
+  typedef DebugCommandResponse TableType;
+  uint32_t id = 0;
+  bool ok = false;
+  std::vector<uint8_t> payload{};
+};
+
+struct DebugCommandResponse FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
+  typedef DebugCommandResponseT NativeTableType;
+  typedef DebugCommandResponseBuilder Builder;
+  enum FlatBuffersVTableOffset FLATBUFFERS_VTABLE_UNDERLYING_TYPE {
+    VT_ID = 4,
+    VT_OK = 6,
+    VT_PAYLOAD = 8
+  };
+  uint32_t id() const {
+    return GetField<uint32_t>(VT_ID, 0);
+  }
+  bool mutate_id(uint32_t _id = 0) {
+    return SetField<uint32_t>(VT_ID, _id, 0);
+  }
+  bool ok() const {
+    return GetField<uint8_t>(VT_OK, 0) != 0;
+  }
+  bool mutate_ok(bool _ok = 0) {
+    return SetField<uint8_t>(VT_OK, static_cast<uint8_t>(_ok), 0);
+  }
+  const ::flatbuffers::Vector<uint8_t> *payload() const {
+    return GetPointer<const ::flatbuffers::Vector<uint8_t> *>(VT_PAYLOAD);
+  }
+  ::flatbuffers::Vector<uint8_t> *mutable_payload() {
+    return GetPointer<::flatbuffers::Vector<uint8_t> *>(VT_PAYLOAD);
+  }
+  template <bool B = false>
+  bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
+    return VerifyTableStart(verifier) &&
+           VerifyField<uint32_t>(verifier, VT_ID, 4) &&
+           VerifyField<uint8_t>(verifier, VT_OK, 1) &&
+           VerifyOffset(verifier, VT_PAYLOAD) &&
+           verifier.VerifyVector(payload()) &&
+           verifier.EndTable();
+  }
+  DebugCommandResponseT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  void UnPackTo(DebugCommandResponseT *_o, const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
+  static ::flatbuffers::Offset<DebugCommandResponse> Pack(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandResponseT* _o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+};
+
+struct DebugCommandResponseBuilder {
+  typedef DebugCommandResponse Table;
+  ::flatbuffers::FlatBufferBuilder &fbb_;
+  ::flatbuffers::uoffset_t start_;
+  void add_id(uint32_t id) {
+    fbb_.AddElement<uint32_t>(DebugCommandResponse::VT_ID, id, 0);
+  }
+  void add_ok(bool ok) {
+    fbb_.AddElement<uint8_t>(DebugCommandResponse::VT_OK, static_cast<uint8_t>(ok), 0);
+  }
+  void add_payload(::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> payload) {
+    fbb_.AddOffset(DebugCommandResponse::VT_PAYLOAD, payload);
+  }
+  explicit DebugCommandResponseBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
+        : fbb_(_fbb) {
+    start_ = fbb_.StartTable();
+  }
+  ::flatbuffers::Offset<DebugCommandResponse> Finish() {
+    const auto end = fbb_.EndTable(start_);
+    auto o = ::flatbuffers::Offset<DebugCommandResponse>(end);
+    return o;
+  }
+};
+
+inline ::flatbuffers::Offset<DebugCommandResponse> CreateDebugCommandResponse(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint32_t id = 0,
+    bool ok = false,
+    ::flatbuffers::Offset<::flatbuffers::Vector<uint8_t>> payload = 0) {
+  DebugCommandResponseBuilder builder_(_fbb);
+  builder_.add_payload(payload);
+  builder_.add_id(id);
+  builder_.add_ok(ok);
+  return builder_.Finish();
+}
+
+inline ::flatbuffers::Offset<DebugCommandResponse> CreateDebugCommandResponseDirect(
+    ::flatbuffers::FlatBufferBuilder &_fbb,
+    uint32_t id = 0,
+    bool ok = false,
+    const std::vector<uint8_t> *payload = nullptr) {
+  auto payload__ = payload ? _fbb.CreateVector<uint8_t>(*payload) : 0;
+  return Debugger::CreateDebugCommandResponse(
+      _fbb,
+      id,
+      ok,
+      payload__);
+}
+
+::flatbuffers::Offset<DebugCommandResponse> CreateDebugCommandResponse(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
+
 struct DebugEventT : public ::flatbuffers::NativeTable {
   typedef DebugEvent TableType;
   Debugger::EventUnion event{};
@@ -2150,119 +2150,6 @@ inline ::flatbuffers::Offset<GetStateRequest> GetStateRequest::Pack(::flatbuffer
   struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const GetStateRequestT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
   return Debugger::CreateGetStateRequest(
       _fbb);
-}
-
-inline GetMemoryRegionsRequestT *GetMemoryRegionsRequest::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
-  auto _o = std::unique_ptr<GetMemoryRegionsRequestT>(new GetMemoryRegionsRequestT());
-  UnPackTo(_o.get(), _resolver);
-  return _o.release();
-}
-
-inline void GetMemoryRegionsRequest::UnPackTo(GetMemoryRegionsRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
-  (void)_o;
-  (void)_resolver;
-}
-
-inline ::flatbuffers::Offset<GetMemoryRegionsRequest> CreateGetMemoryRegionsRequest(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
-  return GetMemoryRegionsRequest::Pack(_fbb, _o, _rehasher);
-}
-
-inline ::flatbuffers::Offset<GetMemoryRegionsRequest> GetMemoryRegionsRequest::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
-  (void)_rehasher;
-  (void)_o;
-  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const GetMemoryRegionsRequestT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
-  return Debugger::CreateGetMemoryRegionsRequest(
-      _fbb);
-}
-
-inline GetMemoryRegionsResponseT *GetMemoryRegionsResponse::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
-  auto _o = std::unique_ptr<GetMemoryRegionsResponseT>(new GetMemoryRegionsResponseT());
-  UnPackTo(_o.get(), _resolver);
-  return _o.release();
-}
-
-inline void GetMemoryRegionsResponse::UnPackTo(GetMemoryRegionsResponseT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
-  (void)_o;
-  (void)_resolver;
-  { auto _e = regions(); if (_e) { _o->regions.resize(_e->size()); std::copy(_e->begin(), _e->end(), _o->regions.begin()); } }
-}
-
-inline ::flatbuffers::Offset<GetMemoryRegionsResponse> CreateGetMemoryRegionsResponse(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
-  return GetMemoryRegionsResponse::Pack(_fbb, _o, _rehasher);
-}
-
-inline ::flatbuffers::Offset<GetMemoryRegionsResponse> GetMemoryRegionsResponse::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsResponseT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
-  (void)_rehasher;
-  (void)_o;
-  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const GetMemoryRegionsResponseT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
-  auto _regions = _o->regions.size() ? _fbb.CreateVector(_o->regions) : 0;
-  return Debugger::CreateGetMemoryRegionsResponse(
-      _fbb,
-      _regions);
-}
-
-inline DebugCommandRequestT *DebugCommandRequest::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
-  auto _o = std::unique_ptr<DebugCommandRequestT>(new DebugCommandRequestT());
-  UnPackTo(_o.get(), _resolver);
-  return _o.release();
-}
-
-inline void DebugCommandRequest::UnPackTo(DebugCommandRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
-  (void)_o;
-  (void)_resolver;
-  { auto _e = id(); _o->id = _e; }
-  { auto _e = kind(); _o->kind = _e; }
-  { auto _e = payload(); if (_e) { _o->payload.resize(_e->size()); std::copy(_e->begin(), _e->end(), _o->payload.begin()); } }
-}
-
-inline ::flatbuffers::Offset<DebugCommandRequest> CreateDebugCommandRequest(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
-  return DebugCommandRequest::Pack(_fbb, _o, _rehasher);
-}
-
-inline ::flatbuffers::Offset<DebugCommandRequest> DebugCommandRequest::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
-  (void)_rehasher;
-  (void)_o;
-  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const DebugCommandRequestT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
-  auto _id = _o->id;
-  auto _kind = _o->kind;
-  auto _payload = _o->payload.size() ? _fbb.CreateVector(_o->payload) : 0;
-  return Debugger::CreateDebugCommandRequest(
-      _fbb,
-      _id,
-      _kind,
-      _payload);
-}
-
-inline DebugCommandResponseT *DebugCommandResponse::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
-  auto _o = std::unique_ptr<DebugCommandResponseT>(new DebugCommandResponseT());
-  UnPackTo(_o.get(), _resolver);
-  return _o.release();
-}
-
-inline void DebugCommandResponse::UnPackTo(DebugCommandResponseT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
-  (void)_o;
-  (void)_resolver;
-  { auto _e = id(); _o->id = _e; }
-  { auto _e = ok(); _o->ok = _e; }
-  { auto _e = payload(); if (_e) { _o->payload.resize(_e->size()); std::copy(_e->begin(), _e->end(), _o->payload.begin()); } }
-}
-
-inline ::flatbuffers::Offset<DebugCommandResponse> CreateDebugCommandResponse(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
-  return DebugCommandResponse::Pack(_fbb, _o, _rehasher);
-}
-
-inline ::flatbuffers::Offset<DebugCommandResponse> DebugCommandResponse::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandResponseT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
-  (void)_rehasher;
-  (void)_o;
-  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const DebugCommandResponseT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
-  auto _id = _o->id;
-  auto _ok = _o->ok;
-  auto _payload = _o->payload.size() ? _fbb.CreateVector(_o->payload) : 0;
-  return Debugger::CreateDebugCommandResponse(
-      _fbb,
-      _id,
-      _ok,
-      _payload);
 }
 
 inline GetStateResponseT *GetStateResponse::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
@@ -2634,6 +2521,119 @@ inline ::flatbuffers::Offset<EmulationStatus> EmulationStatus::Pack(::flatbuffer
       _reserved_memory,
       _committed_memory,
       _executed_instructions);
+}
+
+inline GetMemoryRegionsRequestT *GetMemoryRegionsRequest::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
+  auto _o = std::unique_ptr<GetMemoryRegionsRequestT>(new GetMemoryRegionsRequestT());
+  UnPackTo(_o.get(), _resolver);
+  return _o.release();
+}
+
+inline void GetMemoryRegionsRequest::UnPackTo(GetMemoryRegionsRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
+  (void)_o;
+  (void)_resolver;
+}
+
+inline ::flatbuffers::Offset<GetMemoryRegionsRequest> CreateGetMemoryRegionsRequest(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  return GetMemoryRegionsRequest::Pack(_fbb, _o, _rehasher);
+}
+
+inline ::flatbuffers::Offset<GetMemoryRegionsRequest> GetMemoryRegionsRequest::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  (void)_rehasher;
+  (void)_o;
+  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const GetMemoryRegionsRequestT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
+  return Debugger::CreateGetMemoryRegionsRequest(
+      _fbb);
+}
+
+inline GetMemoryRegionsResponseT *GetMemoryRegionsResponse::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
+  auto _o = std::unique_ptr<GetMemoryRegionsResponseT>(new GetMemoryRegionsResponseT());
+  UnPackTo(_o.get(), _resolver);
+  return _o.release();
+}
+
+inline void GetMemoryRegionsResponse::UnPackTo(GetMemoryRegionsResponseT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
+  (void)_o;
+  (void)_resolver;
+  { auto _e = regions(); if (_e) { _o->regions.resize(_e->size()); std::copy(_e->begin(), _e->end(), _o->regions.begin()); } }
+}
+
+inline ::flatbuffers::Offset<GetMemoryRegionsResponse> CreateGetMemoryRegionsResponse(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  return GetMemoryRegionsResponse::Pack(_fbb, _o, _rehasher);
+}
+
+inline ::flatbuffers::Offset<GetMemoryRegionsResponse> GetMemoryRegionsResponse::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const GetMemoryRegionsResponseT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  (void)_rehasher;
+  (void)_o;
+  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const GetMemoryRegionsResponseT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
+  auto _regions = _o->regions.size() ? _fbb.CreateVector(_o->regions) : 0;
+  return Debugger::CreateGetMemoryRegionsResponse(
+      _fbb,
+      _regions);
+}
+
+inline DebugCommandRequestT *DebugCommandRequest::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
+  auto _o = std::unique_ptr<DebugCommandRequestT>(new DebugCommandRequestT());
+  UnPackTo(_o.get(), _resolver);
+  return _o.release();
+}
+
+inline void DebugCommandRequest::UnPackTo(DebugCommandRequestT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
+  (void)_o;
+  (void)_resolver;
+  { auto _e = id(); _o->id = _e; }
+  { auto _e = kind(); _o->kind = _e; }
+  { auto _e = payload(); if (_e) { _o->payload.resize(_e->size()); std::copy(_e->begin(), _e->end(), _o->payload.begin()); } }
+}
+
+inline ::flatbuffers::Offset<DebugCommandRequest> CreateDebugCommandRequest(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandRequestT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  return DebugCommandRequest::Pack(_fbb, _o, _rehasher);
+}
+
+inline ::flatbuffers::Offset<DebugCommandRequest> DebugCommandRequest::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandRequestT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  (void)_rehasher;
+  (void)_o;
+  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const DebugCommandRequestT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
+  auto _id = _o->id;
+  auto _kind = _o->kind;
+  auto _payload = _o->payload.size() ? _fbb.CreateVector(_o->payload) : 0;
+  return Debugger::CreateDebugCommandRequest(
+      _fbb,
+      _id,
+      _kind,
+      _payload);
+}
+
+inline DebugCommandResponseT *DebugCommandResponse::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {
+  auto _o = std::unique_ptr<DebugCommandResponseT>(new DebugCommandResponseT());
+  UnPackTo(_o.get(), _resolver);
+  return _o.release();
+}
+
+inline void DebugCommandResponse::UnPackTo(DebugCommandResponseT *_o, const ::flatbuffers::resolver_function_t *_resolver) const {
+  (void)_o;
+  (void)_resolver;
+  { auto _e = id(); _o->id = _e; }
+  { auto _e = ok(); _o->ok = _e; }
+  { auto _e = payload(); if (_e) { _o->payload.resize(_e->size()); std::copy(_e->begin(), _e->end(), _o->payload.begin()); } }
+}
+
+inline ::flatbuffers::Offset<DebugCommandResponse> CreateDebugCommandResponse(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandResponseT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  return DebugCommandResponse::Pack(_fbb, _o, _rehasher);
+}
+
+inline ::flatbuffers::Offset<DebugCommandResponse> DebugCommandResponse::Pack(::flatbuffers::FlatBufferBuilder &_fbb, const DebugCommandResponseT* _o, const ::flatbuffers::rehasher_function_t *_rehasher) {
+  (void)_rehasher;
+  (void)_o;
+  struct _VectorArgs { ::flatbuffers::FlatBufferBuilder *__fbb; const DebugCommandResponseT* __o; const ::flatbuffers::rehasher_function_t *__rehasher; } _va = { &_fbb, _o, _rehasher}; (void)_va;
+  auto _id = _o->id;
+  auto _ok = _o->ok;
+  auto _payload = _o->payload.size() ? _fbb.CreateVector(_o->payload) : 0;
+  return Debugger::CreateDebugCommandResponse(
+      _fbb,
+      _id,
+      _ok,
+      _payload);
 }
 
 inline DebugEventT *DebugEvent::UnPack(const ::flatbuffers::resolver_function_t *_resolver) const {

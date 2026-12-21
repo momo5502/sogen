@@ -26,3 +26,4 @@ add_custom_target(generate-process-manager-flatbuffer
   DEPENDS flatc
   COMMAND "$<TARGET_FILE:flatc>" --gen-object-api --filename-ext hxx --cpp -o "${CMAKE_CURRENT_LIST_DIR}" "${CMAKE_CURRENT_LIST_DIR}/process_protocol.fbs"
 )
+add_dependencies(generate-flatbuffer generate-process-manager-flatbuffer)
