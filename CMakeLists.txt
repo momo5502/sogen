@@ -166,8 +166,6 @@ sogen_targets_exclude_from_all(${EXTERNAL_TARGETS})
 sogen_targets_disable_warnings(${EXTERNAL_TARGETS})
 
 sogen_targets_expose_includes(${OWN_TARGETS})
-sogen_targets_set_warnings_as_errors(${OWN_TARGETS})
-sogen_targets_enable_clang_tidy(${OWN_TARGETS})
 
 if(SOGEN_ENABLE_PYTHON_BINDINGS)
   foreach(_nanobind_target
@@ -178,16 +176,11 @@ if(SOGEN_ENABLE_PYTHON_BINDINGS)
     nanobind-abi3-ft
   )
     if(TARGET ${_nanobind_target})
-      set_target_properties(${_nanobind_target} PROPERTIES
-        C_CLANG_TIDY ""
-        CXX_CLANG_TIDY ""
-      )
-
-      if(MSVC)
-        target_compile_options(${_nanobind_target} PRIVATE /W0)
-      else()
-        target_compile_options(${_nanobind_target} PRIVATE -w)
-      endif()
+      sogen_target_disable_warnings(${_nanobind_target})
+      sogen_target_skip_clang_tidy(${_nanobind_target})
     endif()
   endforeach()
 endif()
+
+sogen_targets_set_warnings_as_errors(${OWN_TARGETS})
+sogen_targets_enable_clang_tidy(${OWN_TARGETS})

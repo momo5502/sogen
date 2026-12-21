@@ -193,7 +193,7 @@ function(sogen_target_disable_warnings target)
     return()
   endif()
 
-  sogen_target_remove_compile_options(${target} /W3 -W3 /W4 -W4)
+  sogen_target_remove_compile_options(${target} /W1 -W1 /W2 -W2 /W3 -W3 /W4 -W4)
 
   if(MSVC)
     set(compile_options
