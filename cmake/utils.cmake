@@ -189,11 +189,14 @@ endfunction()
 
 function(sogen_target_disable_warnings target)
   get_target_property(target_type ${target} TYPE)
-  if(("${target_type}" STREQUAL "INTERFACE_LIBRARY") OR ("${target_type}" STREQUAL "UTILITY"))
+  if("${target_type}" STREQUAL "UTILITY")
     return()
   endif()
 
-  sogen_target_remove_compile_options(${target} /W3 -W3 /W4 -W4)
+  sogen_target_remove_compile_options(${target} /W1 -W1 /W2 -W2 /W3 -W3 /W4 -W4)
+  if("${target_type}" STREQUAL "INTERFACE_LIBRARY")
+    return()
+  endif()
 
   if(MSVC)
     set(compile_options
@@ -212,7 +215,11 @@ endfunction()
 ##########################################
 
 function(sogen_targets_disable_warnings)
-  foreach(target ${ARGV})
+  cmake_parse_arguments(PARSE_ARGV 0 args "" "" "EXCEPT")
+  foreach(target IN LISTS args_UNPARSED_ARGUMENTS)
+    if(target IN_LIST args_EXCEPT)
+      continue()
+    endif()
     sogen_target_disable_warnings(${target})
   endforeach()
 endfunction()
