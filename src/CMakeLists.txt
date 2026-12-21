@@ -1,3 +1,5 @@
+add_custom_target(generate-flatbuffer)
+
 add_subdirectory(common)
 add_subdirectory(version)
 add_subdirectory(gpu-bridge-protocol)
@@ -85,10 +87,4 @@ if(_SOGEN_BUILD_STANDALONE_TARGETS)
       endif()
     endforeach()
   endif()
-endif()
-
-add_custom_target(generate-flatbuffer)
-add_dependencies(generate-flatbuffer generate-process-manager-flatbuffer)
-if(TARGET generate-debugger-flatbuffer)
-  add_dependencies(generate-flatbuffer generate-debugger-flatbuffer)
 endif()
