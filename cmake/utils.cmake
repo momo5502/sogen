@@ -215,7 +215,11 @@ endfunction()
 ##########################################
 
 function(sogen_targets_disable_warnings)
-  foreach(target ${ARGV})
+  cmake_parse_arguments(PARSE_ARGV 0 args "" "" "EXCEPT")
+  foreach(target IN LISTS args_UNPARSED_ARGUMENTS)
+    if(target IN_LIST args_EXCEPT)
+      continue()
+    endif()
     sogen_target_disable_warnings(${target})
   endforeach()
 endfunction()

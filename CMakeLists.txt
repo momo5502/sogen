@@ -163,13 +163,9 @@ sogen_add_subdirectory_and_get_targets("src" OWN_TARGETS)
 sogen_targets_set_folder("dependencies" ${EXTERNAL_TARGETS})
 
 sogen_targets_exclude_from_all(${EXTERNAL_TARGETS})
-set(_external_warning_targets ${EXTERNAL_TARGETS})
-if(MSVC)
-  # Mbed TLS sets /W3 in its own CMAKE_C_FLAGS; adding /W0 would trigger D9025.
-  list(REMOVE_ITEM _external_warning_targets
-    sogen_mbedcrypto sogen_mbedx509 sogen_mbedtls sogen_everest sogen_p256m)
-endif()
-sogen_targets_disable_warnings(${_external_warning_targets})
+# Mbed TLS sets warning flags in its own CMAKE_C_FLAGS.
+sogen_targets_disable_warnings(${EXTERNAL_TARGETS} EXCEPT
+  sogen_mbedcrypto sogen_mbedx509 sogen_mbedtls sogen_everest sogen_p256m)
 
 sogen_targets_expose_includes(${OWN_TARGETS})
 
