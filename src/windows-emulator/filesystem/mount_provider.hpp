@@ -70,6 +70,7 @@ namespace sogen
         virtual open_result open(const windows_path& path, const std::u16string& mode) = 0;
         virtual NTSTATUS create_directory(const windows_path& path) = 0;
         virtual NTSTATUS rename(const windows_path& from, const windows_path& to) = 0;
+        virtual NTSTATUS link(const windows_path& existing, const windows_path& name, bool replace_if_exists) = 0;
         virtual NTSTATUS remove(const windows_path& path) = 0;
 
       private:

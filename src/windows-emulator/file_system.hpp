@@ -74,6 +74,7 @@ namespace sogen
         NTSTATUS create_directory(const windows_path& path);
         NTSTATUS create_directories(const windows_path& path);
         NTSTATUS rename(const windows_path& from, const windows_path& to);
+        NTSTATUS link(const windows_path& existing, const windows_path& name, bool replace_if_exists);
         NTSTATUS remove(const windows_path& path);
 
         std::shared_ptr<file_state> open_file_state(const windows_path& path);

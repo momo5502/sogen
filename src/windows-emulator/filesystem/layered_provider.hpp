@@ -116,6 +116,7 @@ namespace sogen
         open_result open(const windows_path& path, const std::u16string& mode) override;
         NTSTATUS create_directory(const windows_path& path) override;
         NTSTATUS rename(const windows_path& from, const windows_path& to) override;
+        NTSTATUS link(const windows_path& existing, const windows_path& name, bool replace_if_exists) override;
         NTSTATUS remove(const windows_path& path) override;
 
       private:
@@ -128,6 +129,7 @@ namespace sogen
         NTSTATUS create_directory_unchecked(const windows_path& path);
         NTSTATUS rename_unchecked(const windows_path& from, const windows_path& to);
         NTSTATUS remove_unchecked(const windows_path& path);
+        bool forget_removed_name(const windows_path& path, const struct compat_stat& upper);
         bool lower_visible(const windows_path& path) const;
         std::optional<struct compat_stat> lower_stat(const windows_path& path) const;
         NTSTATUS create_upper_parents(const windows_path& path);

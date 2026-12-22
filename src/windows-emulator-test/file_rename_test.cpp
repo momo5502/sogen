@@ -53,6 +53,16 @@ namespace sogen::test
 
             NTSTATUS rename(const std::u16string_view target, const bool replace_if_exists)
             {
+                return this->set_name(target, replace_if_exists, FileRenameInformation);
+            }
+
+            NTSTATUS link(const std::u16string_view target, const bool replace_if_exists)
+            {
+                return this->set_name(target, replace_if_exists, FileLinkInformation);
+            }
+
+            NTSTATUS set_name(const std::u16string_view target, const bool replace_if_exists, const FILE_INFORMATION_CLASS info_class)
+            {
                 const auto info_address = this->storage + 0x100;
                 const auto name_length = static_cast<ULONG>(target.size() * sizeof(char16_t));
 
@@ -63,7 +73,7 @@ namespace sogen::test
                 this->emu.memory.write_memory(info_address + offsetof(FILE_RENAME_INFORMATION, FileName), target.data(), name_length);
 
                 return syscalls::handle_NtSetInformationFile(this->context(), this->source_handle, {this->emu.memory, this->storage},
-                                                             info_address, sizeof(info) + name_length, FileRenameInformation);
+                                                             info_address, sizeof(info) + name_length, info_class);
             }
 
             std::string read_host_file(const std::string_view name) const
@@ -162,4 +172,34 @@ namespace sogen::test
         this->close_source();
     }
 
+    TEST_F(FileRenameTest, LinkedNamesShareTheFile)
+    {
+        ASSERT_EQ(STATUS_SUCCESS, this->link(u"\\??\\x:\\second.txt", false));
+        this->close_source();
+
+        std::ofstream(this->directory / "second.txt") << "changed";
+        EXPECT_EQ("changed", this->read_host_file("source.txt"));
+    }
+
+    TEST_F(FileRenameTest, LinkReplacesAnExistingFileOnlyWhenAsked)
+    {
+        EXPECT_EQ(STATUS_OBJECT_NAME_COLLISION, this->link(u"existing.txt", false));
+        EXPECT_EQ("existing", this->read_host_file("existing.txt"));
+
+        EXPECT_EQ(STATUS_SUCCESS, this->link(u"existing.txt", true));
+        EXPECT_EQ(STATUS_SUCCESS, this->link(u"source.txt", true));
+        EXPECT_EQ("source", this->read_host_file("existing.txt"));
+        EXPECT_EQ("source", this->read_host_file("source.txt"));
+
+        const std::filesystem::directory_iterator files{this->directory};
+        EXPECT_EQ(2, std::distance(begin(files), end(files)));
+    }
+
+    TEST_F(FileRenameTest, LinkIntoAMissingFolderOrOntoAFolderIsRefused)
+    {
+        ASSERT_TRUE(std::filesystem::create_directory(this->directory / "folder"));
+        EXPECT_EQ(STATUS_OBJECT_PATH_NOT_FOUND, this->link(u"x:\\missing\\target.txt", false));
+        EXPECT_EQ(STATUS_ACCESS_DENIED, this->link(u"folder", true));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->link(u"", false));
+    }
 }

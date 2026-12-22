@@ -976,8 +976,7 @@ namespace sogen
             }
 
             const auto replaced = this->upper_->stat(to);
-            if (replaced && to_file_number(*replaced) != to_file_number(*upper_source) &&
-                !this->journal_.forget_lower_number(to_file_number(*replaced)))
+            if (replaced && to_file_number(*replaced) != to_file_number(*upper_source) && !this->forget_removed_name(to, *replaced))
             {
                 return STATUS_ACCESS_DENIED;
             }
@@ -997,6 +996,59 @@ namespace sogen
         }
 
         return STATUS_SUCCESS;
+    }
+
+    NTSTATUS layered_provider::link(const windows_path& existing, const windows_path& name, const bool replace_if_exists)
+    {
+        const layer_lock::guard guard{this->lock_};
+        if (!this->journal_.refresh())
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        if (!this->stat(existing))
+        {
+            return STATUS_OBJECT_NAME_NOT_FOUND;
+        }
+
+        const auto replaced = this->stat(name);
+        if (replaced && !replace_if_exists)
+        {
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+
+        if (const auto status = this->create_upper_parents(name); status != STATUS_SUCCESS)
+        {
+            return status;
+        }
+
+        if (!this->copy_up(existing) || !this->journal_.advance_generations({name}))
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        const auto upper_existing = this->upper_->stat(existing);
+        const auto upper_replaced = this->upper_->stat(name);
+        if (upper_existing && upper_replaced && to_file_number(*upper_existing) != to_file_number(*upper_replaced) &&
+            !this->forget_removed_name(name, *upper_replaced))
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        return this->upper_->link(existing, name, replace_if_exists);
+    }
+
+    // The other hard links of a file keep its number.
+    bool layered_provider::forget_removed_name(const windows_path& path, const struct compat_stat& upper)
+    {
+        const auto host_path = this->upper_->get_host_path(path);
+        std::error_code ec{};
+        if (host_path && std::filesystem::hard_link_count(*host_path, ec) > 1 && !ec && !is_directory(upper))
+        {
+            return true;
+        }
+
+        return this->journal_.forget_lower_number(to_file_number(upper));
     }
 
     NTSTATUS layered_provider::remove(const windows_path& path)
@@ -1038,7 +1090,7 @@ namespace sogen
 
         if (const auto upper = this->upper_->stat(path))
         {
-            if (!this->journal_.forget_lower_number(to_file_number(*upper)))
+            if (!this->forget_removed_name(path, *upper))
             {
                 return STATUS_ACCESS_DENIED;
             }

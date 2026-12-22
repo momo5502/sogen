@@ -417,6 +417,40 @@ namespace sogen::test
         EXPECT_EQ("Lower contents", read_host_file(this->upper() / "renamed.txt"));
     }
 
+    TEST_F(LayeredProviderTest, ALinkToALowerFileSharesItsCopy)
+    {
+        const auto provider = this->make_provider();
+        const auto number = [&](const windows_path& path) {
+            const auto opened = provider->open(path, u"rb");
+            return opened.file ? opened.file->stat()->st_ino : 0;
+        };
+
+        ASSERT_EQ(STATUS_SUCCESS, provider->link(guest({u"file.txt"}), guest({u"dir", u"second.txt"}), false));
+        EXPECT_EQ(number(guest({u"file.txt"})), number(guest({u"dir", u"second.txt"})));
+
+        {
+            const auto result = provider->open(guest({u"dir", u"second.txt"}), u"r+b");
+            ASSERT_TRUE(result.file);
+            EXPECT_EQ(5u, write_text(*result.file, "LOWER"));
+        }
+
+        EXPECT_EQ("LOWER contents", read_host_file(this->upper() / "file.txt"));
+        EXPECT_EQ("lower contents", read_host_file(this->lower() / "file.txt"));
+    }
+
+    TEST_F(LayeredProviderTest, ALinkReplacesALowerFileOnlyWhenAsked)
+    {
+        const auto provider = this->make_provider();
+
+        EXPECT_EQ(STATUS_OBJECT_NAME_COLLISION, provider->link(guest({u"file.txt"}), guest({u"dir", u"old.txt"}), false));
+        EXPECT_EQ(STATUS_SUCCESS, provider->link(guest({u"file.txt"}), guest({u"dir", u"old.txt"}), true));
+
+        const auto result = provider->open(guest({u"dir", u"old.txt"}), u"rb");
+        ASSERT_TRUE(result.file);
+        EXPECT_EQ("lower contents", read_all(*result.file));
+        EXPECT_EQ("old", read_host_file(this->lower() / "dir" / "old.txt"));
+    }
+
     TEST_F(LayeredProviderTest, DirectoriesWithLowerContentCannotBeRenamedYet)
     {
         const auto provider = this->make_provider();

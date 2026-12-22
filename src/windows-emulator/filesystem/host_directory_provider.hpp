@@ -50,6 +50,7 @@ namespace sogen
         open_result open(const windows_path& path, const std::u16string& mode) override;
         NTSTATUS create_directory(const windows_path& path) override;
         NTSTATUS rename(const windows_path& from, const windows_path& to) override;
+        NTSTATUS link(const windows_path& existing, const windows_path& name, bool replace_if_exists) override;
         NTSTATUS remove(const windows_path& path) override;
 
       private:
