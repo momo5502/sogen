@@ -10,6 +10,8 @@ namespace sogen::syscalls
                                uint64_t apc_context, BOOLEAN resume_timer, LONG period, emulator_object<BOOLEAN> previous_state);
     NTSTATUS handle_NtSetTimer2(const syscall_context& c, handle timer_handle, emulator_object<LARGE_INTEGER> due_time,
                                 emulator_object<LARGE_INTEGER> period, uint64_t parameters);
+    NTSTATUS handle_NtSetTimerEx(const syscall_context& c, handle timer_handle, uint32_t timer_set_info_class,
+                                 uint64_t timer_set_information, ULONG timer_set_information_length);
     NTSTATUS handle_NtCancelTimer(const syscall_context& c, handle timer_handle, emulator_object<BOOLEAN> current_state);
     NTSTATUS handle_NtCancelTimer2(const syscall_context& c, handle timer_handle, uint64_t parameters);
 }
@@ -140,7 +142,7 @@ namespace sogen::test
         const auto extended = this->create(true);
         EXPECT_EQ(STATUS_OBJECT_TYPE_MISMATCH, this->set(normal, -1));
         EXPECT_EQ(STATUS_OBJECT_TYPE_MISMATCH, syscalls::handle_NtCancelTimer2(this->context(), normal, 0));
-        EXPECT_EQ(STATUS_OBJECT_TYPE_MISMATCH, syscalls::handle_NtCancelTimer(this->context(), extended, {this->emu->memory}));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtCancelTimer(this->context(), extended, {this->emu->memory}));
         EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtCancelTimer2(this->context(), {}, 0));
         EXPECT_EQ(STATUS_INVALID_PARAMETER_3, this->set(extended, -1, -1));
     }
@@ -180,5 +182,45 @@ namespace sogen::test
         EXPECT_TRUE(entry->is_signaled(this->clock->steady_now()));
         ASSERT_TRUE(entry->due_time.has_value());
         EXPECT_EQ(std::chrono::steady_clock::time_point::max(), *entry->due_time);
+    }
+
+    TEST_F(TimerRuntimeTest, SetTimerExArmsBothTimerKinds)
+    {
+        struct coalescable_info
+        {
+            LARGE_INTEGER due_time;
+            uint64_t apc_routine;
+            uint64_t apc_context;
+            uint64_t wake_context;
+            ULONG period;
+            ULONG tolerable_delay;
+            uint64_t previous_state;
+        };
+
+        static_assert(sizeof(coalescable_info) == 48);
+
+        for (const bool extended : {false, true})
+        {
+            this->clock->elapsed = {};
+            const auto h = this->create(extended);
+            auto* entry = this->emu->process.timers.get(h);
+            ASSERT_NE(nullptr, entry);
+
+            const coalescable_info info{.due_time = {.QuadPart = -10000},
+                                        .apc_routine = 0,
+                                        .apc_context = 0,
+                                        .wake_context = 0,
+                                        .period = 0,
+                                        .tolerable_delay = 0,
+                                        .previous_state = 0};
+            this->emu->memory.write_memory(this->storage + 0x300, &info, sizeof(info));
+            ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtSetTimerEx(this->context(), h, 0, this->storage + 0x300, sizeof(info)))
+                << "extended=" << extended;
+
+            this->clock->elapsed = std::chrono::microseconds(999);
+            EXPECT_FALSE(entry->is_signaled(this->clock->steady_now())) << "extended=" << extended;
+            this->clock->elapsed = std::chrono::milliseconds(1);
+            EXPECT_TRUE(entry->is_signaled(this->clock->steady_now())) << "extended=" << extended;
+        }
     }
 }
