@@ -11393,6 +11393,24 @@ namespace sogen
             return TRUE;
         }
 
+        BOOL handle_NtUserRegisterPointerDeviceNotifications(const syscall_context& c, const hwnd window, const BOOL /*notify_range*/)
+        {
+            auto* win = c.proc.windows.get(window);
+            if (!win)
+            {
+                set_guest_last_error(c, 1400); // ERROR_INVALID_WINDOW_HANDLE
+                return FALSE;
+            }
+
+            if (win->pointer_device_notifications_registered)
+            {
+                return FALSE;
+            }
+
+            win->pointer_device_notifications_registered = true;
+            return TRUE;
+        }
+
         BOOL handle_NtUserGetGUIThreadInfo(const syscall_context& c, const uint32_t thread_id, const emulator_pointer info_address)
         {
             if (info_address == 0)
