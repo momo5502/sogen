@@ -878,6 +878,20 @@ namespace sogen
         UINT32 NumAllocations;
     };
 
+    struct EMU_D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE
+    {
+        UINT32 hDevice;
+        UINT64 hNtHandle;
+        UINT64 pPrivateRuntimeData;
+        UINT32 PrivateRuntimeDataSize;
+        UINT32 TotalPrivateDriverDataSize;
+        UINT32 ResourcePrivateDriverDataSize;
+        UINT32 NumAllocations;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE) == 40);
+    static_assert(offsetof(EMU_D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE, hNtHandle) == 8);
+
     struct EMU_D3DDDI_OPENALLOCATIONINFO2
     {
         UINT32 hAllocation;
@@ -905,6 +919,60 @@ namespace sogen
         UINT32 TotalPrivateDriverDataBufferSize;
         UINT32 hResource;
     };
+
+    struct EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE
+    {
+        UINT32 hDevice;
+        UINT64 hNtHandle;
+        UINT32 NumAllocations;
+        UINT64 pOpenAllocationInfo2;
+        UINT32 PrivateRuntimeDataSize;
+        UINT64 pPrivateRuntimeData;
+        UINT32 ResourcePrivateDriverDataSize;
+        UINT64 pResourcePrivateDriverData;
+        UINT32 TotalPrivateDriverDataBufferSize;
+        UINT64 pTotalPrivateDriverDataBuffer;
+        UINT32 hResource;
+        UINT32 hKeyedMutex;
+        UINT64 pKeyedMutexPrivateRuntimeData;
+        UINT32 KeyedMutexPrivateRuntimeDataSize;
+        UINT32 hSyncObject;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE) == 0x68);
+    static_assert(offsetof(EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE, hNtHandle) == 0x08);
+    static_assert(offsetof(EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE, pOpenAllocationInfo2) == 0x18);
+    static_assert(offsetof(EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE, pPrivateRuntimeData) == 0x28);
+    static_assert(offsetof(EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE, pResourcePrivateDriverData) == 0x38);
+    static_assert(offsetof(EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE, pTotalPrivateDriverDataBuffer) == 0x48);
+    static_assert(offsetof(EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE, hResource) == 0x50);
+    static_assert(offsetof(EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE, hSyncObject) == 0x64);
+
+    struct EMU_D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2
+    {
+        UINT64 hNtHandle;
+        UINT32 hDevice;
+        UINT32 Flags;
+        UINT32 hSyncObject;
+        UINT32 Padding;
+
+        union
+        {
+            struct
+            {
+                UINT64 FenceValueCPUVirtualAddress;
+                UINT64 FenceValueGPUVirtualAddress;
+                UINT32 EngineAffinity;
+                UINT32 Padding;
+            } MonitoredFence;
+
+            UINT64 Reserved[8];
+        } Value;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2) == 0x58);
+    static_assert(offsetof(EMU_D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2, hSyncObject) == 0x10);
+    static_assert(offsetof(EMU_D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2, Value) == 0x18);
 
     struct EMU_D3DKMT_LOCK
     {

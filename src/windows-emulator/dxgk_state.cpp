@@ -135,28 +135,32 @@ namespace sogen
 
         for (const auto fence : device.mapped().paging_fences)
         {
-            this->monitored_fences.release(win_emu.memory, fence);
+            this->release_monitored_fence(win_emu.memory, fence);
         }
 
         std::vector<uint32_t> closed_fences;
-        this->monitored_fences.close_if(win_emu.memory, [&](const uint32_t fence_handle, const monitored_fence& fence) {
-            if (fence.device != handle)
+        this->monitored_fences.for_each_open([&](const uint32_t fence_handle, const monitored_fence& fence) {
+            if (fence.device == handle)
             {
-                return false;
+                closed_fences.push_back(fence_handle);
             }
-
-            closed_fences.push_back(fence_handle);
-            return true;
         });
         for (const auto fence : closed_fences)
         {
-            this->complete_fence_waits(win_emu, fence);
+            this->destroy_monitored_fence(win_emu, fence);
         }
 
-        this->allocations.close_if(win_emu.memory, [handle](const uint32_t, const dxgk_allocation& allocation) { //
-            return allocation.device == handle;
+        std::vector<uint32_t> closed_allocations;
+        this->allocations.for_each_open([&](const uint32_t allocation_handle, const dxgk_allocation& allocation) {
+            if (allocation.device == handle)
+            {
+                closed_allocations.push_back(allocation_handle);
+            }
         });
-
+        for (const auto allocation : closed_allocations)
+        {
+            this->destroy_allocation(win_emu.memory, allocation);
+        }
         return true;
     }
 
@@ -224,7 +228,9 @@ namespace sogen
 
     uint32_t dxgk_state::create_resource()
     {
-        return ++this->next_resource_handle;
+        const auto handle = ++this->next_resource_handle;
+        this->resources_.emplace(handle, dxgk_shared_resource{.handle = handle});
+        return handle;
     }
 
     bool dxgk_state::has_resource(const uint32_t resource, const std::optional<uint32_t> device) const
@@ -232,6 +238,29 @@ namespace sogen
         return resource != 0 && this->allocations.any_open([device, resource](const auto& allocation) {
             return allocation.resource_handle == resource && (!device || *device == allocation.device);
         });
+    }
+
+    void dxgk_state::record_resource_private_data(const uint32_t resource, std::vector<uint8_t> runtime, std::vector<uint8_t> driver,
+                                                  const bool nt_security_sharing)
+    {
+        auto& data = this->resources_.at(resource);
+        data.runtime_private_data = std::move(runtime);
+        data.resource_private_data = std::move(driver);
+        data.nt_security_sharing = nt_security_sharing;
+    }
+
+    void dxgk_state::record_allocation_private_data(const uint32_t allocation, std::vector<uint8_t> driver)
+    {
+        const auto* entry = this->get_allocation(allocation);
+        auto& data = this->resources_.at(entry->resource_handle);
+        const auto it = std::ranges::find(data.allocations, allocation, &dxgk_shared_resource::allocation_data::handle);
+        it->private_data = std::move(driver);
+    }
+
+    const dxgk_shared_resource* dxgk_state::get_resource_private_data(const uint32_t resource) const
+    {
+        const auto it = this->resources_.find(resource);
+        return it == this->resources_.end() ? nullptr : &it->second;
     }
 
     const dxgk_state::submission_buffers* dxgk_state::get_submission_buffers(const uint32_t context_handle) const
@@ -570,13 +599,19 @@ namespace sogen
 
     bool dxgk_state::can_share(const uint32_t handle) const
     {
-        return this->monitored_fences.find_open(handle) || this->allocations.find_open(handle) || this->has_resource(handle);
+        if (this->has_resource(handle))
+        {
+            const auto* resource = this->get_resource_private_data(handle);
+            return resource && resource->nt_security_sharing;
+        }
+        const auto* fence = this->monitored_fences.find_open(handle);
+        return fence && fence->nt_security_sharing;
     }
 
     uint32_t dxgk_state::create_monitored_fence(memory_manager& memory, const uint32_t device, const uint64_t initial_value,
-                                                uint64_t& cpu_address, uint64_t& gpu_address)
+                                                uint64_t& cpu_address, uint64_t& gpu_address, const bool nt_security_sharing)
     {
-        monitored_fence fence{.device = device};
+        monitored_fence fence{.device = device, .nt_security_sharing = nt_security_sharing};
         reserve_buffer(memory, fence.value, sizeof(initial_value));
         if (fence.value.address == 0)
         {
@@ -599,13 +634,77 @@ namespace sogen
         return handle;
     }
 
-    bool dxgk_state::destroy_monitored_fence(windows_emulator& win_emu, const uint32_t fence_handle)
+    bool dxgk_state::is_monitored_fence(const uint32_t handle) const
     {
-        if (!this->monitored_fences.close(win_emu.memory, fence_handle))
+        return this->monitored_fences.find_open(handle) != nullptr;
+    }
+
+    bool dxgk_state::retain_monitored_fence(const uint32_t handle)
+    {
+        if (!this->monitored_fences.find_open(handle))
         {
             return false;
         }
+        this->monitored_fences.retain(handle);
+        return true;
+    }
 
+    void dxgk_state::release_monitored_fence(memory_manager& memory, const uint32_t handle)
+    {
+        const auto* entry = this->monitored_fences.find_queued(handle);
+        if (!entry)
+        {
+            return;
+        }
+        const auto source = entry->shared_source_handle;
+        this->monitored_fences.release(memory, handle);
+        if (source != 0 && !this->monitored_fences.find_open(handle) && !this->monitored_fences.find_queued(handle))
+        {
+            this->release_monitored_fence(memory, source);
+        }
+    }
+
+    uint32_t dxgk_state::open_shared_monitored_fence(const uint32_t source_handle, const uint32_t device, uint64_t& cpu_address,
+                                                     uint64_t& gpu_address)
+    {
+        const auto* source = this->monitored_fences.find_open(source_handle);
+        if (!source)
+        {
+            source = this->monitored_fences.find_queued(source_handle);
+        }
+        if (!source)
+        {
+            return 0;
+        }
+
+        const monitored_fence opened{.device = device,
+                                     .value = source->value,
+                                     .gpu_address = source->gpu_address,
+                                     .shared_source_handle = source_handle,
+                                     .nt_security_sharing = source->nt_security_sharing};
+        this->monitored_fences.retain(source_handle);
+        const auto handle = this->next_monitored_fence_handle;
+        this->next_monitored_fence_handle += 0x40;
+        this->monitored_fences.insert(handle, opened);
+        cpu_address = opened.value.address;
+        gpu_address = opened.gpu_address;
+        return handle;
+    }
+
+    bool dxgk_state::destroy_monitored_fence(windows_emulator& win_emu, const uint32_t fence_handle)
+    {
+        const auto* fence = this->monitored_fences.find_open(fence_handle);
+        if (!fence)
+        {
+            return false;
+        }
+        const auto source = fence->shared_source_handle;
+        const auto retained = this->monitored_fences.find_queued(fence_handle) != nullptr;
+        this->monitored_fences.close(win_emu.memory, fence_handle);
+        if (source != 0 && !retained)
+        {
+            this->release_monitored_fence(win_emu.memory, source);
+        }
         this->complete_fence_waits(win_emu, fence_handle);
         return true;
     }
@@ -643,6 +742,10 @@ namespace sogen
             .surface = surface,
         };
         this->allocations.insert(handle, resource);
+        if (resource_handle != 0)
+        {
+            this->resources_.at(resource_handle).allocations.push_back({.handle = handle});
+        }
 
         cleanup.cancel();
         return handle;
@@ -650,7 +753,7 @@ namespace sogen
 
     void dxgk_state::dxgk_allocation::release_backing(memory_manager& memory) const
     {
-        if (this->backing_memory != 0)
+        if (this->backing_memory != 0 && this->shared_source_handle == 0)
         {
             memory.release_memory(this->backing_memory, 0);
         }
@@ -661,16 +764,99 @@ namespace sogen
         return this->allocations.find_open(handle);
     }
 
+    bool dxgk_state::retain_allocation(const uint32_t handle)
+    {
+        if (!this->allocations.find_open(handle))
+        {
+            return false;
+        }
+        this->allocations.retain(handle);
+        return true;
+    }
+
+    void dxgk_state::release_allocation(memory_manager& memory, const uint32_t handle)
+    {
+        const auto* entry = this->allocations.find_queued(handle);
+        if (!entry)
+        {
+            return;
+        }
+        const auto source = entry->shared_source_handle;
+        this->allocations.release(memory, handle);
+        if (source != 0 && !this->allocations.find_open(handle) && !this->allocations.find_queued(handle))
+        {
+            this->release_allocation(memory, source);
+        }
+    }
+
+    uint32_t dxgk_state::open_shared_allocation(const uint32_t source_handle, const uint32_t device, const uint32_t resource)
+    {
+        const auto* source = this->allocations.find_open(source_handle);
+        if (!source)
+        {
+            source = this->allocations.find_queued(source_handle);
+        }
+        if (!source)
+        {
+            return 0;
+        }
+        const auto alias = dxgk_allocation{.device = device,
+                                           .resource_handle = resource,
+                                           .backing_memory = source->backing_memory,
+                                           .backing_size = source->backing_size,
+                                           .surface = source->surface,
+                                           .shared_source_handle = source_handle};
+        this->allocations.retain(source_handle);
+        const auto handle = ++this->next_allocation_handle;
+        this->allocations.insert(handle, alias);
+        this->resources_.at(resource).allocations.push_back({.handle = handle});
+        return handle;
+    }
+
     bool dxgk_state::destroy_allocation(memory_manager& memory, const uint32_t handle)
     {
-        return this->allocations.close(memory, handle);
+        const auto* entry = this->allocations.find_open(handle);
+        if (!entry)
+        {
+            return false;
+        }
+        const auto source = entry->shared_source_handle;
+        const auto resource = entry->resource_handle;
+        this->allocations.close(memory, handle);
+        if (source != 0 && !this->allocations.find_queued(handle))
+        {
+            this->release_allocation(memory, source);
+        }
+        if (const auto it = this->resources_.find(resource); it != this->resources_.end())
+        {
+            std::erase_if(it->second.allocations, [handle](const auto& allocation) { return allocation.handle == handle; });
+            if (it->second.allocations.empty())
+            {
+                this->resources_.erase(it);
+            }
+        }
+        return true;
     }
 
     size_t dxgk_state::destroy_resource_allocations(memory_manager& memory, const uint32_t resource_handle)
     {
-        return this->allocations.close_if(memory, [resource_handle](const uint32_t, const dxgk_allocation& allocation) {
-            return allocation.resource_handle == resource_handle;
-        });
+        const auto it = this->resources_.find(resource_handle);
+        if (it == this->resources_.end())
+        {
+            return 0;
+        }
+        if (it->second.allocations.empty())
+        {
+            this->resources_.erase(it);
+            return 0;
+        }
+        std::vector<uint32_t> handles;
+        handles.reserve(it->second.allocations.size());
+        for (const auto& allocation : it->second.allocations)
+        {
+            handles.push_back(allocation.handle);
+        }
+        return std::ranges::count_if(handles, [&](const uint32_t handle) { return this->destroy_allocation(memory, handle); });
     }
 
     void dxgk_state::serialize(utils::buffer_serializer& buffer) const
@@ -686,6 +872,7 @@ namespace sogen
         buffer.write(this->next_signal_id);
         buffer.write(this->properties_set);
         buffer.write(this->allocations);
+        buffer.write_map(this->resources_);
         buffer.write(this->monitored_fences);
         buffer.write_map(this->contexts);
         buffer.write_map(this->gpu_signals);
@@ -706,6 +893,7 @@ namespace sogen
         buffer.read(this->next_signal_id);
         buffer.read(this->properties_set);
         buffer.read(this->allocations);
+        buffer.read_map(this->resources_);
         buffer.read(this->monitored_fences);
         buffer.read_map(this->contexts);
         buffer.read_map(this->gpu_signals);
@@ -715,7 +903,7 @@ namespace sogen
 
     void dxgk_state::monitored_fence::release_backing(memory_manager& memory) const
     {
-        if (this->value.address != 0)
+        if (this->value.address != 0 && this->shared_source_handle == 0)
         {
             memory.release_memory(this->value.address, 0);
         }
@@ -781,7 +969,7 @@ namespace sogen
     {
         for (const auto& point : points)
         {
-            this->monitored_fences.release(memory, point.handle);
+            this->release_monitored_fence(memory, point.handle);
         }
     }
 
@@ -807,7 +995,7 @@ namespace sogen
                     {
                         return false;
                     }
-                    this->monitored_fences.release(win_emu.memory, point.handle);
+                    this->release_monitored_fence(win_emu.memory, point.handle);
                     return true;
                 });
             }
@@ -894,7 +1082,7 @@ namespace sogen
         std::optional<RECT> source;
         auto status = validate_dxgk_present(win_emu.process, request, allocation, source);
         const auto execution_status = execute_present(win_emu, present, allocation, source);
-        this->allocations.release(win_emu.memory, request.source_handle);
+        this->release_allocation(win_emu.memory, request.source_handle);
 
         if (status == STATUS_SUCCESS)
         {
@@ -1037,7 +1225,7 @@ namespace sogen
             }
             else if (auto* present = std::get_if<pending_present>(&operation.value))
             {
-                this->allocations.release(win_emu.memory, present->request.source_handle);
+                this->release_allocation(win_emu.memory, present->request.source_handle);
                 release_present_semaphore(win_emu, present->present_limit_semaphore);
             }
             else if (auto signal = this->gpu_signals.extract(std::get<uint64_t>(operation.value)); !signal.empty())

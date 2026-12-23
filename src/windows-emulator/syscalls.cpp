@@ -1108,6 +1108,8 @@ namespace sogen
                                                               emulator_object<EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2> sync_object_desc);
         NTSTATUS handle_NtGdiDdDDIDestroySynchronizationObject(const syscall_context& c,
                                                                emulator_object<EMU_D3DKMT_DESTROYSYNCHRONIZATIONOBJECT> sync_object_desc);
+        NTSTATUS handle_NtGdiDdDDIOpenSyncObjectFromNtHandle2(const syscall_context& c,
+                                                              emulator_object<EMU_D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2> sync_object_desc);
         NTSTATUS handle_NtGdiDdDDIEscape(const syscall_context& c, emulator_object<EMU_D3DKMT_ESCAPE> escape_desc);
         NTSTATUS handle_NtGdiDdDDICreateContext(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATECONTEXT> context_desc);
         NTSTATUS handle_NtGdiDdDDICreateContextVirtual(const syscall_context& c,
@@ -1117,6 +1119,10 @@ namespace sogen
         NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
         NTSTATUS handle_NtGdiDdDDICreateAllocation(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATEALLOCATION> allocation_desc);
         NTSTATUS handle_NtGdiDdDDIQueryResourceInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYRESOURCEINFO> resource_info);
+        NTSTATUS handle_NtGdiDdDDIQueryResourceInfoFromNtHandle(const syscall_context& c,
+                                                                emulator_object<EMU_D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE> resource_info);
+        NTSTATUS handle_NtGdiDdDDIOpenResourceFromNtHandle(const syscall_context& c,
+                                                           emulator_object<EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE> open_resource);
         NTSTATUS handle_NtGdiDdDDIOpenResource(const syscall_context& c, emulator_object<EMU_D3DKMT_OPENRESOURCE> open_resource);
         NTSTATUS handle_NtGdiDdDDILock(const syscall_context& c, emulator_object<EMU_D3DKMT_LOCK> lock_desc);
         NTSTATUS handle_NtGdiDdDDIUnlock();
@@ -2422,6 +2428,7 @@ namespace sogen
         add_handler(NtGdiDdDDICreateContextVirtual);
         add_handler(NtGdiDdDDICreateSynchronizationObject);
         add_handler(NtGdiDdDDIDestroySynchronizationObject);
+        add_handler(NtGdiDdDDIOpenSyncObjectFromNtHandle2);
         add_handler(NtGdiDdDDIEscape);
         add_handler(NtGdiDdDDICreateContext);
         add_handler(NtGdiDdDDIRender);
@@ -2429,6 +2436,8 @@ namespace sogen
         add_handler(NtGdiDdDDIPresent);
         add_handler(NtGdiDdDDICreateAllocation);
         add_handler(NtGdiDdDDIQueryResourceInfo);
+        add_handler(NtGdiDdDDIQueryResourceInfoFromNtHandle);
+        add_handler(NtGdiDdDDIOpenResourceFromNtHandle);
         add_handler(NtGdiDdDDIOpenResource);
         add_handler(NtGdiDdDDILock);
         add_handler(NtGdiDdDDIGetDisplayModeList);

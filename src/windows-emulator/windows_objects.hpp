@@ -1,6 +1,7 @@
 #pragma once
 
 #include "handles.hpp"
+#include "dxgk_state.hpp"
 #include <process_manager.hpp>
 #include "io_device.hpp"
 #include "memory_manager.hpp"
@@ -179,12 +180,19 @@ namespace sogen
 
     struct dxgk_shared_object : ref_counted_object
     {
-        void serialize_object(utils::buffer_serializer&) const override
+        std::optional<dxgk_shared_resource> resource{};
+        uint32_t monitored_fence{};
+
+        void serialize_object(utils::buffer_serializer& buffer) const override
         {
+            buffer.write_optional(this->resource);
+            buffer.write(this->monitored_fence);
         }
 
-        void deserialize_object(utils::buffer_deserializer&) override
+        void deserialize_object(utils::buffer_deserializer& buffer) override
         {
+            buffer.read_optional(this->resource);
+            buffer.read(this->monitored_fence);
         }
     };
 

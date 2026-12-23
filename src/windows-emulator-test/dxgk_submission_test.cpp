@@ -259,6 +259,108 @@ namespace sogen::test
         EXPECT_FALSE(win_emu.memory.try_read_memory(backing, &retired, sizeof(retired)));
     }
 
+    TEST(DxgkSubmissionTest, RetiringSharedAliasPresentReleasesSourceBacking)
+    {
+        auto win_emu = make_emulator();
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto source_device = dxgk.create_device();
+        const auto target_device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, target_device, false);
+        const std::array contexts{context};
+        const auto start = proc.events.store(event{});
+        const auto finish = proc.events.store(event{});
+        const auto original =
+            dxgk.create_allocation(win_emu.memory, source_device, dxgk.create_resource(), 0x1000, {.width = 1, .height = 1, .pitch = 4});
+        ASSERT_NE(0u, original);
+        const auto backing = dxgk.get_allocation(original)->backing_memory;
+        const auto alias = dxgk.open_shared_allocation(original, target_device, dxgk.create_resource());
+        ASSERT_NE(0u, alias);
+
+        proc.user_handles.setup(false);
+        auto [window_handle, win] = proc.windows.create(win_emu.memory);
+        win.handle = static_cast<hwnd>(window_handle.bits);
+        win.host_surface_window = true;
+
+        constexpr uint32_t present_count_valid = 0x1000;
+        const dxgk_state::present_request request{
+            .window_handle = window_handle.bits,
+            .source_handle = alias,
+            .flags = d3dkmt_present_redirected_flip | present_count_valid,
+        };
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.submit(proc, contexts, dxgk_state::submission_events{.start = start, .completion = finish}));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        ASSERT_TRUE(dxgk.destroy_allocation(win_emu.memory, original));
+        ASSERT_TRUE(dxgk.destroy_allocation(win_emu.memory, alias));
+
+        constexpr uint32_t pixel = 0xFF123456;
+        win_emu.memory.write_memory(backing, pixel);
+        uint32_t retained{};
+        ASSERT_TRUE(win_emu.memory.try_read_memory(backing, &retained, sizeof(retained)));
+        EXPECT_EQ(pixel, retained);
+        dxgk.advance(win_emu);
+        EXPECT_TRUE(proc.events.get(start)->is_signaled());
+        EXPECT_TRUE(proc.gdi_window_surfaces.empty());
+
+        win_emu.signal_event(*proc.events.get(finish));
+        dxgk.advance(win_emu);
+        const auto surface = proc.gdi_window_surfaces.find(static_cast<uint32_t>(window_handle.bits));
+        ASSERT_NE(proc.gdi_window_surfaces.end(), surface);
+        ASSERT_EQ(1u, surface->second.pixels.size());
+        EXPECT_EQ(pixel, surface->second.pixels[0]);
+        uint32_t retired{};
+        EXPECT_FALSE(win_emu.memory.try_read_memory(backing, &retired, sizeof(retired)));
+    }
+
+    TEST(DxgkSubmissionTest, DiscardingSharedAliasPresentReleasesSourceBacking)
+    {
+        auto win_emu = make_emulator();
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto source_device = dxgk.create_device();
+        const auto target_device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, target_device, false);
+        const std::array contexts{context};
+        const auto start = proc.events.store(event{});
+        const auto finish = proc.events.store(event{});
+        const auto original =
+            dxgk.create_allocation(win_emu.memory, source_device, dxgk.create_resource(), 0x1000, {.width = 1, .height = 1, .pitch = 4});
+        ASSERT_NE(0u, original);
+        const auto backing = dxgk.get_allocation(original)->backing_memory;
+        const auto alias = dxgk.open_shared_allocation(original, target_device, dxgk.create_resource());
+        ASSERT_NE(0u, alias);
+
+        proc.user_handles.setup(false);
+        auto [window_handle, win] = proc.windows.create(win_emu.memory);
+        win.handle = static_cast<hwnd>(window_handle.bits);
+        win.host_surface_window = true;
+
+        constexpr uint32_t present_count_valid = 0x1000;
+        const dxgk_state::present_request request{
+            .window_handle = window_handle.bits,
+            .source_handle = alias,
+            .flags = d3dkmt_present_redirected_flip | present_count_valid,
+        };
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.submit(proc, contexts, dxgk_state::submission_events{.start = start, .completion = finish}));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        ASSERT_TRUE(dxgk.destroy_allocation(win_emu.memory, original));
+        ASSERT_TRUE(dxgk.destroy_allocation(win_emu.memory, alias));
+
+        constexpr uint32_t pixel = 0xFF123456;
+        win_emu.memory.write_memory(backing, pixel);
+        uint32_t retained{};
+        ASSERT_TRUE(win_emu.memory.try_read_memory(backing, &retained, sizeof(retained)));
+        EXPECT_EQ(pixel, retained);
+        dxgk.advance(win_emu);
+        EXPECT_TRUE(proc.events.get(start)->is_signaled());
+        EXPECT_TRUE(proc.gdi_window_surfaces.empty());
+
+        ASSERT_TRUE(dxgk.destroy_device(win_emu, target_device));
+        uint32_t retired{};
+        EXPECT_FALSE(win_emu.memory.try_read_memory(backing, &retired, sizeof(retired)));
+        EXPECT_TRUE(proc.gdi_window_surfaces.empty());
+    }
+
     TEST(DxgkSubmissionTest, FlipModelPresentReleasesBoundSemaphoreForSeparatePresentAllocation)
     {
         auto ui = std::make_unique<delayed_present_ui>();

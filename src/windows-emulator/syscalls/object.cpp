@@ -213,6 +213,22 @@ namespace sogen
                 }
             }
 
+            if (value.type == handle_types::dxgk_shared_object)
+            {
+                const auto* shared = c.proc.dxgk_shared_objects.get(h);
+                if (shared && shared->ref_count == 1 && shared->resource)
+                {
+                    for (const auto& allocation : shared->resource->allocations)
+                    {
+                        c.proc.dxgk.release_allocation(c.win_emu.memory, allocation.handle);
+                    }
+                }
+                if (shared && shared->ref_count == 1 && shared->monitored_fence != 0)
+                {
+                    c.proc.dxgk.release_monitored_fence(c.win_emu.memory, shared->monitored_fence);
+                }
+            }
+
             uint64_t section_backing_address = 0;
             uint32_t section_mapped_views = 0;
             uint64_t section_view_storage_id = 0;
