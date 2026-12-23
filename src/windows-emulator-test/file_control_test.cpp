@@ -10,7 +10,7 @@ namespace sogen::syscalls
 
 namespace sogen::test
 {
-    TEST(FileControlTest, IsVolumeMountedAcceptsFileAndDirectoryHandles)
+    TEST(FileControlTest, AnswersControlCodesOnFileAndDirectoryHandles)
     {
         const auto directory =
             std::filesystem::temp_directory_path() / ("sogen-file-control-test-" + std::to_string(std::random_device{}()));
@@ -38,6 +38,8 @@ namespace sogen::test
         const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
         const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> status{emu.memory, storage};
         constexpr ULONG is_volume_mounted = 0x90028;
+        constexpr ULONG set_reparse_point = 0x900A4;
+        constexpr ULONG offload_read = 0x94264;
 
         for (const auto file_handle : {regular_handle, directory_handle})
         {
@@ -50,8 +52,15 @@ namespace sogen::test
                       syscalls::handle_NtFsControlFile(context, file_handle, {}, 0, 0, status, is_volume_mounted, 0, 0, 0, 0));
             EXPECT_EQ(STATUS_SUCCESS, status.read().Status);
             EXPECT_EQ(0, status.read().Information);
+
+            for (const auto unsupported : {set_reparse_point, offload_read})
+            {
+                EXPECT_EQ(STATUS_INVALID_DEVICE_REQUEST,
+                          syscalls::handle_NtFsControlFile(context, file_handle, {}, 0, 0, status, unsupported, 0, 0, 0, 0));
+            }
         }
 
         EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtFsControlFile(context, {}, {}, 0, 0, status, is_volume_mounted, 0, 0, 0, 0));
+        EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtFsControlFile(context, {}, {}, 0, 0, status, offload_read, 0, 0, 0, 0));
     }
 }

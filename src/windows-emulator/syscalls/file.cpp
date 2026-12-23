@@ -3402,7 +3402,7 @@ namespace sogen
                 }
 
                 c.win_emu.log.warn("NtFsControlFile on non-device handle (control code 0x%X)\n", static_cast<uint32_t>(fs_control_code));
-                return STATUS_INVALID_HANDLE;
+                return c.proc.files.get(file_handle) ? STATUS_INVALID_DEVICE_REQUEST : STATUS_INVALID_HANDLE;
             }
 
             if (event.bits != 0 && !event.value.is_pseudo)
