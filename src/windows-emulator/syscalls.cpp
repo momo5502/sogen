@@ -1700,10 +1700,20 @@ namespace sogen
         NTSTATUS handle_NtAddAtomEx(const syscall_context& c, const uint64_t atom_name, const ULONG length,
                                     const emulator_object<RTL_ATOM> atom, const ULONG /*flags*/)
         {
-            std::u16string name{};
-            name.resize(length / 2);
+            constexpr ULONG max_atom_name_length = 255;
+            if (length > max_atom_name_length * sizeof(char16_t))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
 
-            c.emu.read_memory(atom_name, name.data(), length);
+            std::u16string name{};
+            name.resize((length + 1) / sizeof(char16_t));
+
+            if (!c.emu.try_read_memory(atom_name, name.data(), length))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            name.resize(length / sizeof(char16_t));
 
             uint16_t index = c.proc.add_or_find_atom(name);
             atom.write(index);
