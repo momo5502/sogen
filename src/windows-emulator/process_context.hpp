@@ -222,6 +222,24 @@ namespace sogen
         }
     };
 
+    struct gdi_dc_save_state
+    {
+        gdi_dc_state dc_state{};
+        std::vector<std::byte> dc_attr{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            this->dc_state.serialize(buffer);
+            buffer.write_vector(this->dc_attr);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            this->dc_state.deserialize(buffer);
+            buffer.read_vector(this->dc_attr);
+        }
+    };
+
     struct process_context
     {
         struct callbacks
@@ -456,7 +474,7 @@ namespace sogen
         uint32_t user_objects_peak{};
         std::map<uint32_t, gdi_dc_state> gdi_dc_states{};
         // Per-DC stack of states pushed by NtGdiSaveDC and popped by NtGdiRestoreDC.
-        std::map<uint32_t, std::vector<gdi_dc_state>> gdi_dc_save_states{};
+        std::map<uint32_t, std::vector<gdi_dc_save_state>> gdi_dc_save_states{};
         std::map<uint32_t, gdi_bitmap_surface> gdi_bitmap_surfaces{};
         std::map<uint32_t, EMU_LOGFONTW> gdi_fonts{};
         gdi_font_manager gdi_font_resources{};

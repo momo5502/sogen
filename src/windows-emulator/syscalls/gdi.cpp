@@ -4131,10 +4131,15 @@ namespace sogen
             const auto dc_value = static_cast<uint32_t>(dc);
             auto& stack = c.proc.gdi_dc_save_states[dc_value];
 
-            gdi_dc_state snapshot{};
+            gdi_dc_save_state snapshot{};
             if (const auto it = c.proc.gdi_dc_states.find(dc_value); it != c.proc.gdi_dc_states.end())
             {
-                snapshot = it->second;
+                snapshot.dc_state = it->second;
+                if (const auto dc_attr = find_mapping_dc_attr(c, dc))
+                {
+                    snapshot.dc_attr.resize(k_gdi_dc_attr_size);
+                    c.emu.try_read_memory(*dc_attr, snapshot.dc_attr.data(), snapshot.dc_attr.size());
+                }
             }
 
             stack.push_back(snapshot);
@@ -4173,16 +4178,24 @@ namespace sogen
                 target_index = static_cast<size_t>(saved_dc) - 1;
             }
 
-            if (!select_dc_font(c, dc, stack[target_index].selected_font))
+            const auto& target = stack[target_index];
+
+            if (!select_dc_font(c, dc, target.dc_state.selected_font))
             {
                 return FALSE;
             }
             auto& state = c.proc.gdi_dc_states[dc_value];
             const auto application_bounds = state.application_bounds;
             const auto window_manager_bounds = state.window_manager_bounds;
-            state = stack[target_index];
+            state = target.dc_state;
             state.application_bounds = application_bounds;
             state.window_manager_bounds = window_manager_bounds;
+
+            if (const auto dc_attr = find_mapping_dc_attr(c, dc))
+            {
+                c.emu.try_write_memory(*dc_attr, target.dc_attr.data(), target.dc_attr.size());
+            }
+
             stack.resize(target_index);
             return TRUE;
         }
