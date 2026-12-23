@@ -1,4 +1,5 @@
 #include "std_include.hpp"
+#include <window_destroy_orchestrator.hpp>
 
 namespace sogen::syscalls
 {
@@ -102,6 +103,21 @@ namespace sogen::test
                 return std::tuple{value.left, value.top, value.right, value.bottom};
             }
 
+            std::vector<std::pair<hwnd, uint32_t>> destroy_messages(const hwnd window)
+            {
+                const auto c = this->context();
+                window_destroy_data state{};
+                const window_destroy_orchestrator orchestrator{state, c};
+                orchestrator.start(*this->emu.process.windows.get(window));
+
+                std::vector<std::pair<hwnd, uint32_t>> messages{};
+                while (const auto step = orchestrator.advance())
+                {
+                    messages.emplace_back(step->handle, step->message.message);
+                }
+                return messages;
+            }
+
             bool has_surface(const hwnd window)
             {
                 return this->emu.process.gdi_window_surfaces.contains(static_cast<uint32_t>(window));
@@ -169,5 +185,24 @@ namespace sogen::test
         EXPECT_FALSE(this->is_surface_root(window));
         EXPECT_FALSE(this->has_surface(window));
         EXPECT_EQ((std::vector<relationship>{{window, this->top_level, 0, false}}), this->relationships);
+    }
+
+    TEST_F(WindowRelationshipTest, OnlyAParentWithAProcedureHearsThatItsChildWasDestroyed)
+    {
+        this->emu.process.windows.get(this->top_level)->wnd_proc = 0x10000;
+        const auto child = this->create_window(this->top_level, WS_CHILD, {});
+        const auto drop_down_list = this->create_window(0, WS_CHILD, {});
+
+        const std::pair<hwnd, uint32_t> to_parent{this->top_level, WM_PARENTNOTIFY};
+        const auto child_messages = this->destroy_messages(child);
+        EXPECT_NE(child_messages.end(), std::ranges::find(child_messages, to_parent));
+
+        const auto messages = this->destroy_messages(drop_down_list);
+        EXPECT_FALSE(messages.empty());
+        for (const auto& [target, message] : messages)
+        {
+            EXPECT_EQ(drop_down_list, target) << "message " << message;
+        }
+        EXPECT_EQ(nullptr, this->emu.process.windows.get(drop_down_list));
     }
 }
