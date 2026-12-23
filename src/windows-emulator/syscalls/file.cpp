@@ -431,6 +431,28 @@ namespace sogen
                 return STATUS_ACCESS_DENIED;
             }
 
+            if (info_class == FileShortNameInformation)
+            {
+                if (length < sizeof(FILE_NAME_INFORMATION))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+
+                if (!(f->access_mask & (DELETE | GENERIC_ALL)))
+                {
+                    return STATUS_ACCESS_DENIED;
+                }
+
+                const auto info = emulator_object<FILE_NAME_INFORMATION>{c.emu, file_information}.try_read();
+                if (!info)
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                // The guest filesystem does not generate short-name aliases to remove.
+                return info->FileNameLength == 0 ? STATUS_SUCCESS : STATUS_NOT_SUPPORTED;
+            }
+
             if (info_class == FileBasicInformation)
             {
                 return STATUS_SUCCESS;

@@ -125,4 +125,41 @@ namespace sogen::test
         EXPECT_FALSE(std::filesystem::exists(this->directory / "source.txt"));
         EXPECT_EQ("source", this->read_host_file("fresh.txt"));
     }
+
+    TEST_F(FileRenameTest, ClearingShortNameRequiresDeleteAccessAndValidInput)
+    {
+        const auto info_address = this->storage + 0x100;
+        FILE_NAME_INFORMATION info{};
+        this->emu.memory.write_memory(info_address, &info, sizeof(info));
+
+        const auto set_short_name = [&](const ULONG length, const uint64_t address = 0) {
+            return syscalls::handle_NtSetInformationFile(this->context(), this->source_handle, {this->emu.memory, this->storage},
+                                                         address == 0 ? info_address : address, length, FileShortNameInformation);
+        };
+
+        EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, set_short_name(sizeof(ULONG)));
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, set_short_name(sizeof(info), 0xDEADBEEF));
+        EXPECT_EQ(STATUS_SUCCESS, set_short_name(sizeof(info)));
+        this->emu.process.files.get(this->source_handle)->access_mask = GENERIC_ALL;
+        EXPECT_EQ(STATUS_SUCCESS, set_short_name(sizeof(info)));
+
+        this->emu.process.files.get(this->source_handle)->access_mask = 0;
+        EXPECT_EQ(STATUS_ACCESS_DENIED, set_short_name(sizeof(info)));
+        this->close_source();
+    }
+
+    TEST_F(FileRenameTest, SettingShortNameDoesNotClaimUnsupportedAlias)
+    {
+        FILE_NAME_INFORMATION info{};
+        info.FileNameLength = sizeof(char16_t);
+        info.FileName[0] = L'X';
+        const auto info_address = this->storage + 0x100;
+        this->emu.memory.write_memory(info_address, &info, sizeof(info));
+
+        EXPECT_EQ(STATUS_NOT_SUPPORTED,
+                  syscalls::handle_NtSetInformationFile(this->context(), this->source_handle, {this->emu.memory, this->storage},
+                                                        info_address, sizeof(info), FileShortNameInformation));
+        this->close_source();
+    }
+
 }
