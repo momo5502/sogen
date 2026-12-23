@@ -38,6 +38,7 @@ namespace sogen
         uint32_t ui_restrictions{};
         // Managed child processes assigned to the job.
         std::vector<member> processes{};
+        bool contains_current_process{};
         // The completion port job notifications are posted to, once one is associated. The job keeps it alive.
         object_reference completion_port{};
         uint64_t completion_key{};
@@ -56,6 +57,7 @@ namespace sogen
             buffer.write(this->extended_limits);
             buffer.write(this->ui_restrictions);
             buffer.write_vector(this->processes);
+            buffer.write(this->contains_current_process);
             buffer.write(this->completion_port);
             buffer.write(this->completion_key);
             buffer.write(this->active_process_zero_reported);
@@ -67,6 +69,7 @@ namespace sogen
             buffer.read(this->extended_limits);
             buffer.read(this->ui_restrictions);
             buffer.read_vector(this->processes);
+            buffer.read(this->contains_current_process);
             buffer.read(this->completion_port);
             buffer.read(this->completion_key);
             buffer.read(this->active_process_zero_reported);
