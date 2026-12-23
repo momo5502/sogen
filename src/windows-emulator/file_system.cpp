@@ -204,13 +204,51 @@ namespace sogen
 
     std::optional<struct compat_stat> file_system::stat(const windows_path& path) const
     {
-        const auto resolved = this->resolve(path);
-        if (!resolved)
+        if (const auto resolved = this->resolve(path))
         {
-            return std::nullopt;
+            if (auto result = resolved->provider->stat(resolved->relative))
+            {
+                return result;
+            }
         }
 
-        return resolved->provider->stat(resolved->relative);
+        const auto normalized = path.lexically_normal();
+        const auto folders = this->folders_above_mounts(normalized.parent());
+        const auto folder = folders.find(normalized.leaf());
+        return folder != folders.end() ? std::optional{folder->second} : std::nullopt;
+    }
+
+    std::map<std::u16string, struct compat_stat> file_system::folders_above_mounts(const windows_path& directory) const
+    {
+        std::map<std::u16string, struct compat_stat> folders{};
+
+        for (const auto& [mount_point, entry] : this->mounts_)
+        {
+            const auto below = mount_point.relative_to(directory);
+            if (!below || below->depth() < 2)
+            {
+                continue;
+            }
+
+            auto folder_stat = entry.provider->stat({});
+            if (!folder_stat)
+            {
+                continue;
+            }
+
+            folder_stat->st_mode = S_IFDIR | 0755;
+            folder_stat->st_size = 0;
+
+            auto folder = mount_point;
+            while (folder.depth() > directory.depth() + 1)
+            {
+                folder = folder.parent();
+            }
+
+            folders.try_emplace(folder.leaf(), *folder_stat);
+        }
+
+        return folders;
     }
 
     std::optional<file_identity> file_system::get_file_identity(const windows_path& path, i_file& file) const
@@ -302,6 +340,16 @@ namespace sogen
             });
         }
 
+        for (const auto& [name, folder_stat] : this->folders_above_mounts(normalized))
+        {
+            if (std::ranges::none_of(entries, [&](const directory_entry& existing) {
+                    return utils::string::to_lower(existing.name) == name; //
+                }))
+            {
+                entries.emplace_back(directory_entry{.name = name, .is_directory = true, .stat = folder_stat});
+            }
+        }
+
         return entries;
     }
 
@@ -325,6 +373,15 @@ namespace sogen
             std::erase_if(names, [&](const std::u16string& existing) { return utils::string::to_lower(existing) == name; });
             names.push_back(std::move(name));
         }
+
+        for (const auto& name : this->folders_above_mounts(normalized) | std::views::keys)
+        {
+            if (std::ranges::none_of(names, [&](const std::u16string& existing) { return utils::string::to_lower(existing) == name; }))
+            {
+                names.push_back(name);
+            }
+        }
+
         return names;
     }
 
