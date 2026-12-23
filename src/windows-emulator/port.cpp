@@ -29,6 +29,10 @@ namespace sogen
         constexpr ULONG rpc_call_immediate_response_header_size = 0x18;
         constexpr ULONG rpc_call_large_response_header_size = 0x20;
         constexpr ULONG rpc_call_max_immediate_ndr_size = 0xF00;
+        // DCE RPC remote management interface, version 1.0 (Open Group DCE 1.1, appendix Q).
+        constexpr std::array<uint8_t, 16> rpc_management_interface = {0x80, 0xbd, 0xa8, 0xaf, 0x8a, 0x7d, 0xc9, 0x11,
+                                                                      0xbe, 0xf4, 0x08, 0x00, 0x2b, 0x10, 0x29, 0x89};
+        constexpr uint32_t rpc_mgmt_is_server_listening = 2;
 
         // An RPC response whose NDR does not fit an inline message travels in an ALPC view: the message keeps a larger
         // header with the large-payload flag and the NDR size at 0x18, which LRPC_BASE_CCALL::UnpackResponse reads.
@@ -879,6 +883,12 @@ namespace sogen
         this->handling_request_ = true;
         const auto status = [&] {
             const auto _ = utils::finally([&] { this->handling_request_ = false; });
+            if (this->bound_interface_ == rpc_management_interface && *procedure_id == rpc_mgmt_is_server_listening)
+            {
+                writer.write<uint32_t>(0);
+                writer.write<uint32_t>(1);
+                return STATUS_SUCCESS;
+            }
             return this->handle_rpc(win_emu, *procedure_id, rpc_context, writer, reply_handles);
         }();
         if (std::exchange(this->current_call_deferred_, false))
