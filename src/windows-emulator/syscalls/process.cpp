@@ -571,6 +571,15 @@ namespace sogen
                 return STATUS_INVALID_INFO_CLASS;
             }
 
+            if (return_length)
+            {
+                if (const auto status = probe_range(c.win_emu, return_length.value(), sizeof(uint32_t), memory_permission::write);
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+            }
+
             if (!c.proc.is_current_process_handle(process_handle))
             {
                 const auto* managed = c.proc.processes.get(process_handle);
@@ -605,6 +614,11 @@ namespace sogen
                         if (process_information_length < required_length)
                         {
                             return STATUS_INFO_LENGTH_MISMATCH;
+                        }
+
+                        if (const auto status = probe_output_buffer(c, process_information, required_length); status != STATUS_SUCCESS)
+                        {
+                            return status;
                         }
 
                         const auto buffer_start = process_information + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
@@ -742,6 +756,11 @@ namespace sogen
                     return STATUS_BUFFER_TOO_SMALL;
                 }
 
+                if (const auto status = probe_output_buffer(c, process_information, required_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 const emulator_object<USHORT> info{c.emu, process_information};
                 info.access([](USHORT& group) {
                     group = 0; // The process belongs to processor group 0.
@@ -761,8 +780,11 @@ namespace sogen
                 }
 
                 // Read the policy type from the input buffer using safe emulator memory access
-                const emulator_object<PROCESS_MITIGATION_POLICY> policy_obj{c.emu, process_information};
-                const auto policy = policy_obj.read();
+                PROCESS_MITIGATION_POLICY policy{};
+                if (!c.emu.try_read_memory(process_information, &policy, sizeof(policy)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
 
                 if (policy != ProcessDynamicCodePolicy && policy != ProcessChildProcessPolicy && policy != ProcessUserShadowStackPolicy)
                 {
@@ -940,6 +962,12 @@ namespace sogen
                 {
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
+
+                if (const auto status = probe_output_buffer(c, process_information, process_information_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 device_map_query_ex response{};
                 if (process_information_length == sizeof(response))
                 {
@@ -1068,6 +1096,11 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
+                if (const auto status = probe_output_buffer(c, process_information, process_information_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 if (process_information_length == quota_limits64_size)
                 {
                     const auto limits = default_quota_limits<EmulatorTraits<Emu64>>();
@@ -1102,6 +1135,11 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
+                if (const auto status = probe_output_buffer(c, process_information, process_information_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 const std::vector<std::byte> zeroed(process_information_length, std::byte{0});
                 c.emu.write_memory(process_information, zeroed.data(), zeroed.size());
 
@@ -1133,16 +1171,20 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
+                if (const auto status = probe_output_buffer(c, process_information, static_cast<uint32_t>(required_length));
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
                 write_unicode_string(c.emu, process_information, image_path);
 
                 return STATUS_SUCCESS;
             }
 
             case ProcessImageFileNameWin32: {
-                const auto peb = c.proc.peb64.read();
-                emulator_object<RTL_USER_PROCESS_PARAMETERS64> proc_params{c.emu, peb.ProcessParameters};
-                const auto params = proc_params.read();
-                const auto length = params.ImagePathName.Length + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>) + 2;
+                const auto image_path = c.win_emu.mod_manager.executable->module_path.u16string();
+                const auto length = sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>) + (image_path.size() + 1) * sizeof(char16_t);
 
                 if (return_length)
                 {
@@ -1154,8 +1196,13 @@ namespace sogen
                     return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
-                const auto image_name = read_unicode_string(c.emu, params.ImagePathName);
-                write_unicode_string(c.emu, process_information, image_name);
+                if (const auto status = probe_output_buffer(c, process_information, static_cast<uint32_t>(length));
+                    status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
+                write_unicode_string(c.emu, process_information, image_path);
 
                 return STATUS_SUCCESS;
             }
@@ -1205,6 +1252,11 @@ namespace sogen
 
                 const auto buffer_start = process_information + sizeof(UNICODE_STRING<EmulatorTraits<Emu64>>);
                 UNICODE_STRING<EmulatorTraits<Emu64>> info = {.Length = length, .MaximumLength = max_length, .Buffer = buffer_start};
+
+                if (const auto status = probe_output_buffer(c, process_information, required_length); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
 
                 c.emu.write_memory(process_information, info);
                 try
