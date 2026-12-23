@@ -5,6 +5,8 @@ namespace sogen::syscalls
     NTSTATUS handle_NtUserQueryDisplayConfig(const syscall_context& c, UINT32 flags, emulator_object<UINT32> num_path_array_elements,
                                              emulator_pointer path_array, emulator_object<UINT32> current_topology_id,
                                              emulator_pointer reserved);
+    NTSTATUS handle_NtGdiDdDDIQueryVideoMemoryInfo(const syscall_context& c,
+                                                   emulator_object<EMU_D3DKMT_QUERYVIDEOMEMORYINFO> video_memory_info);
 }
 
 namespace sogen::test
@@ -153,5 +155,44 @@ namespace sogen::test
 
         this->emu.memory.write_memory(this->count, uint32_t{1});
         EXPECT_EQ(STATUS_INVALID_PARAMETER, this->query(qdc_only_active_paths | 0x80, this->paths));
+    }
+
+    TEST_F(DisplayConfigTest, QueryVideoMemoryInfoReturnsAdapterBudgets)
+    {
+        const auto packet = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, packet);
+        const emulator_object<EMU_D3DKMT_QUERYVIDEOMEMORYINFO> query{this->context.emu, packet};
+
+        EMU_D3DKMT_QUERYVIDEOMEMORYINFO req{};
+        req.hProcess = 0;
+        req.hAdapter = dxgk_state::warp_adapter_handle;
+        req.MemorySegmentGroup = 0;
+        req.PhysicalAdapterIndex = 0;
+        query.write(req);
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIQueryVideoMemoryInfo(this->context, query));
+        auto out = query.read();
+        EXPECT_EQ(dxgk_state::shared_system_memory_size, out.Budget);
+        EXPECT_EQ(0u, out.CurrentUsage);
+        EXPECT_EQ(0u, out.CurrentReservation);
+        EXPECT_GT(out.AvailableForReservation, 0u);
+        EXPECT_LE(out.AvailableForReservation, out.Budget);
+
+        req.hAdapter = dxgk_state::discrete_adapter_handle;
+        query.write(req);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIQueryVideoMemoryInfo(this->context, query));
+        out = query.read();
+        EXPECT_EQ(dxgk_state::dedicated_video_memory_size, out.Budget);
+        EXPECT_GT(out.AvailableForReservation, 0u);
+        EXPECT_LE(out.AvailableForReservation, out.Budget);
+
+        req.hAdapter = 0xDEADBEEF;
+        query.write(req);
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtGdiDdDDIQueryVideoMemoryInfo(this->context, query));
+
+        req.hAdapter = dxgk_state::warp_adapter_handle;
+        req.MemorySegmentGroup = 2;
+        query.write(req);
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtGdiDdDDIQueryVideoMemoryInfo(this->context, query));
     }
 }
