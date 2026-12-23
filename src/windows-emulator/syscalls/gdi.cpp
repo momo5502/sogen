@@ -3024,10 +3024,20 @@ namespace sogen
                 return handle_value;
             }
 
+            constexpr uint32_t k_raster_cap_bitblt = 0x0001;
+            constexpr uint32_t k_raster_cap_bitmap64 = 0x0008;
+            constexpr uint32_t k_raster_cap_gdi20_output = 0x0010;
+            constexpr uint32_t k_raster_cap_di_bitmap = 0x0080;
+            constexpr uint32_t k_raster_cap_dib_to_device = 0x0200;
+            constexpr uint32_t k_raster_cap_stretchblt = 0x0800;
+            constexpr uint32_t k_raster_cap_stretchdib = 0x2000;
+
             uint32_t get_device_caps_value(const process_context& proc, const uint32_t index)
             {
                 switch (index)
                 {
+                case 2: // TECHNOLOGY
+                    return 1;
                 case 4: // HORZSIZE
                     return (proc.display_width * 254) / (k_default_dpi * 10);
                 case 6: // VERTSIZE
@@ -3038,16 +3048,25 @@ namespace sogen
                 case 0xA:  // VERTRES
                 case 0x75: // DESKTOPVERTRES
                     return proc.display_height;
-                case 14:
-                case 0x28: // PLANES
-                case 0x2A: // NUMBRUSHES
-                case 0x2C: // NUMPENS
+                case 12: // BITSPIXEL
+                    return 32;
+                case 14: // PLANES
                     return 1;
+                case 24: // NUMCOLORS
+                    return std::numeric_limits<uint32_t>::max();
+                case 36: // CLIPCAPS
+                    return 1;
+                case 38: // RASTERCAPS
+                    return k_raster_cap_bitblt | k_raster_cap_bitmap64 | k_raster_cap_gdi20_output | k_raster_cap_di_bitmap |
+                           k_raster_cap_dib_to_device | k_raster_cap_stretchblt | k_raster_cap_stretchdib;
+                case 0x28: // ASPECTX
+                case 0x2A: // ASPECTY
+                    return 36;
+                case 0x2C: // ASPECTXY
+                    return 51;
                 case 0x58: // LOGPIXELSX
                 case 0x5A: // LOGPIXELSY
                     return k_default_dpi;
-                case 12:
-                    return 32;
                 default:
                     return 0;
                 }
