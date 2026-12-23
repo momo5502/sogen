@@ -309,6 +309,16 @@ namespace sogen
             }
 
             // SetWaitableTimer(Ex) uses this call for every timer, high-resolution ones from NtCreateTimer2 included.
+            const auto [entry, status] = find_timer(c, timer_handle, timer_kind::any);
+            if (!entry)
+            {
+                return status;
+            }
+            if (entry->extended &&
+                (info.apc_routine || info.apc_context || info.wake_context || info.tolerable_delay || info.previous_state))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
             return set_timer(
                 c, timer_handle, timer_kind::any,
                 emulator_object<LARGE_INTEGER>{c.emu, timer_set_information + offsetof(timer_set_coalescable_timer_info, due_time)},
@@ -359,6 +369,10 @@ namespace sogen
             if (!entry)
             {
                 return status;
+            }
+            if (entry->extended && current_state)
+            {
+                return STATUS_INVALID_PARAMETER;
             }
             current_state.write_if_valid(static_cast<BOOLEAN>(entry->is_signaled(c.win_emu.clock())));
             entry->cancel();

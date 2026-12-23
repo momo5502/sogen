@@ -20,6 +20,19 @@ namespace sogen::test
 {
     namespace
     {
+        struct coalescable_info
+        {
+            LARGE_INTEGER due_time;
+            uint64_t apc_routine;
+            uint64_t apc_context;
+            uint64_t wake_context;
+            ULONG period;
+            ULONG tolerable_delay;
+            uint64_t previous_state;
+        };
+
+        static_assert(sizeof(coalescable_info) == 48);
+
         class timer_test_clock : public utils::clock
         {
           public:
@@ -186,19 +199,6 @@ namespace sogen::test
 
     TEST_F(TimerRuntimeTest, SetTimerExArmsBothTimerKinds)
     {
-        struct coalescable_info
-        {
-            LARGE_INTEGER due_time;
-            uint64_t apc_routine;
-            uint64_t apc_context;
-            uint64_t wake_context;
-            ULONG period;
-            ULONG tolerable_delay;
-            uint64_t previous_state;
-        };
-
-        static_assert(sizeof(coalescable_info) == 48);
-
         for (const bool extended : {false, true})
         {
             this->clock->elapsed = {};
@@ -222,5 +222,33 @@ namespace sogen::test
             this->clock->elapsed = std::chrono::milliseconds(1);
             EXPECT_TRUE(entry->is_signaled(this->clock->steady_now())) << "extended=" << extended;
         }
+    }
+
+    TEST_F(TimerRuntimeTest, HighResolutionTimerRefusesOptionalArguments)
+    {
+        const auto h = this->create(true);
+        auto* entry = this->emu->process.timers.get(h);
+        const auto state = this->storage + 0x400;
+        this->emu->memory.write_memory(state, uint8_t{0xCC});
+
+        for (const auto field : {&coalescable_info::apc_routine, &coalescable_info::apc_context, &coalescable_info::wake_context,
+                                 &coalescable_info::previous_state})
+        {
+            coalescable_info info{.due_time = {.QuadPart = -10000}};
+            info.*field = state;
+            this->emu->memory.write_memory(this->storage + 0x300, &info, sizeof(info));
+            EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtSetTimerEx(this->context(), h, 0, this->storage + 0x300, sizeof(info)));
+        }
+        const coalescable_info delayed{.due_time = {.QuadPart = -10000}, .tolerable_delay = 1};
+        this->emu->memory.write_memory(this->storage + 0x300, &delayed, sizeof(delayed));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtSetTimerEx(this->context(), h, 0, this->storage + 0x300, sizeof(delayed)));
+        EXPECT_FALSE(entry->due_time.has_value());
+
+        ASSERT_EQ(STATUS_SUCCESS, this->set(h, -10000));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtCancelTimer(this->context(), h, {this->emu->memory, state}));
+        EXPECT_TRUE(entry->due_time.has_value());
+        EXPECT_EQ(0xCC, this->emu->memory.read_memory<uint8_t>(state));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtCancelTimer(this->context(), h, {this->emu->memory}));
+        EXPECT_FALSE(entry->due_time.has_value());
     }
 }
