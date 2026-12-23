@@ -4506,6 +4506,11 @@ namespace sogen
 
             void encode_dib_row(const std::span<const uint32_t> source, const uint16_t bit_count, const std::span<uint8_t> row)
             {
+                if (bit_count == 1)
+                {
+                    std::ranges::fill(row, uint8_t{0});
+                }
+
                 for (size_t x = 0; x < source.size(); ++x)
                 {
                     const auto pixel = source[x];
@@ -4532,7 +4537,6 @@ namespace sogen
                         row[(x * 3) + 2] = red;
                         break;
                     default:
-                        memcpy(&row[x * 4], &pixel, sizeof(pixel));
                         break;
                     }
                 }
@@ -4586,6 +4590,7 @@ namespace sogen
                 return bi_height;
             }
 
+            std::vector<uint8_t> packed_row(bit_count == 32 ? 0 : stride);
             uint32_t copied = 0;
             for (uint32_t row = 0; row < scan_lines; ++row)
             {
@@ -4601,9 +4606,15 @@ namespace sogen
                 }
                 const uint32_t src_y = top_down ? dib_row : surface.height - 1 - dib_row;
                 const std::span source{surface.pixels.data() + (static_cast<size_t>(src_y) * surface.width), surface.width};
-                std::vector<uint8_t> packed_row(stride);
-                encode_dib_row(source, bit_count, packed_row);
-                c.emu.write_memory(bits + dst_offset, packed_row.data(), packed_row.size());
+                if (bit_count == 32)
+                {
+                    c.emu.write_memory(bits + dst_offset, source.data(), stride);
+                }
+                else
+                {
+                    encode_dib_row(source, bit_count, packed_row);
+                    c.emu.write_memory(bits + dst_offset, packed_row.data(), packed_row.size());
+                }
                 ++copied;
             }
 

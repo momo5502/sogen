@@ -3,6 +3,8 @@
 namespace sogen::syscalls
 {
     uint64_t handle_NtGdiCreateCompatibleDC(const syscall_context& c, hdc dc);
+    uint64_t handle_NtGdiCreateBitmap(const syscall_context& c, uint32_t width, uint32_t height, uint32_t planes, uint32_t bits_pixel,
+                                      emulator_pointer bits);
     uint64_t handle_NtGdiCreateDIBitmapInternal(const syscall_context& c, hdc dc, int32_t width, int32_t height, uint32_t init,
                                                 emulator_pointer bits, emulator_pointer info, uint32_t usage, uint32_t max_info,
                                                 uint32_t max_bits, uint32_t flags, uint64_t color_transform);
@@ -48,20 +50,20 @@ namespace sogen::test
                 return {.win_emu = this->emu, .emu = this->emu.vcpu(0).cpu, .vcpu = this->emu.vcpu(0), .proc = this->emu.process};
             }
 
-            void write_header(const int32_t header_height)
+            void write_header(const int32_t header_height, const uint16_t bit_count = 24)
             {
                 EMU_BITMAPINFOHEADER header{};
                 header.biSize = sizeof(header);
                 header.biWidth = width;
                 header.biHeight = header_height;
                 header.biPlanes = 1;
-                header.biBitCount = 24;
+                header.biBitCount = bit_count;
                 this->emu.memory.write_memory(this->info, &header, sizeof(header));
             }
 
-            std::array<uint8_t, image_size> get_bits(const int32_t header_height)
+            std::array<uint8_t, image_size> get_bits(const int32_t header_height, const uint16_t bit_count = 24)
             {
-                this->write_header(header_height);
+                this->write_header(header_height, bit_count);
                 EXPECT_EQ(height,
                           syscalls::handle_NtGdiGetDIBitsInternal(this->context(), this->dc, make_handle(this->bitmap), 0, height,
                                                                   this->bits, this->info, 0, image_size, sizeof(EMU_BITMAPINFOHEADER)));
@@ -94,5 +96,31 @@ namespace sogen::test
 
         EXPECT_TRUE(std::equal(pixels.begin() + stride, pixels.end(), result.begin()));
         EXPECT_TRUE(std::equal(pixels.begin(), pixels.begin() + stride, result.begin() + stride));
+    }
+
+    TEST_F(GdiGetDIBitsTest, ReturnsTheRequested32BitRows)
+    {
+        const auto result = this->get_bits(height, 32);
+
+        for (size_t y = 0; y < height; ++y)
+        {
+            for (size_t x = 0; x < width; ++x)
+            {
+                const auto* expected = &pixels[(y * stride) + (x * 3)];
+                EXPECT_TRUE(std::equal(expected, expected + 3, &result[(y * width + x) * 4]));
+            }
+        }
+    }
+
+    TEST_F(GdiGetDIBitsTest, MonochromeRowsAreIndependent)
+    {
+        constexpr std::array<uint8_t, 4> rows = {0xA0, 0, 0x40, 0};
+        this->emu.memory.write_memory(this->bits, rows.data(), rows.size());
+        this->bitmap = syscalls::handle_NtGdiCreateBitmap(this->context(), width, height, 1, 1, this->bits);
+        ASSERT_NE(0u, this->bitmap);
+
+        const auto result = this->get_bits(-height, 1);
+        EXPECT_EQ(0xA0, result[0]);
+        EXPECT_EQ(0x40, result[4]);
     }
 }
