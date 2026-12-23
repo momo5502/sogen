@@ -1,5 +1,7 @@
 #include "std_include.hpp"
 
+#include <limits>
+
 namespace sogen::syscalls
 {
     uint64_t handle_NtGdiCreateCompatibleDC(const syscall_context& c, hdc dc);
@@ -12,6 +14,7 @@ namespace sogen::syscalls
                                               uint32_t transform_coordinates, uint64_t color_transform);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
+    uint32_t handle_NtGdiGetDeviceCaps(const syscall_context& c, hdc dc, uint32_t index);
 }
 
 namespace sogen::test
@@ -110,5 +113,30 @@ namespace sogen::test
         {
             EXPECT_EQ(k_background, this->pixel(x)) << "column " << x;
         }
+    }
+
+    TEST_F(GdiSetDIBitsTest, DisplayDcReportsRasterDrawingCapabilities)
+    {
+        const auto technology = syscalls::handle_NtGdiGetDeviceCaps(this->context(), this->dc, 2);
+        const auto colors = syscalls::handle_NtGdiGetDeviceCaps(this->context(), this->dc, 24);
+        const auto clipping = syscalls::handle_NtGdiGetDeviceCaps(this->context(), this->dc, 36);
+        const auto raster = syscalls::handle_NtGdiGetDeviceCaps(this->context(), this->dc, 38);
+        const auto aspect_x = syscalls::handle_NtGdiGetDeviceCaps(this->context(), this->dc, 40);
+        const auto aspect_y = syscalls::handle_NtGdiGetDeviceCaps(this->context(), this->dc, 42);
+        const auto aspect_xy = syscalls::handle_NtGdiGetDeviceCaps(this->context(), this->dc, 44);
+
+        EXPECT_EQ(1u, technology);
+        EXPECT_EQ(std::numeric_limits<uint32_t>::max(), colors);
+        EXPECT_EQ(1u, clipping);
+        EXPECT_EQ(36u, aspect_x);
+        EXPECT_EQ(36u, aspect_y);
+        EXPECT_EQ(51u, aspect_xy);
+        EXPECT_EQ(0x0001u, raster & 0x0001u);
+        EXPECT_EQ(0x0008u, raster & 0x0008u);
+        EXPECT_EQ(0x0010u, raster & 0x0010u);
+        EXPECT_EQ(0x0080u, raster & 0x0080u);
+        EXPECT_EQ(0x0200u, raster & 0x0200u);
+        EXPECT_EQ(0x0800u, raster & 0x0800u);
+        EXPECT_EQ(0x2000u, raster & 0x2000u);
     }
 }
