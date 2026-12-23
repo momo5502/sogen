@@ -8604,6 +8604,49 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
+        NTSTATUS handle_NtGdiDdDDIQueryVideoMemoryInfo(const syscall_context& c,
+                                                       const emulator_object<EMU_D3DKMT_QUERYVIDEOMEMORYINFO> video_memory_info)
+        {
+            constexpr UINT32 segment_group_local = 0;
+            constexpr UINT32 segment_group_non_local = 1;
+
+            if (!video_memory_info)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto input = video_memory_info.try_read();
+            if (!input)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            if (input->hProcess != 0 && !c.proc.is_current_process_handle(handle{.bits = input->hProcess}))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            if (!dxgk_state::has_adapter(input->hAdapter) || input->PhysicalAdapterIndex != 0 ||
+                (input->MemorySegmentGroup != segment_group_local && input->MemorySegmentGroup != segment_group_non_local))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const bool is_discrete = input->hAdapter == dxgk_state::discrete_adapter_handle;
+            const uint64_t budget = (input->MemorySegmentGroup == segment_group_local && is_discrete)
+                                        ? dxgk_state::dedicated_video_memory_size
+                                        : dxgk_state::shared_system_memory_size;
+
+            auto result = *input;
+            result.Budget = budget;
+            result.CurrentUsage = 0;
+            result.CurrentReservation = 0;
+            result.AvailableForReservation = budget / 2;
+            video_memory_info.write(result);
+
+            return STATUS_SUCCESS;
+        }
+
         NTSTATUS handle_NtGdiDdDDIGetCachedHybridQueryValue(const syscall_context&, const emulator_object<uint32_t> value)
         {
             if (value)

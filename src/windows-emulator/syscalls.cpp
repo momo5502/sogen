@@ -1127,6 +1127,8 @@ namespace sogen
                                                           emulator_object<EMU_D3DKMT_CONFIGURE_SHARED_RESOURCE> request);
         NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state);
         NTSTATUS handle_NtGdiDdDDIMarkDeviceAsError(const syscall_context& c, emulator_object<EMU_D3DKMT_MARKDEVICEASERROR> mark_error);
+        NTSTATUS handle_NtGdiDdDDIQueryVideoMemoryInfo(const syscall_context& c,
+                                                       emulator_object<EMU_D3DKMT_QUERYVIDEOMEMORYINFO> video_memory_info);
         NTSTATUS handle_NtGdiDdDDIGetCachedHybridQueryValue(const syscall_context& c, emulator_object<uint32_t> value);
         NTSTATUS handle_NtGdiDdDDICacheHybridQueryValue();
         NTSTATUS handle_NtGdiDdDDINetDispQueryMiracastDisplayDeviceSupport(
@@ -2433,6 +2435,7 @@ namespace sogen
         add_handler(NtGdiDdDDIConfigureSharedResource);
         add_handler(NtGdiDdDDIGetDeviceState);
         add_handler(NtGdiDdDDIMarkDeviceAsError);
+        add_handler(NtGdiDdDDIQueryVideoMemoryInfo);
         add_handler(NtGdiDdDDIGetCachedHybridQueryValue);
         add_handler(NtGdiDdDDICacheHybridQueryValue);
         add_handler(NtGdiDdDDINetDispQueryMiracastDisplayDeviceSupport);

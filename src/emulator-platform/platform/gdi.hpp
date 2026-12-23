@@ -938,6 +938,21 @@ namespace sogen
         UINT32 Reason;
     };
 
+    struct EMU_D3DKMT_QUERYVIDEOMEMORYINFO
+    {
+        UINT64 hProcess;
+        UINT32 hAdapter;
+        UINT32 MemorySegmentGroup;
+        UINT64 Budget;
+        UINT64 CurrentUsage;
+        UINT64 CurrentReservation;
+        UINT64 AvailableForReservation;
+        UINT32 PhysicalAdapterIndex;
+        UINT32 Reserved;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_QUERYVIDEOMEMORYINFO) == 0x38);
+
     struct EMU_D3DKMT_MIRACAST_DISPLAY_DEVICE_CAPS
     {
         BOOLEAN HdcpSupported;
