@@ -145,6 +145,36 @@ namespace sogen
             }
         };
 
+        struct appv_notification_port : rpc_port
+        {
+            NTSTATUS handle_rpc(windows_emulator& win_emu, const uint32_t procedure_id, const lpc_request_context& c,
+                                utils::aligned_binary_writer& writer, std::vector<alpc_reply_handle>&) override
+            {
+                constexpr std::array<uint8_t, 16> interface_id = {0xdd, 0x2a, 0x9d, 0xd9, 0x00, 0x4f, 0xb8, 0x41,
+                                                                  0xbf, 0x99, 0xbb, 0x03, 0x12, 0x7f, 0x01, 0x5f};
+                if (this->bound_interface() != interface_id || procedure_id != 0)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+                if (c.send_buffer_length < sizeof(uint32_t))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+                const auto process_id = emulator_object<uint32_t>{win_emu.memory, c.send_buffer}.try_read();
+                if (!process_id)
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                if (*process_id != win_emu.process.process_id)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                writer.write<uint32_t>(0);
+                return STATUS_SUCCESS;
+            }
+        };
+
     }
 
     NTSTATUS port::create_section(const uint64_t size, uint64_t& section_handle, uint64_t& actual_size)
@@ -402,6 +432,11 @@ namespace sogen
             // User-Mode Power Orchestrator. The audio stack registers a power request here while starting a
             // stream; without a responder the render worker retries and then stalls.
             return std::make_unique<stub_rpc_port>();
+        }
+
+        if (port == u"\\RPC Control\\AppV-ISV-APPV-VIRTMAN-NOTIFICATIONS")
+        {
+            return std::make_unique<appv_notification_port>();
         }
 
         if (const auto stream_id = parse_audio_endpoint_port_name(port))
