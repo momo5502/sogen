@@ -3216,6 +3216,28 @@ namespace sogen
                 {
                     return std::nullopt;
                 }
+                const auto end = address + size;
+                if (end < address)
+                {
+                    return std::nullopt;
+                }
+
+                for (auto cursor = address; cursor < end;)
+                {
+                    const auto region = c.win_emu.memory.get_region_info(cursor);
+                    if (!region.is_committed || region.permissions.is_guarded() ||
+                        (region.permissions.common & memory_permission::read) == memory_permission::none)
+                    {
+                        return std::nullopt;
+                    }
+
+                    const auto region_end = region.start + region.length;
+                    if (region_end <= cursor)
+                    {
+                        return std::nullopt;
+                    }
+                    cursor = std::min(end, region_end);
+                }
 
                 std::vector<uint8_t> data(size);
                 return c.emu.try_read_memory(address, data.data(), data.size()) ? std::optional{std::move(data)} : std::nullopt;
@@ -8302,25 +8324,25 @@ namespace sogen
                     return STATUS_INVALID_PARAMETER;
                 }
 
-                const bool nt_security_sharing = (request.Flags & nt_security_share_flags) == nt_security_share_flags;
-                std::vector<uint8_t> runtime;
-                std::vector<uint8_t> driver;
-                if (nt_security_sharing)
-                {
-                    auto runtime_data = read_dxgk_private_data(c, request.pPrivateRuntimeData, request.PrivateRuntimeDataSize);
-                    auto driver_data = read_dxgk_private_data(c, request.pPrivateDriverData, request.PrivateDriverDataSize);
-                    if (!runtime_data || !driver_data)
-                    {
-                        return STATUS_ACCESS_VIOLATION;
-                    }
-                    runtime = std::move(*runtime_data);
-                    driver = std::move(*driver_data);
-                }
                 if (created_resource)
                 {
+                    const bool nt_security_sharing = (request.Flags & nt_security_share_flags) == nt_security_share_flags;
+                    std::vector<uint8_t> runtime;
+                    std::vector<uint8_t> driver;
+                    if (nt_security_sharing)
+                    {
+                        auto runtime_data = read_dxgk_private_data(c, request.pPrivateRuntimeData, request.PrivateRuntimeDataSize);
+                        auto driver_data = read_dxgk_private_data(c, request.pPrivateDriverData, request.PrivateDriverDataSize);
+                        if (!runtime_data || !driver_data)
+                        {
+                            return STATUS_ACCESS_VIOLATION;
+                        }
+                        runtime = std::move(*runtime_data);
+                        driver = std::move(*driver_data);
+                    }
                     request.hResource = dxgk.create_resource();
+                    dxgk.record_resource_private_data(request.hResource, std::move(runtime), std::move(driver), nt_security_sharing);
                 }
-                dxgk.record_resource_private_data(request.hResource, std::move(runtime), std::move(driver), nt_security_sharing);
             }
 
             if (request.NumAllocations > 0 && request.pAllocationInfo != 0)

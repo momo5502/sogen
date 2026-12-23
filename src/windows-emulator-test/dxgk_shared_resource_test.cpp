@@ -317,4 +317,70 @@ namespace sogen::test
             EXPECT_EQ(request.hResource, this->emu.memory.read_memory<EMU_D3DKMT_CREATEALLOCATION>(this->storage).hResource);
         }
     }
+
+    TEST_F(DxgkSharedResourceTest, SharedResourceRejectsHugeUnmappedPrivateDataBeforeAllocating)
+    {
+        EMU_D3DKMT_CREATEALLOCATION request{};
+        request.hDevice = this->source_device;
+        request.Flags = 0x43;
+        request.NumAllocations = 1;
+        request.pAllocationInfo = this->storage + 0x400;
+        request.PrivateRuntimeDataSize = UINT32_MAX;
+
+        for (const auto address : {uint64_t{0xDEADBEEF}, this->storage + 0x100})
+        {
+            request.pPrivateRuntimeData = address;
+            this->emu.memory.write_memory(this->storage, request);
+            EXPECT_EQ(STATUS_ACCESS_VIOLATION,
+                      syscalls::handle_NtGdiDdDDICreateAllocation(this->context(), {this->emu.memory, this->storage}));
+            EXPECT_EQ(0u, this->emu.memory.read_memory<EMU_D3DKMT_CREATEALLOCATION>(this->storage).hResource);
+        }
+    }
+
+    TEST_F(DxgkSharedResourceTest, AddingAllocationToShareableResourcePreservesOriginalPrivateData)
+    {
+        const auto created = this->create_resource(0x43);
+        ASSERT_NE(0u, created.resource);
+
+        EMU_D3DDDI_ALLOCATIONINFO info{};
+        info.pPrivateDriverData = this->storage + 0x300;
+        info.PrivateDriverDataSize = 28;
+        this->emu.memory.write_memory(this->storage + 0x400, info);
+
+        EMU_D3DKMT_CREATEALLOCATION request{};
+        request.hDevice = this->source_device;
+        request.hResource = created.resource;
+        request.Flags = 1;
+        request.NumAllocations = 1;
+        request.pAllocationInfo = this->storage + 0x400;
+        request.pPrivateRuntimeData = 0xDEADBEEF;
+        request.PrivateRuntimeDataSize = UINT32_MAX;
+        request.pPrivateDriverData = 0xDEADBEEF;
+        request.PrivateDriverDataSize = UINT32_MAX;
+        this->emu.memory.write_memory(this->storage, request);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDICreateAllocation(this->context(), {this->emu.memory, this->storage}));
+        EXPECT_EQ(created.resource, this->emu.memory.read_memory<EMU_D3DKMT_CREATEALLOCATION>(this->storage).hResource);
+        ASSERT_NE(0u, this->emu.memory.read_memory<EMU_D3DDDI_ALLOCATIONINFO>(this->storage + 0x400).hAllocation);
+
+        ASSERT_EQ(STATUS_SUCCESS, this->share_object(created.resource));
+        const auto shared = this->emu.memory.read_memory<handle>(this->storage + 0x508);
+        ASSERT_NE(0u, shared.bits);
+
+        EMU_D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE query{};
+        query.hDevice = this->target_device;
+        query.hNtHandle = shared.bits;
+        query.PrivateRuntimeDataSize = 8;
+        query.pPrivateRuntimeData = this->storage + 0x700;
+        this->emu.memory.write_memory(this->storage + 0x600, query);
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtGdiDdDDIQueryResourceInfoFromNtHandle(this->context(), {this->emu.memory, this->storage + 0x600}));
+        query = this->emu.memory.read_memory<EMU_D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE>(this->storage + 0x600);
+        EXPECT_EQ(8u, query.PrivateRuntimeDataSize);
+        EXPECT_EQ(4u, query.ResourcePrivateDriverDataSize);
+        EXPECT_EQ(56u, query.TotalPrivateDriverDataSize);
+        EXPECT_EQ(2u, query.NumAllocations);
+        EXPECT_EQ((std::array<uint8_t, 8>{11, 12, 13, 14, 15, 16, 17, 18}),
+                  (this->emu.memory.read_memory<std::array<uint8_t, 8>>(this->storage + 0x700)));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), shared));
+    }
 }
