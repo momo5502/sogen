@@ -66,6 +66,18 @@ namespace sogen
                                        [&](const auto& entry) { return entry.second.open && predicate(entry.second.resource); });
         }
 
+        template <typename Visitor>
+        void for_each_open(Visitor&& visit) const
+        {
+            for (const auto& [handle, entry] : this->entries_)
+            {
+                if (entry.open)
+                {
+                    visit(handle, entry.resource);
+                }
+            }
+        }
+
         const T* find_queued(const std::uint32_t handle) const
         {
             const auto it = this->entries_.find(handle);

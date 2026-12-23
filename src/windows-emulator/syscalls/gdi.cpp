@@ -3205,6 +3205,22 @@ namespace sogen
 #endif
             }
 
+            std::optional<std::vector<uint8_t>> read_dxgk_private_data(const syscall_context& c, const uint64_t address,
+                                                                       const uint32_t size)
+            {
+                if (size == 0)
+                {
+                    return std::vector<uint8_t>{};
+                }
+                if (address == 0)
+                {
+                    return std::nullopt;
+                }
+
+                std::vector<uint8_t> data(size);
+                return c.emu.try_read_memory(address, data.data(), data.size()) ? std::optional{std::move(data)} : std::nullopt;
+            }
+
             uint64_t infer_warp_allocation_size_from_private_data(const syscall_context& c, const uint64_t private_data,
                                                                   const uint32_t private_data_size, dxgk_state::surface_layout& surface)
             {
@@ -7695,12 +7711,65 @@ namespace sogen
                     return c.proc.dxgk.can_share(object) || object == dxgk_state::shared_primary_handle;
                 }))
             {
-                return STATUS_INVALID_HANDLE;
+                return STATUS_INVALID_PARAMETER;
             }
 
-            const auto shared = c.proc.dxgk_shared_objects.store(dxgk_shared_object{});
+            dxgk_shared_object shared_object{};
+            for (const auto object : objects)
+            {
+                const auto* resource = c.proc.dxgk.get_resource_private_data(object);
+                if (resource && c.proc.dxgk.has_resource(object))
+                {
+                    if (shared_object.resource)
+                    {
+                        return STATUS_NOT_SUPPORTED;
+                    }
+                    shared_object.resource = *resource;
+                    std::erase_if(shared_object.resource->allocations,
+                                  [&](const auto& allocation) { return !c.proc.dxgk.get_allocation(allocation.handle); });
+                    if (shared_object.resource->allocations.empty())
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                }
+                if (c.proc.dxgk.is_monitored_fence(object))
+                {
+                    if (shared_object.monitored_fence != 0)
+                    {
+                        return STATUS_NOT_SUPPORTED;
+                    }
+                    shared_object.monitored_fence = object;
+                }
+            }
+            if (object_count != 1 && (shared_object.resource || shared_object.monitored_fence != 0))
+            {
+                return STATUS_NOT_SUPPORTED;
+            }
+            if (shared_object.monitored_fence != 0)
+            {
+                c.proc.dxgk.retain_monitored_fence(shared_object.monitored_fence);
+            }
+            if (shared_object.resource)
+            {
+                for (const auto& allocation : shared_object.resource->allocations)
+                {
+                    c.proc.dxgk.retain_allocation(allocation.handle);
+                }
+            }
+            const auto shared = c.proc.dxgk_shared_objects.store(std::move(shared_object));
             if (!shared_handle.try_write(shared))
             {
+                if (const auto* object = c.proc.dxgk_shared_objects.get(shared); object && object->resource)
+                {
+                    for (const auto& allocation : object->resource->allocations)
+                    {
+                        c.proc.dxgk.release_allocation(c.win_emu.memory, allocation.handle);
+                    }
+                }
+                if (const auto* object = c.proc.dxgk_shared_objects.get(shared); object && object->monitored_fence != 0)
+                {
+                    c.proc.dxgk.release_monitored_fence(c.win_emu.memory, object->monitored_fence);
+                }
                 c.proc.dxgk_shared_objects.erase(shared);
                 return STATUS_ACCESS_VIOLATION;
             }
@@ -7876,9 +7945,10 @@ namespace sogen
             if (request.Info.Type == monitored_fence_type)
             {
                 auto& fence = request.Info.Value.MonitoredFence;
-                request.hSyncObject =
-                    c.proc.dxgk.create_monitored_fence(c.win_emu.memory, request.hDevice, fence.InitialFenceValue,
-                                                       fence.FenceValueCPUVirtualAddress, fence.FenceValueGPUVirtualAddress);
+                constexpr uint32_t nt_security_share_flags = 0x3;
+                request.hSyncObject = c.proc.dxgk.create_monitored_fence(
+                    c.win_emu.memory, request.hDevice, fence.InitialFenceValue, fence.FenceValueCPUVirtualAddress,
+                    fence.FenceValueGPUVirtualAddress, (request.Info.Flags & nt_security_share_flags) == nt_security_share_flags);
                 if (request.hSyncObject == 0)
                 {
                     return STATUS_NO_MEMORY;
@@ -7895,6 +7965,41 @@ namespace sogen
             dxgk_info(c, "NtGdiDdDDICreateSynchronizationObject: Created synchronization object 0x%X on device 0x%X type %u",
                       request.hSyncObject, request.hDevice, static_cast<UINT32>(request.Info.Type));
 
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIOpenSyncObjectFromNtHandle2(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_OPENSYNCOBJECTFROMNTHANDLE2> sync_object_desc)
+        {
+            if (!sync_object_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            auto request = sync_object_desc.read();
+            if (!c.proc.dxgk.has_device(request.hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            const auto* shared = c.proc.dxgk_shared_objects.get(make_handle(request.hNtHandle));
+            if (!shared || shared->monitored_fence == 0)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            request.hSyncObject = c.proc.dxgk.open_shared_monitored_fence(shared->monitored_fence, request.hDevice,
+                                                                          request.Value.MonitoredFence.FenceValueCPUVirtualAddress,
+                                                                          request.Value.MonitoredFence.FenceValueGPUVirtualAddress);
+            if (request.hSyncObject == 0)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            if (!sync_object_desc.try_write(request))
+            {
+                c.proc.dxgk.destroy_monitored_fence(c.win_emu, request.hSyncObject);
+                return STATUS_ACCESS_VIOLATION;
+            }
             return STATUS_SUCCESS;
         }
 
@@ -8182,11 +8287,40 @@ namespace sogen
             {
                 return STATUS_INVALID_HANDLE;
             }
+            if (request.hResource != 0 && !dxgk.get_resource_private_data(request.hResource))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
 
             constexpr uint32_t create_resource_flag = 0x1;
-            if (request.hResource == 0 && (request.Flags & create_resource_flag) != 0)
+            constexpr uint32_t nt_security_share_flags = 0x43;
+            const bool created_resource = (request.Flags & create_resource_flag) != 0 && request.hResource == 0;
+            if ((request.Flags & create_resource_flag) != 0)
             {
-                request.hResource = dxgk.create_resource();
+                if (request.NumAllocations == 0 || request.pAllocationInfo == 0)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const bool nt_security_sharing = (request.Flags & nt_security_share_flags) == nt_security_share_flags;
+                std::vector<uint8_t> runtime;
+                std::vector<uint8_t> driver;
+                if (nt_security_sharing)
+                {
+                    auto runtime_data = read_dxgk_private_data(c, request.pPrivateRuntimeData, request.PrivateRuntimeDataSize);
+                    auto driver_data = read_dxgk_private_data(c, request.pPrivateDriverData, request.PrivateDriverDataSize);
+                    if (!runtime_data || !driver_data)
+                    {
+                        return STATUS_ACCESS_VIOLATION;
+                    }
+                    runtime = std::move(*runtime_data);
+                    driver = std::move(*driver_data);
+                }
+                if (created_resource)
+                {
+                    request.hResource = dxgk.create_resource();
+                }
+                dxgk.record_resource_private_data(request.hResource, std::move(runtime), std::move(driver), nt_security_sharing);
             }
 
             if (request.NumAllocations > 0 && request.pAllocationInfo != 0)
@@ -8199,6 +8333,25 @@ namespace sogen
                     dxgk_state::surface_layout surface{};
 
                     const auto info = infos.read(index);
+                    std::optional<std::vector<uint8_t>> driver;
+                    const bool capture_private_data =
+                        request.hResource != 0 && dxgk.get_resource_private_data(request.hResource)->nt_security_sharing;
+                    if (capture_private_data)
+                    {
+                        driver = read_dxgk_private_data(c, info.pPrivateDriverData, info.PrivateDriverDataSize);
+                        if (!driver)
+                        {
+                            for (const auto alloc_handle : allocations)
+                            {
+                                dxgk.destroy_allocation(memory, alloc_handle);
+                            }
+                            if (created_resource)
+                            {
+                                dxgk.destroy_resource_allocations(memory, request.hResource);
+                            }
+                            return STATUS_ACCESS_VIOLATION;
+                        }
+                    }
                     const auto size =
                         infer_warp_allocation_size_from_private_data(c, info.pPrivateDriverData, info.PrivateDriverDataSize, surface);
 
@@ -8211,7 +8364,15 @@ namespace sogen
                         {
                             dxgk.destroy_allocation(memory, alloc_handle);
                         }
+                        if (created_resource)
+                        {
+                            dxgk.destroy_resource_allocations(memory, request.hResource);
+                        }
                         return STATUS_NO_MEMORY;
+                    }
+                    if (capture_private_data)
+                    {
+                        dxgk.record_allocation_private_data(handle, std::move(*driver));
                     }
                 }
 
@@ -8317,6 +8478,158 @@ namespace sogen
                 params.NumAllocations = 1;
             });
 
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIQueryResourceInfoFromNtHandle(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_QUERYRESOURCEINFOFROMNTHANDLE> resource_info)
+        {
+            auto params = resource_info.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (!c.proc.dxgk.has_device(params->hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            const auto* shared = c.proc.dxgk_shared_objects.get(make_handle(params->hNtHandle));
+            if (!shared || !shared->resource)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            const auto& resource = *shared->resource;
+            uint64_t total_driver_size = 0;
+            for (const auto& allocation : resource.allocations)
+            {
+                total_driver_size += allocation.private_data.size();
+            }
+            if (total_driver_size > std::numeric_limits<uint32_t>::max())
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto capacity = params->PrivateRuntimeDataSize;
+            params->PrivateRuntimeDataSize = static_cast<uint32_t>(resource.runtime_private_data.size());
+            params->TotalPrivateDriverDataSize = static_cast<uint32_t>(total_driver_size);
+            params->ResourcePrivateDriverDataSize = static_cast<uint32_t>(resource.resource_private_data.size());
+            params->NumAllocations = static_cast<uint32_t>(resource.allocations.size());
+
+            if (!resource_info.try_write(*params))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (params->pPrivateRuntimeData == 0 || resource.runtime_private_data.empty())
+            {
+                return STATUS_SUCCESS;
+            }
+            if (capacity < resource.runtime_private_data.size())
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+            return c.emu.try_write_memory(params->pPrivateRuntimeData, resource.runtime_private_data.data(),
+                                          resource.runtime_private_data.size())
+                       ? STATUS_SUCCESS
+                       : STATUS_ACCESS_VIOLATION;
+        }
+
+        NTSTATUS handle_NtGdiDdDDIOpenResourceFromNtHandle(const syscall_context& c,
+                                                           const emulator_object<EMU_D3DKMT_OPENRESOURCEFROMNTHANDLE> open_resource)
+        {
+            auto params = open_resource.try_read();
+            if (!params)
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            auto& dxgk = c.proc.dxgk;
+            if (!dxgk.has_device(params->hDevice))
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+            const auto* shared = c.proc.dxgk_shared_objects.get(make_handle(params->hNtHandle));
+            if (!shared || !shared->resource)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            const auto& source = *shared->resource;
+            uint64_t total_driver_size = 0;
+            for (const auto& allocation : source.allocations)
+            {
+                total_driver_size += allocation.private_data.size();
+            }
+            if (total_driver_size > std::numeric_limits<uint32_t>::max() || params->NumAllocations != source.allocations.size() ||
+                params->pOpenAllocationInfo2 == 0)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (params->PrivateRuntimeDataSize < source.runtime_private_data.size() ||
+                params->ResourcePrivateDriverDataSize < source.resource_private_data.size() ||
+                params->TotalPrivateDriverDataBufferSize < total_driver_size ||
+                (!source.runtime_private_data.empty() && params->pPrivateRuntimeData == 0) ||
+                (!source.resource_private_data.empty() && params->pResourcePrivateDriverData == 0) ||
+                (total_driver_size != 0 && params->pTotalPrivateDriverDataBuffer == 0))
+            {
+                return STATUS_BUFFER_TOO_SMALL;
+            }
+
+            const auto write_blob = [&](const uint64_t address, const std::vector<uint8_t>& data) {
+                return data.empty() || c.emu.try_write_memory(address, data.data(), data.size());
+            };
+            if (!write_blob(params->pPrivateRuntimeData, source.runtime_private_data) ||
+                !write_blob(params->pResourcePrivateDriverData, source.resource_private_data))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            const auto resource = dxgk.create_resource();
+            dxgk.record_resource_private_data(resource, source.runtime_private_data, source.resource_private_data,
+                                              source.nt_security_sharing);
+
+            uint64_t private_offset = 0;
+            for (size_t index = 0; index < source.allocations.size(); ++index)
+            {
+                const auto& original = source.allocations[index];
+                const auto allocation = dxgk.open_shared_allocation(original.handle, params->hDevice, resource);
+                if (allocation == 0)
+                {
+                    dxgk.destroy_resource_allocations(c.win_emu.memory, resource);
+                    return STATUS_INVALID_HANDLE;
+                }
+                dxgk.record_allocation_private_data(allocation, original.private_data);
+
+                const auto private_address = params->pTotalPrivateDriverDataBuffer + private_offset;
+                if (!write_blob(private_address, original.private_data))
+                {
+                    dxgk.destroy_resource_allocations(c.win_emu.memory, resource);
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                const auto* opened = dxgk.get_allocation(allocation);
+                EMU_D3DDDI_OPENALLOCATIONINFO2 info{};
+                info.hAllocation = allocation;
+                info.pPrivateDriverData = original.private_data.empty() ? 0 : private_address;
+                info.PrivateDriverDataSize = static_cast<uint32_t>(original.private_data.size());
+                info.GpuVirtualAddress = opened->backing_memory;
+                const emulator_object<EMU_D3DDDI_OPENALLOCATIONINFO2> output{c.emu, params->pOpenAllocationInfo2 +
+                                                                                        index * sizeof(EMU_D3DDDI_OPENALLOCATIONINFO2)};
+                if (!output.try_write(info))
+                {
+                    dxgk.destroy_resource_allocations(c.win_emu.memory, resource);
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                private_offset += original.private_data.size();
+            }
+
+            params->hResource = resource;
+            params->hKeyedMutex = 0;
+            params->hSyncObject = 0;
+            params->TotalPrivateDriverDataBufferSize = static_cast<uint32_t>(total_driver_size);
+            if (!open_resource.try_write(*params))
+            {
+                dxgk.destroy_resource_allocations(c.win_emu.memory, resource);
+                return STATUS_ACCESS_VIOLATION;
+            }
             return STATUS_SUCCESS;
         }
 

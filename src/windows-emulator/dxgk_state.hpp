@@ -19,6 +19,51 @@ namespace sogen
     struct process_context;
     struct event;
 
+    struct dxgk_shared_resource
+    {
+        struct allocation_data
+        {
+            uint32_t handle{};
+            std::vector<uint8_t> private_data{};
+
+            void serialize(utils::buffer_serializer& buffer) const
+            {
+                buffer.write(this->handle);
+                buffer.write_vector(this->private_data);
+            }
+
+            void deserialize(utils::buffer_deserializer& buffer)
+            {
+                buffer.read(this->handle);
+                buffer.read_vector(this->private_data);
+            }
+        };
+
+        uint32_t handle{};
+        bool nt_security_sharing{};
+        std::vector<uint8_t> runtime_private_data{};
+        std::vector<uint8_t> resource_private_data{};
+        std::vector<allocation_data> allocations{};
+
+        void serialize(utils::buffer_serializer& buffer) const
+        {
+            buffer.write(this->handle);
+            buffer.write(this->nt_security_sharing);
+            buffer.write_vector(this->runtime_private_data);
+            buffer.write_vector(this->resource_private_data);
+            buffer.write_vector(this->allocations);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer)
+        {
+            buffer.read(this->handle);
+            buffer.read(this->nt_security_sharing);
+            buffer.read_vector(this->runtime_private_data);
+            buffer.read_vector(this->resource_private_data);
+            buffer.read_vector(this->allocations);
+        }
+    };
+
     class dxgk_state
     {
       public:
@@ -87,6 +132,8 @@ namespace sogen
             uint64_t backing_size{};
             surface_layout surface{};
 
+            uint32_t shared_source_handle{};
+
             void serialize(utils::buffer_serializer& buffer) const
             {
                 buffer.write(this->device);
@@ -96,6 +143,7 @@ namespace sogen
                 buffer.write(this->surface.width);
                 buffer.write(this->surface.height);
                 buffer.write(this->surface.pitch);
+                buffer.write(this->shared_source_handle);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
@@ -107,6 +155,7 @@ namespace sogen
                 buffer.read(this->surface.width);
                 buffer.read(this->surface.height);
                 buffer.read(this->surface.pitch);
+                buffer.read(this->shared_source_handle);
             }
 
             void release_backing(memory_manager& memory) const;
@@ -221,6 +270,10 @@ namespace sogen
 
         uint32_t create_resource();
         bool has_resource(uint32_t resource, std::optional<uint32_t> device = {}) const;
+        void record_resource_private_data(uint32_t resource, std::vector<uint8_t> runtime, std::vector<uint8_t> driver,
+                                          bool nt_security_sharing);
+        void record_allocation_private_data(uint32_t allocation, std::vector<uint8_t> driver);
+        const dxgk_shared_resource* get_resource_private_data(uint32_t resource) const;
 
         const submission_buffers* get_submission_buffers(uint32_t context_handle) const;
         const submission_buffers& reserve_submission_buffers(memory_manager& memory, uint32_t context_handle, uint32_t command_size,
@@ -248,12 +301,19 @@ namespace sogen
         bool can_share(uint32_t handle) const;
 
         uint32_t create_monitored_fence(memory_manager& memory, uint32_t device, uint64_t initial_value, uint64_t& cpu_address,
-                                        uint64_t& gpu_address);
+                                        uint64_t& gpu_address, bool nt_security_sharing = false);
         bool destroy_monitored_fence(windows_emulator& win_emu, uint32_t fence_handle);
+        bool is_monitored_fence(uint32_t handle) const;
+        bool retain_monitored_fence(uint32_t handle);
+        void release_monitored_fence(memory_manager& memory, uint32_t handle);
+        uint32_t open_shared_monitored_fence(uint32_t source_handle, uint32_t device, uint64_t& cpu_address, uint64_t& gpu_address);
 
         uint32_t create_allocation(memory_manager& memory, uint32_t device, uint32_t resource_handle, uint64_t backing_size,
                                    surface_layout surface);
         const dxgk_allocation* get_allocation(uint32_t handle) const;
+        bool retain_allocation(uint32_t handle);
+        void release_allocation(memory_manager& memory, uint32_t handle);
+        uint32_t open_shared_allocation(uint32_t source_handle, uint32_t device, uint32_t resource);
         bool destroy_allocation(memory_manager& memory, uint32_t handle);
         size_t destroy_resource_allocations(memory_manager& memory, uint32_t resource_handle);
 
@@ -266,6 +326,8 @@ namespace sogen
             uint32_t device{};
             dxgk_buffer value{};
             uint64_t gpu_address{};
+            uint32_t shared_source_handle{};
+            bool nt_security_sharing{};
 
             void release_backing(memory_manager& memory) const;
 
@@ -274,6 +336,8 @@ namespace sogen
                 buffer.write(this->value);
                 buffer.write(this->gpu_address);
                 buffer.write(this->device);
+                buffer.write(this->shared_source_handle);
+                buffer.write(this->nt_security_sharing);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
@@ -281,6 +345,8 @@ namespace sogen
                 buffer.read(this->value);
                 buffer.read(this->gpu_address);
                 buffer.read(this->device);
+                buffer.read(this->shared_source_handle);
+                buffer.read(this->nt_security_sharing);
             }
         };
 
@@ -434,6 +500,7 @@ namespace sogen
         std::map<uint32_t, device_state> devices{};
         std::map<uint32_t, uint32_t> paging_queues{};
         resource_table<dxgk_allocation> allocations{};
+        std::map<uint32_t, dxgk_shared_resource> resources_{};
         resource_table<monitored_fence> monitored_fences{};
         std::map<uint32_t, context> contexts{};
         std::map<uint64_t, gpu_signal> gpu_signals{};
