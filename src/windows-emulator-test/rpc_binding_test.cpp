@@ -1,4 +1,5 @@
 #include "std_include.hpp"
+#include "rpc_test_utils.hpp"
 
 #include <binary_writer.hpp>
 #include <port.hpp>
@@ -250,5 +251,22 @@ namespace sogen::test
         EXPECT_EQ(source.send_handle, restored.send_handle);
         EXPECT_EQ(source.send_view_base, restored.send_view_base);
         EXPECT_EQ(source.send_view_size, restored.send_view_size);
+    }
+
+    TEST_F(RpcProtocolTest, ManagementListeningProbeAnswersOnAnExistingEndpoint)
+    {
+        constexpr std::array<uint8_t, 16> management_interface = {0x80, 0xbd, 0xa8, 0xaf, 0x8a, 0x7d, 0xc9, 0x11,
+                                                                  0xbe, 0xf4, 0x08, 0x00, 0x2b, 0x10, 0x29, 0x89};
+        this->bind(u"\\RPC Control\\epmapper", management_interface, 4);
+        const auto reply = this->call(2, {});
+        ASSERT_EQ(STATUS_SUCCESS, reply.status);
+        ASSERT_TRUE(reply.payload);
+        ASSERT_EQ(32u, reply.payload->size());
+        EXPECT_EQ(0u, this->read<uint32_t>(*reply.payload, 24));
+        EXPECT_EQ(1u, this->read<uint32_t>(*reply.payload, 28));
+
+        std::array<uint8_t, 16> application_interface{0x42};
+        this->bind(u"\\RPC Control\\epmapper", application_interface, 4);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, this->call(0, {}).status);
     }
 }
