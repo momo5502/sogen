@@ -1472,7 +1472,7 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtQuerySecurityObject(const syscall_context& c, const handle, const SECURITY_INFORMATION security_information,
+        NTSTATUS handle_NtQuerySecurityObject(const syscall_context& c, const handle h, const SECURITY_INFORMATION security_information,
                                               const emulator_pointer security_descriptor, const ULONG length,
                                               const emulator_object<ULONG> length_needed)
         {
@@ -1485,6 +1485,9 @@ namespace sogen
 
             const auto& owner_sid = c.proc.sid;
             const auto& group_sid = c.proc.sid;
+
+            // Windows files carry no mandatory label unless one was set, and then count as medium integrity.
+            const auto include_label = (security_information & LABEL_SECURITY_INFORMATION) && !c.proc.files.get(h);
 
             // DACL structure
             // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays)
@@ -1520,7 +1523,7 @@ namespace sogen
                 total_size += sizeof(dacl_data);
             }
 
-            if (security_information & LABEL_SECURITY_INFORMATION)
+            if (include_label)
             {
                 total_size += sizeof(sacl_data);
             }
@@ -1565,7 +1568,7 @@ namespace sogen
                 current_offset += sizeof(dacl_data);
             }
 
-            if (security_information & LABEL_SECURITY_INFORMATION)
+            if (include_label)
             {
                 sd.Control |= SE_SACL_PRESENT | SE_SACL_AUTO_INHERITED;
                 sd.Sacl = current_offset;
