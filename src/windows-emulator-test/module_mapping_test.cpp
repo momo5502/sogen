@@ -469,6 +469,34 @@ namespace sogen::test
         this->expect_relocations(relocated, relocated.image_base);
     }
 
+    TYPED_TEST(ModuleRelocationTest, ABlockForTheFirstPageDoesNotEndTheTable)
+    {
+        constexpr uint16_t first_page_pointer = 0x1F0;
+        constexpr auto type = sizeof(TypeParam) == 4 ? IMAGE_REL_BASED_HIGHLOW : IMAGE_REL_BASED_DIR64;
+
+        auto data = this->image(0, IMAGE_FILE_DLL, 24);
+        poke(data, first_page_pointer, static_cast<TypeParam>(this->preferred_base + this->target_rva));
+
+        IMAGE_BASE_RELOCATION first_page{};
+        first_page.SizeOfBlock = 12;
+        poke(data, 0xA00, first_page);
+        poke(data, 0xA08, static_cast<uint16_t>((type << 12) | first_page_pointer));
+        poke(data, 0xA0A, uint16_t{0});
+
+        IMAGE_BASE_RELOCATION second_page{};
+        second_page.VirtualAddress = 0x1000;
+        second_page.SizeOfBlock = 12;
+        poke(data, 0xA0C, second_page);
+        poke(data, 0xA14, static_cast<uint16_t>((type << 12) | 0x20));
+
+        const auto original = this->map(data);
+        const auto relocated = this->map(data);
+        EXPECT_NE(original.image_base, relocated.image_base);
+        this->expect_relocations(relocated, relocated.image_base);
+        EXPECT_EQ(relocated.image_base + this->target_rva,
+                  this->memory_.template read_memory<TypeParam>(relocated.image_base + first_page_pointer));
+    }
+
     TYPED_TEST(ModuleRelocationTest, IndependentViewRelocatesToItsOwnBase)
     {
         const auto data = this->image();
