@@ -1698,9 +1698,13 @@ namespace sogen
             }
 
             std::u16string name{};
-            name.resize(length / sizeof(char16_t));
+            name.resize((length + 1) / sizeof(char16_t));
 
-            c.emu.read_memory(atom_name, name.data(), name.size() * sizeof(char16_t));
+            if (!c.emu.try_read_memory(atom_name, name.data(), length))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            name.resize(length / sizeof(char16_t));
 
             uint16_t index = c.proc.add_or_find_atom(name);
             atom.write(index);
