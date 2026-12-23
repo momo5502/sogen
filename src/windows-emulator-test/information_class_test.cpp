@@ -198,6 +198,14 @@ namespace sogen::test
         this->emu->mod_manager.executable = nullptr;
     }
 
+    TEST_F(InformationClassTest, TheQueryingProcessIsStillActive)
+    {
+        ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessBasicInformation,
+                                                      {.address = this->data().address, .length = sizeof(PROCESS_BASIC_INFORMATION64)}));
+        const emulator_object<PROCESS_BASIC_INFORMATION64> information{this->emu->memory, this->data().address};
+        EXPECT_EQ(STATUS_PENDING, information.read().ExitStatus);
+    }
+
     TEST_F(InformationClassTest, QueryProcessFixedSizeClassesFollowWindowsLengthAndHandleRules)
     {
         const auto read_only_buffer = this->emu->memory.allocate_memory(0x1000, memory_permission::read);
