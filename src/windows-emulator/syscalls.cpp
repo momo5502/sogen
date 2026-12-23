@@ -922,6 +922,7 @@ namespace sogen
         uint64_t handle_NtUserSetKeyboardState();
         uint64_t handle_NtUserAttachThreadInput();
         BOOL handle_NtUserRegisterTouchHitTestingWindow();
+        BOOL handle_NtUserRegisterPointerDeviceNotifications(const syscall_context& c, hwnd window, BOOL notify_range);
         BOOL handle_NtUserGetGUIThreadInfo(const syscall_context& c, uint32_t thread_id, emulator_pointer info);
         BOOL handle_NtUserSetWinEventHook();
         BOOL handle_NtUserUnhookWinEvent();
@@ -2561,6 +2562,7 @@ namespace sogen
         add_handler(NtUserGetProcessDpiAwarenessContext);
         add_handler(NtUserAttachThreadInput);
         add_handler(NtUserRegisterTouchHitTestingWindow);
+        add_handler(NtUserRegisterPointerDeviceNotifications);
         add_handler(NtUserActivateKeyboardLayout);
         add_handler(NtUserLoadKeyboardLayoutEx);
         add_handler(NtUserGetGUIThreadInfo);
