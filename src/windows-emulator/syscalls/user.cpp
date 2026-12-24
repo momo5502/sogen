@@ -1480,7 +1480,7 @@ namespace sogen
                     const POINT anchor = position || release ? POINT{static_cast<int16_t>(position), static_cast<int16_t>(position >> 16)}
                                                              : POINT{c.proc.cursor_x, c.proc.cursor_y};
                     c.proc.moving_window = process_context::caption_move{{win.x, win.y}, anchor, (win.style & WS_MAXIMIZE) != 0};
-                    c.thread().post_message(c.win_emu, {.window = win.handle, .message = WM_ENTERSIZEMOVE});
+                    c.thread().post_message(c.win_emu, {.window = win.handle, .message = WM_ENTERSIZEMOVE, .wParam = 0, .lParam = 0});
                     if (release)
                     {
                         c.win_emu.update_caption_move(win, *release, false);

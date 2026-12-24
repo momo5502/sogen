@@ -2803,8 +2803,8 @@ namespace sogen
             const auto* moving = this->process.windows.get(previous);
             if (auto* owner = this->process.find_thread_by_id(moving->thread_id))
             {
-                owner->post_message(*this, {.window = previous, .message = WM_CAPTURECHANGED, .lParam = window});
-                owner->post_message(*this, {.window = previous, .message = WM_EXITSIZEMOVE});
+                owner->post_message(*this, {.window = previous, .message = WM_CAPTURECHANGED, .wParam = 0, .lParam = window});
+                owner->post_message(*this, {.window = previous, .message = WM_EXITSIZEMOVE, .wParam = 0, .lParam = 0});
             }
         }
         this->process.set_mouse_capture(window);
