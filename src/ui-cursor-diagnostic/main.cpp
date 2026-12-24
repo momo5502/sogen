@@ -161,7 +161,7 @@ namespace
 
     void check_queued_drag(sogen::ui_backend& ui, SDL_Window* window)
     {
-        ui.set_window_rect(window_id, {100, 100, 164, 148});
+        ui.set_window_rect(window_id, {.left = 100, .top = 100, .right = 164, .bottom = 148});
         ui.pump_events();
         int left = 100;
         ui.set_event_sink([&](const sogen::ui_event& event) {
@@ -169,7 +169,7 @@ namespace
             {
                 require(event.cursor_target.has_value(), "Drag motion lost its screen coordinates");
                 left = event.cursor_target->first - 10;
-                ui.set_window_rect(window_id, {left, 100, left + 64, 148});
+                ui.set_window_rect(window_id, {.left = left, .top = 100, .right = left + 64, .bottom = 148});
             }
         });
         const auto clear_sink = sogen::utils::finally([&] { ui.set_event_sink({}); });

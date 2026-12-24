@@ -1477,9 +1477,11 @@ namespace sogen
                     }
                     c.win_emu.change_mouse_capture(win.handle);
                     const auto position = l_param ? l_param : c.thread().current_message_position;
-                    const POINT anchor = position || release ? POINT{static_cast<int16_t>(position), static_cast<int16_t>(position >> 16)}
-                                                             : POINT{c.proc.cursor_x, c.proc.cursor_y};
-                    c.proc.moving_window = process_context::caption_move{{win.x, win.y}, anchor, (win.style & WS_MAXIMIZE) != 0};
+                    const POINT anchor = position || release
+                                             ? POINT{.x = static_cast<int16_t>(position), .y = static_cast<int16_t>(position >> 16)}
+                                             : POINT{.x = c.proc.cursor_x, .y = c.proc.cursor_y};
+                    c.proc.moving_window = process_context::caption_move{
+                        .start = {.x = win.x, .y = win.y}, .anchor = anchor, .maximized = (win.style & WS_MAXIMIZE) != 0};
                     c.thread().post_message(c.win_emu, {.window = win.handle, .message = WM_ENTERSIZEMOVE, .wParam = 0, .lParam = 0});
                     if (release)
                     {

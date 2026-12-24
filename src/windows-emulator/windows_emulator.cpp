@@ -2791,7 +2791,7 @@ namespace sogen
                 this->resize_window_from_host(moving.handle, false, moving.client_width(), moving.client_height());
             }
             this->move_window_from_host(moving.handle, x, y);
-            this->ui().set_window_rect(moving.handle, {x, y, x + moving.width, y + moving.height});
+            this->ui().set_window_rect(moving.handle, {.left = x, .top = y, .right = x + moving.width, .bottom = y + moving.height});
         }
     }
 
@@ -3021,7 +3021,7 @@ namespace sogen
             const bool release = event.message == WM_LBUTTONUP;
             if (moving && (event.message == WM_MOUSEMOVE || release || cancel))
             {
-                this->update_caption_move(*moving, {this->process.cursor_x, this->process.cursor_y}, cancel);
+                this->update_caption_move(*moving, {.x = this->process.cursor_x, .y = this->process.cursor_y}, cancel);
                 if (release || cancel)
                 {
                     this->change_mouse_capture(0);
