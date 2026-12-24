@@ -154,9 +154,21 @@ namespace sogen::test
                 const auto address = this->storage + 0x2000;
                 const emulator_object<EMU_D3DKMT_PRESENT> present{syscall.emu, address};
                 present.write({.hContext = this->context_handle,
+                               .Padding0 = 0,
                                .hWindow = this->window_handle.bits,
+                               .VidPnSourceId = 0,
                                .hSource = this->allocation,
-                               .Flags = d3dkmt_present_redirected_flip});
+                               .hDestination = 0,
+                               .Color = 0,
+                               .DstRect = {},
+                               .SrcRect = {},
+                               .SubRectCnt = 0,
+                               .Padding1 = 0,
+                               .pSrcSubRects = 0,
+                               .PresentCount = 0,
+                               .FlipInterval = 0,
+                               .Flags = d3dkmt_present_redirected_flip,
+                               .BroadcastContextCount = 0});
 #if defined(_WIN64) && !defined(__MINGW64__)
                 ::D3DKMT_PRESENTHISTORYTOKEN token{};
                 auto& flip = token.Token.Flip;
