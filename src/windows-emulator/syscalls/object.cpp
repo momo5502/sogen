@@ -1539,9 +1539,6 @@ namespace sogen
             const auto& owner_sid = c.proc.sid;
             const auto& group_sid = c.proc.sid;
 
-            // Windows files carry no mandatory label unless one was set, and then count as medium integrity.
-            const auto include_label = (security_information & LABEL_SECURITY_INFORMATION) && !c.proc.files.get(h);
-
             // DACL structure
             // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays)
             const uint8_t dacl_data[] = {

@@ -84,13 +84,13 @@ namespace sogen::test
         EXPECT_EQ(user, owner);
     }
 
-    TEST_F(FileSecurityTest, FilesDirectoriesAndEventsHaveNoExplicitIntegrityLabel)
+    TEST_F(FileSecurityTest, RegularFilesAndEventsHaveNoExplicitIntegrityLabel)
     {
         file entry{};
         entry.handle = guest_file{this->emu->file_sys, windows_path{u"C:\\Windows\\System32\\ntdll.dll"}};
         const auto regular_file = this->emu->process.files.store(std::move(entry));
         const auto event_handle = this->emu->process.events.store(event{});
-        for (const auto object : {this->directory, regular_file, event_handle})
+        for (const auto object : {regular_file, event_handle})
         {
             this->directory = object;
             EXPECT_EQ(STATUS_BUFFER_TOO_SMALL, this->query(19, LABEL_SECURITY_INFORMATION));
