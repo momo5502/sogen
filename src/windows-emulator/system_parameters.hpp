@@ -31,6 +31,7 @@ namespace sogen
         bool mouse_mode{};
         bool mouse_keys_num_lock_down{};
         uint8_t physical_modifiers{};
+        uint32_t caret_blink_time{530};
 
         void load(const user_profile& profile, const std::array<uint8_t, 256>& key_state);
         void publish(USER_SERVERINFO& server_info) const;

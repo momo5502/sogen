@@ -841,7 +841,7 @@ namespace sogen
 
         if (region_end < end)
         {
-            throw std::runtime_error("Cross region commit not supported yet!");
+            return false;
         }
 
         auto& committed_regions = entry->second.committed_regions;

@@ -249,6 +249,23 @@ namespace sogen::test
         EXPECT_EQ(k_background, this->pixel(1, 1));
     }
 
+    TEST_F(GdiSelectionTest, LineToStopsBeforeItsDestinationAndMovesTheCurrentPoint)
+    {
+        this->select_like_gdi32(k_dc_attr_pen, this->create_pen(k_blue));
+        ASSERT_TRUE(syscalls::handle_NtGdiLineTo(this->context(), this->dc, 0, 0));
+        EXPECT_TRUE(this->is_background());
+
+        ASSERT_TRUE(syscalls::handle_NtGdiLineTo(this->context(), this->dc, 3, 0));
+        EXPECT_EQ(k_blue, this->pixel(0, 0));
+        EXPECT_EQ(k_blue, this->pixel(2, 0));
+        EXPECT_EQ(k_background, this->pixel(3, 0));
+
+        ASSERT_TRUE(syscalls::handle_NtGdiLineTo(this->context(), this->dc, 3, 2));
+        EXPECT_EQ(k_blue, this->pixel(3, 0));
+        EXPECT_EQ(k_blue, this->pixel(3, 1));
+        EXPECT_EQ(k_background, this->pixel(3, 2));
+    }
+
     TEST_F(GdiSelectionTest, LineToWithTheNullPenDrawsNothing)
     {
         this->select_like_gdi32(k_dc_attr_pen, this->stock_object(k_stock_null_pen));

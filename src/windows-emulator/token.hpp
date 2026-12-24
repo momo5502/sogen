@@ -20,6 +20,8 @@ namespace sogen
     // The session NtQueryInformationToken reports for every token.
     constexpr ULONG token_session_id = 1;
 
+    const std::array<uint8_t, 12>& token_integrity_sid(const windows_emulator& win_emu, handle identity);
+
     // Whether an access check matches the SID against one of the tokens NtAccessCheck takes: the process token and the
     // impersonation tokens hold the user and its enabled groups, the anonymous token only the anonymous SID.
     bool token_holds_sid(const windows_emulator& win_emu, handle token, std::span<const uint8_t> sid);

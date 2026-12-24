@@ -231,6 +231,54 @@ namespace sogen
                 return map_process_error(manager->set_thread_token(thread.process, thread.thread_id, exported));
             }
 
+            void suspend_thread_once(const syscall_context& c, emulator_thread& thread)
+            {
+                thread.suspended += 1;
+                thread.unlink_object_wait();
+
+                if (&thread == c.vcpu.active_thread)
+                {
+                    c.win_emu.yield_thread(c.vcpu);
+                }
+            }
+
+            void resume_thread_once(const syscall_context& c, emulator_thread& thread)
+            {
+                if (thread.suspended == 0)
+                {
+                    return;
+                }
+
+                thread.suspended -= 1;
+                if (thread.suspended == 0)
+                {
+                    thread.resume_object_wait(c.win_emu);
+                    c.win_emu.wake_idle_vcpu();
+                }
+            }
+
+            NTSTATUS check_process_suspend_target(const syscall_context& c, const handle process_handle)
+            {
+                if (c.proc.is_current_process_handle(process_handle))
+                {
+                    return STATUS_SUCCESS;
+                }
+
+                if (process_handle == STEAM_PROCESS_HANDLE || process_handle == PARENT_PROCESS_HANDLE)
+                {
+                    return STATUS_NOT_SUPPORTED;
+                }
+
+                auto* store = c.proc.get_handle_store(process_handle);
+                const auto is_object = c.proc.is_object_pseudo_handle(process_handle) || (store && store->get_object(process_handle));
+                if (!is_object)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                return process_handle.value.type == handle_types::process ? STATUS_NOT_SUPPORTED : STATUS_OBJECT_TYPE_MISMATCH;
+            }
+
             NTSTATUS get_unresolved_handle_status(const handle h, const handle_types::type expected_type)
             {
                 return h.value.type == expected_type || h.value.type == handle_types::reserved ? STATUS_INVALID_HANDLE
@@ -1272,14 +1320,7 @@ namespace sogen
                 return STATUS_SUSPEND_COUNT_EXCEEDED;
             }
 
-            thread->suspended += 1;
-            thread->unlink_object_wait();
-
-            if (thread == c.vcpu.active_thread)
-            {
-                c.win_emu.yield_thread(c.vcpu);
-            }
-
+            suspend_thread_once(c, *thread);
             return STATUS_SUCCESS;
         }
 
@@ -1332,16 +1373,7 @@ namespace sogen
                 alert_thread(c, *thread, thread->kernel_alerted);
             }
 
-            if (old_count > 0)
-            {
-                thread->suspended -= 1;
-                if (old_count == 1)
-                {
-                    thread->resume_object_wait(c.win_emu);
-                    c.win_emu.wake_idle_vcpu();
-                }
-            }
-
+            resume_thread_once(c, *thread);
             return STATUS_SUCCESS;
         }
 
@@ -1355,6 +1387,42 @@ namespace sogen
                                             const emulator_object<ULONG> previous_suspend_count)
         {
             return resume_thread(c, thread_handle, previous_suspend_count, true);
+        }
+
+        NTSTATUS handle_NtSuspendProcess(const syscall_context& c, const handle process_handle)
+        {
+            if (const auto status = check_process_suspend_target(c, process_handle); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            for (auto& thread : c.proc.threads | std::views::values)
+            {
+                if (!thread.is_terminated() && thread.suspended < 0x7F) // MAXIMUM_SUSPEND_COUNT
+                {
+                    suspend_thread_once(c, thread);
+                }
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtResumeProcess(const syscall_context& c, const handle process_handle)
+        {
+            if (const auto status = check_process_suspend_target(c, process_handle); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            for (auto& thread : c.proc.threads | std::views::values)
+            {
+                if (!thread.is_terminated())
+                {
+                    resume_thread_once(c, thread);
+                }
+            }
+
+            return STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtCreateThreadStateChange(const syscall_context& c, const emulator_object<handle> state_change_handle,

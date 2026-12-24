@@ -102,6 +102,7 @@ namespace sogen
         };
 
         std::optional<resolved_path> resolve(const windows_path& path) const;
+        std::map<std::u16string, struct compat_stat> folders_above_mounts(const windows_path& directory) const;
 
         std::unordered_map<windows_path, mount_entry> mounts_{};
         std::unordered_map<windows_path, std::weak_ptr<file_state>> open_files_{};

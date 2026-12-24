@@ -6,6 +6,9 @@ namespace sogen::syscalls
                                            emulator_object<uint32_t> bytes_to_protect, uint32_t protection,
                                            emulator_object<uint32_t> old_protection);
     NTSTATUS handle_NtUnmapViewOfSection(const syscall_context& c, handle process_handle, uint64_t base_address);
+    NTSTATUS handle_NtAllocateVirtualMemory(const syscall_context& c, handle process_handle, emulator_object<uint64_t> base_address,
+                                            uint64_t zero_bits, emulator_object<uint64_t> bytes_to_allocate, uint32_t allocation_type,
+                                            uint32_t page_protection);
     NTSTATUS handle_NtFreeVirtualMemory(const syscall_context& c, handle process_handle, emulator_object<uint64_t> base_address,
                                         emulator_object<uint64_t> bytes_to_allocate, uint32_t free_type);
     NTSTATUS handle_NtCreateSection(const syscall_context& c, emulator_object<handle> section_handle, ACCESS_MASK desired_access,
@@ -48,6 +51,13 @@ namespace sogen::test
             uint64_t base;
             uint32_t size;
             uint32_t old_protection;
+        };
+
+        struct allocate_result
+        {
+            NTSTATUS status;
+            uint64_t base;
+            uint64_t size;
         };
 
         struct release_result
@@ -145,6 +155,18 @@ namespace sogen::test
                 return {status, base_address.read(), bytes_to_protect.read(), old_protection.read()};
             }
 
+            allocate_result allocate(const uint64_t base, const uint64_t size, const uint32_t allocation_type)
+            {
+                const emulator_object<uint64_t> base_address{this->emu->memory, this->storage};
+                const emulator_object<uint64_t> region_size{this->emu->memory, this->storage + 0x100};
+                base_address.write(base);
+                region_size.write(size);
+
+                const auto status = syscalls::handle_NtAllocateVirtualMemory(this->context(), CURRENT_PROCESS, base_address, 0, region_size,
+                                                                             allocation_type, PAGE_READWRITE);
+                return {status, base_address.read(), region_size.read()};
+            }
+
             release_result release(const uint64_t base, const uint64_t size, const handle process = CURRENT_PROCESS,
                                    const uint32_t free_type = MEM_RELEASE)
             {
@@ -232,6 +254,77 @@ namespace sogen::test
     TEST_F(MemoryArgumentValidationTest, UnmappingTheNullAddressReportsThatNoViewIsMapped)
     {
         EXPECT_EQ(STATUS_NOT_MAPPED_VIEW, syscalls::handle_NtUnmapViewOfSection(this->context(), CURRENT_PROCESS, 0));
+    }
+
+    TEST_F(MemoryArgumentValidationTest, AllocatingCoversEveryPageTheRequestTouches)
+    {
+        struct allocation_case
+        {
+            uint32_t type;
+            uint64_t offset;
+            uint64_t size;
+            uint64_t expected_offset;
+            uint64_t expected_size;
+        };
+
+        const std::vector<allocation_case> cases{
+            {MEM_RESERVE, 0x1800, 0x1000, 0x0, 0x3000},
+            {MEM_RESERVE, 0x11800, 0x1000, 0x10000, 0x3000},
+            {MEM_RESERVE | MEM_COMMIT, 0x1800, 0x1000, 0x0, 0x3000},
+            {MEM_COMMIT, 0x1800, 0x1000, 0x1000, 0x2000},
+            {MEM_COMMIT, 0x4FFF, 0x2, 0x4000, 0x2000},
+        };
+
+        constexpr uint64_t region_size = 0x20000;
+        const auto region = this->emu->memory.find_free_allocation_base(region_size);
+        ASSERT_NE(0u, region);
+
+        for (const auto& test_case : cases)
+        {
+            if (!(test_case.type & MEM_RESERVE))
+            {
+                ASSERT_EQ(STATUS_SUCCESS, this->allocate(region, region_size, MEM_RESERVE).status);
+            }
+
+            const auto result = this->allocate(region + test_case.offset, test_case.size, test_case.type);
+            EXPECT_EQ(STATUS_SUCCESS, result.status) << std::hex << test_case.type << " " << test_case.offset;
+            EXPECT_EQ(region + test_case.expected_offset, result.base) << std::hex << test_case.type << " " << test_case.offset;
+            EXPECT_EQ(test_case.expected_size, result.size) << std::hex << test_case.type << " " << test_case.offset;
+
+            const auto info = this->emu->memory.get_region_info(region + test_case.expected_offset);
+            EXPECT_EQ((test_case.type & MEM_COMMIT) != 0, info.is_committed) << std::hex << test_case.type << " " << test_case.offset;
+            EXPECT_EQ(test_case.expected_size, info.length) << std::hex << test_case.type << " " << test_case.offset;
+
+            ASSERT_TRUE(this->emu->memory.release_memory(info.allocation_base, 0));
+        }
+    }
+
+    TEST_F(MemoryArgumentValidationTest, AllocatingARangeThatIsNotFreeConflicts)
+    {
+        constexpr uint64_t reserved_size = 0x10000;
+        const auto reserved = this->allocate(0, reserved_size, MEM_RESERVE);
+        ASSERT_EQ(STATUS_SUCCESS, reserved.status);
+
+        EXPECT_EQ(STATUS_CONFLICTING_ADDRESSES, this->allocate(reserved.base + 0x1000, 0x1000, MEM_RESERVE).status);
+        EXPECT_EQ(STATUS_CONFLICTING_ADDRESSES, this->allocate(reserved.base + reserved_size - 0x800, 0x1000, MEM_COMMIT).status);
+        EXPECT_FALSE(this->emu->memory.get_region_info(reserved.base + reserved_size - 0x1000).is_committed);
+
+        EXPECT_EQ(STATUS_CONFLICTING_ADDRESSES, this->allocate(0x1800, 0x1000, MEM_RESERVE).status);
+    }
+
+    TEST_F(MemoryArgumentValidationTest, AllocatingPastTheUserAddressSpaceIsRejected)
+    {
+        struct range
+        {
+            uint64_t base;
+            uint64_t size;
+        };
+
+        for (const auto [base, size] : {range{0, 0x7FFFFFFF0001}, range{0, UINT64_MAX}, range{0x7FFFFFFE0000, 0x10001},
+                                        range{0x20000000000, UINT64_MAX}, range{0xFFFFF00000000000, 0x1000}})
+        {
+            EXPECT_EQ(STATUS_INVALID_PARAMETER, this->allocate(base, size, MEM_RESERVE).status) << std::hex << base << " " << size;
+        }
     }
 
     TEST_F(MemoryArgumentValidationTest, ReleasingAPageRangeSplitsThePrivateAllocation)
