@@ -6787,6 +6787,40 @@ namespace sogen
             return handle_NtUserPeekMessage(c, message, hwnd, msg_filter_min, msg_filter_max, remove_message);
         }
 
+        DWORD handle_NtUserWaitForInputIdle(const syscall_context& c, const uint32_t process_id, const DWORD timeout, const BOOL shared_wow)
+        {
+            // user32 passes PROCESS_BASIC_INFORMATION.UniqueProcessId, not the caller's process handle.
+            auto* manager = c.win_emu.processes();
+            if (!manager || shared_wow || process_id == c.proc.process_id)
+            {
+                return std::numeric_limits<DWORD>::max();
+            }
+            const auto target = manager->open_process(process_id);
+            if (!target)
+            {
+                return std::numeric_limits<DWORD>::max();
+            }
+
+            auto& thread = c.thread();
+            if (const auto result = thread.input_idle_result(manager->poll_exit_status(target.process.handle)))
+            {
+                return static_cast<DWORD>(*result);
+            }
+            if (timeout == 0)
+            {
+                return STATUS_TIMEOUT;
+            }
+
+            thread.await_input_idle = target.process.handle.value;
+            thread.await_time_absolute = false;
+            if (timeout != std::numeric_limits<DWORD>::max())
+            {
+                thread.await_time = c.win_emu.clock().steady_now() + std::chrono::milliseconds{timeout};
+            }
+            c.win_emu.yield_thread(c.vcpu, false);
+            return {};
+        }
+
         BOOL handle_NtUserWaitMessage(const syscall_context& c)
         {
             if (dispatch_low_level_hook(c, callback_id::NtUserWaitMessage))

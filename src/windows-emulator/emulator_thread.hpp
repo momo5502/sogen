@@ -726,6 +726,7 @@ namespace sogen
         std::optional<NTSTATUS> await_msg_ready_status{};
         std::optional<pending_io_completion_wait> await_io_completion{};
         std::optional<pending_debug_event_wait> await_debug_event{};
+        std::optional<uint64_t> await_input_idle{};
         std::optional<emulator_pointer> await_file_io{};
         bool await_console_io{};
         uint64_t ended_waits{};
@@ -801,6 +802,7 @@ namespace sogen
         uint32_t message_queue_status_bits{};
         uint32_t queue_status_changed_bits{};
 
+        std::optional<NTSTATUS> input_idle_result(const process_exit_status_result& process);
         void mark_as_ready(NTSTATUS status);
         // Ends the thread's alertable wait with STATUS_ALERTED, as KeAlertThread (KiSignalThread) or the alert test at the
         // start of a wait does.
@@ -1020,6 +1022,7 @@ namespace sogen
             buffer.write_optional(this->await_msg_ready_status);
             buffer.write_optional(this->await_io_completion);
             buffer.write_optional(this->await_debug_event);
+            buffer.write_optional(this->await_input_idle);
             buffer.write_optional(this->await_file_io);
             buffer.write(this->await_console_io);
             buffer.write(this->ended_waits);
@@ -1124,6 +1127,7 @@ namespace sogen
             buffer.read_optional(this->await_msg_ready_status);
             buffer.read_optional(this->await_io_completion, [] { return pending_io_completion_wait{}; });
             buffer.read_optional(this->await_debug_event, [] { return pending_debug_event_wait{}; });
+            buffer.read_optional(this->await_input_idle);
             buffer.read_optional(this->await_file_io);
             buffer.read(this->await_console_io);
             buffer.read(this->ended_waits);

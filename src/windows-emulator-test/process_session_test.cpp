@@ -203,6 +203,23 @@ namespace sogen::test
         EXPECT_EQ(37u, ready.status->code);
     }
 
+    TEST(ProcessSession, FirstInputIdleIsVisibleToExistingAndNewProcessHandles)
+    {
+        process_session owner{};
+        const auto opened = owner.register_process({.process_id = 100});
+        ASSERT_TRUE(opened);
+        EXPECT_FALSE(owner.poll_exit_status(opened.process).input_idle);
+        process_session reporter{owner.endpoint()};
+        ASSERT_EQ(process_error::none, reporter.mark_input_idle(100));
+        EXPECT_TRUE(owner.poll_exit_status(opened.process).input_idle);
+        process_session observer{owner.endpoint()};
+        const auto second = observer.lookup(100);
+        ASSERT_TRUE(second);
+        EXPECT_TRUE(second.process->exit_status().input_idle);
+        EXPECT_FALSE(second.process->exit_status().status);
+        EXPECT_EQ(process_error::invalid_process, reporter.mark_input_idle(999));
+    }
+
     TEST(ProcessSession, IndependentLaunchSessionsDoNotShareProcessIds)
     {
         subprocess_process_manager first{"unused", unused_arguments};

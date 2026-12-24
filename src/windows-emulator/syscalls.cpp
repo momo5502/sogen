@@ -741,6 +741,7 @@ namespace sogen
         DWORD handle_NtUserGetMessagePos(const syscall_context& c);
         BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
                                       UINT msg_filter_max, UINT remove_message);
+        DWORD handle_NtUserWaitForInputIdle(const syscall_context& c, uint32_t process_id, DWORD timeout, BOOL shared_wow);
         BOOL handle_NtUserWaitMessage(const syscall_context& c);
         BOOL handle_NtUserReplyMessage(const syscall_context& c, uint64_t result);
         BOOL completion_NtUserGetMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
@@ -2319,6 +2320,7 @@ namespace sogen
         add_handler(NtUserUpdateClientRect);
         add_handler(NtUserScrollWindowEx);
         add_handler(NtUserPeekMessage);
+        add_handler(NtUserWaitForInputIdle);
         add_handler(NtUserWaitMessage);
         add_handler(NtUserReplyMessage);
         add_handler(NtUserInvalidateRect);
