@@ -18,7 +18,9 @@ namespace sogen::syscalls
                                               uint32_t transform_coordinates, uint64_t color_transform);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
+    BOOL handle_NtGdiLineTo(const syscall_context& c, hdc dc, LONG x_end, LONG y_end);
     BOOL handle_NtGdiPatBlt(const syscall_context& c, hdc dc, LONG x, LONG y, LONG width, LONG height, DWORD rop);
+    BOOL handle_NtGdiPolyPatBlt(const syscall_context& c, hdc dc, DWORD rop, emulator_pointer poly, DWORD count, DWORD mode);
     BOOL handle_NtGdiExtTextOutW(const syscall_context& c, hdc dc, LONG x, LONG y, UINT options, emulator_pointer rect,
                                  emulator_pointer text, UINT count, emulator_pointer dx, DWORD code_page);
     uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, hdc dc, uint64_t section_app, uint32_t offset, emulator_pointer info,
@@ -234,7 +236,7 @@ namespace sogen::test
         ASSERT_TRUE(syscalls::handle_NtGdiPolyPatBlt(this->context(), this->dc, whiteness, this->bits, 1, 0));
 
         constexpr UINT opaque = 0x2;
-        this->emu.memory.write_memory(this->bits, RECT{3, 0, 4, 1});
+        this->emu.memory.write_memory(this->bits, RECT{.left = 3, .top = 0, .right = 4, .bottom = 1});
         ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), this->dc, 0, 0, opaque, this->bits, 0, 0, 0, 0));
         for (size_t x = 0; x < k_dib_row.size(); ++x)
         {
@@ -322,7 +324,15 @@ namespace sogen::test
         const auto output = this->info + 0x400;
         for (const auto format : {21u, 22u})
         {
-            create.write({.pMemory = this->bits, .Format = format, .Width = 4, .Height = 2, .Pitch = 32});
+            create.write({.pMemory = this->bits,
+                          .Format = format,
+                          .Width = 4,
+                          .Height = 2,
+                          .Pitch = 32,
+                          .hDeviceDc = 0,
+                          .pColorTable = 0,
+                          .hDc = 0,
+                          .hBitmap = 0});
             ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
             const auto handles = create.read();
             const auto memory_dc = static_cast<hdc>(handles.hDc);
@@ -336,7 +346,7 @@ namespace sogen::test
             ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), memory_dc, 2, 1, 1, 1, whiteness));
             EXPECT_EQ(0xFFFFFFu, this->emu.memory.read_memory<uint32_t>(this->bits + 40) & 0xFFFFFFu);
             this->emu.memory.write_memory(this->bits + 12, 0u);
-            this->emu.memory.write_memory(this->info + 0x500, RECT{3, 0, 4, 1});
+            this->emu.memory.write_memory(this->info + 0x500, RECT{.left = 3, .top = 0, .right = 4, .bottom = 1});
             ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), memory_dc, 0, 0, 0x2, this->info + 0x500, 0, 0, 0, 0));
             EXPECT_EQ(0xFFFFFFu, this->emu.memory.read_memory<uint32_t>(this->bits + 12) & 0xFFFFFFu);
             EXPECT_EQ(0xFFFFFFu, syscalls::handle_NtGdiGetPixel(this->context(), memory_dc, 2, 1));
@@ -366,7 +376,15 @@ namespace sogen::test
     {
         const auto pixels = this->emu.memory.allocate_memory(0x4000, memory_permission::read_write);
         const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create{this->emu.memory, this->info + 0x200};
-        create.write({.pMemory = pixels, .Format = 21, .Width = 2048, .Height = 2, .Pitch = 8192});
+        create.write({.pMemory = pixels,
+                      .Format = 21,
+                      .Width = 2048,
+                      .Height = 2,
+                      .Pitch = 8192,
+                      .hDeviceDc = 0,
+                      .pColorTable = 0,
+                      .hDc = 0,
+                      .hBitmap = 0});
         ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
         const auto handles = create.read();
         const auto memory_dc = static_cast<hdc>(handles.hDc);
@@ -385,10 +403,26 @@ namespace sogen::test
         const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create{this->emu.memory, this->info + 0x200};
         for (const auto format : {32u, 33u})
         {
-            create.write({.pMemory = this->bits, .Format = format, .Width = 4, .Height = 2, .Pitch = 32});
+            create.write({.pMemory = this->bits,
+                          .Format = format,
+                          .Width = 4,
+                          .Height = 2,
+                          .Pitch = 32,
+                          .hDeviceDc = 0,
+                          .pColorTable = 0,
+                          .hDc = 0,
+                          .hBitmap = 0});
             EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
         }
-        create.write({.pMemory = this->bits, .Format = 21, .Width = 4, .Height = 2, .Pitch = 12});
+        create.write({.pMemory = this->bits,
+                      .Format = 21,
+                      .Width = 4,
+                      .Height = 2,
+                      .Pitch = 12,
+                      .hDeviceDc = 0,
+                      .pColorTable = 0,
+                      .hDc = 0,
+                      .hBitmap = 0});
         EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
     }
 
