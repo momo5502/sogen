@@ -1069,6 +1069,8 @@ namespace sogen
         uint32_t handle_NtGdiGetGlyphIndicesW(const syscall_context& c, hdc dc, emulator_pointer text, int32_t char_count,
                                               emulator_pointer glyph_indices, uint32_t flags);
         BOOL handle_NtGdiPolyPolyDraw();
+        BOOL handle_NtGdiGradientFill(const syscall_context& c, hdc dc, emulator_pointer vertices, ULONG vertex_count,
+                                      emulator_pointer mesh, ULONG mesh_count, ULONG mode);
         BOOL handle_NtGdiPatBlt(const syscall_context& c, hdc dc, LONG x, LONG y, LONG width, LONG height, DWORD rop);
         COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
         COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
@@ -2104,6 +2106,7 @@ namespace sogen
         add_handler(NtGdiLineTo);
         add_handler(NtGdiRectangle);
         add_handler(NtGdiPolyPolyDraw);
+        add_handler(NtGdiGradientFill);
         add_handler(NtGdiPatBlt);
         add_handler(NtGdiBitBlt);
         add_handler(NtGdiStretchBlt);
