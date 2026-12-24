@@ -1320,6 +1320,12 @@ namespace sogen
                 return STATUS_NOT_SUPPORTED;
             }
             const auto last = now - now % period;
+            const frame_statistics frame{.last_frame_time = last,
+                                         .rate_numerator = static_cast<uint32_t>(frequency),
+                                         .rate_denominator = static_cast<uint32_t>(period),
+                                         .current_time = now,
+                                         .time_frequency = frequency,
+                                         .next_estimated_frame_time = last + period};
             if (!c.emu.try_write_memory(statistics, &frame, sizeof(frame)))
             {
                 return STATUS_ACCESS_VIOLATION;
