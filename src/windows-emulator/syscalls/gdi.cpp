@@ -3503,14 +3503,19 @@ namespace sogen
 
             using dxgk_fence_point = dxgk_state::fence_point;
 
-            std::optional<std::vector<dxgk_fence_point>> read_dxgk_fence_points(const syscall_context& c, const uint32_t count,
-                                                                                const uint64_t handles_address,
-                                                                                const uint64_t values_address)
+            template <typename T>
+            bool valid_dxgk_array(const uint64_t address, const uint32_t count)
             {
                 constexpr auto max_address = std::numeric_limits<uint64_t>::max();
-                if (count == 0 || handles_address == 0 || values_address == 0 ||
-                    handles_address > max_address - uint64_t{count} * sizeof(uint32_t) ||
-                    values_address > max_address - uint64_t{count} * sizeof(uint64_t))
+                return count != 0 && address != 0 && address <= max_address - uint64_t{count} * sizeof(T);
+            }
+
+            std::optional<std::vector<dxgk_fence_point>> read_dxgk_fence_points(const syscall_context& c, const uint32_t count,
+                                                                                const uint64_t handles_address,
+                                                                                const uint64_t values_address,
+                                                                                const std::optional<uint32_t> first_handle = {})
+            {
+                if (!valid_dxgk_array<uint32_t>(handles_address, count) || !valid_dxgk_array<uint64_t>(values_address, count))
                 {
                     return std::nullopt;
                 }
@@ -3520,7 +3525,7 @@ namespace sogen
                 std::vector<dxgk_fence_point> points;
                 for (uint32_t i = 0; i < count; ++i)
                 {
-                    const auto handle = handles.try_read(i);
+                    const auto handle = i == 0 && first_handle ? first_handle : handles.try_read(i);
                     const auto value = values.try_read(i);
                     if (!handle || !value)
                     {
@@ -9345,11 +9350,31 @@ namespace sogen
                 return STATUS_INVALID_PARAMETER;
             }
             const auto wait = wait_desc.try_read();
-            if (!wait)
+            if (!wait || !valid_dxgk_array<uint32_t>(wait->ObjectHandleArray, wait->ObjectCount))
             {
                 return STATUS_INVALID_PARAMETER;
             }
-            auto points = read_dxgk_fence_points(c, wait->ObjectCount, wait->ObjectHandleArray, wait->Value.MonitoredFenceValueArray);
+
+            const emulator_object<uint32_t> handles{c.emu, wait->ObjectHandleArray};
+            const auto first = handles.try_read();
+            if (!first)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (*first == dxgk_state::legacy_sync_object_handle)
+            {
+                for (uint32_t i = 1; i < wait->ObjectCount; ++i)
+                {
+                    if (handles.try_read(i) != dxgk_state::legacy_sync_object_handle)
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                }
+                return c.proc.dxgk.has_context(wait->hContext) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+            }
+
+            auto points =
+                read_dxgk_fence_points(c, wait->ObjectCount, wait->ObjectHandleArray, wait->Value.MonitoredFenceValueArray, first);
             if (!points)
             {
                 return STATUS_INVALID_PARAMETER;
