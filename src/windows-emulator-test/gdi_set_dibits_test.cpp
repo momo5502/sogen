@@ -231,7 +231,7 @@ namespace sogen::test
         ASSERT_TRUE(syscalls::handle_NtGdiPolyPatBlt(this->context(), this->dc, whiteness, this->bits, 1, 0));
 
         constexpr UINT opaque = 0x2;
-        this->emu.memory.write_memory(this->bits, RECT{3, 0, 4, 1});
+        this->emu.memory.write_memory(this->bits, RECT{.left = 3, .top = 0, .right = 4, .bottom = 1});
         ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), this->dc, 0, 0, opaque, this->bits, 0, 0, 0, 0));
         for (size_t x = 0; x < k_dib_row.size(); ++x)
         {
