@@ -467,6 +467,14 @@ namespace sogen
         dxgk_state dxgk{};
         std::optional<handle> etw_notification_event{};
         hwnd mouse_capture_window{};
+
+        struct caption_move
+        {
+            POINT start;
+            POINT anchor;
+        };
+
+        std::optional<caption_move> moving_window{};
         hwnd update_locked_window{};
         uint32_t update_lock_thread_id{};
         std::optional<ULONG> timer_resolution_request{};

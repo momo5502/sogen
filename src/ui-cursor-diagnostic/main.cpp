@@ -159,6 +159,34 @@ namespace
         return 0;
     }
 
+    void check_queued_drag(sogen::ui_backend& ui, SDL_Window* window)
+    {
+        ui.set_window_rect(window_id, {100, 100, 164, 148});
+        ui.pump_events();
+        int left = 100;
+        ui.set_event_sink([&](const sogen::ui_event& event) {
+            if (event.message == WM_MOUSEMOVE && (event.wParam & MK_LBUTTON) != 0)
+            {
+                require(event.cursor_target.has_value(), "Drag motion lost its screen coordinates");
+                left = event.cursor_target->first - 10;
+                ui.set_window_rect(window_id, {left, 100, left + 64, 148});
+            }
+        });
+        const auto clear_sink = sogen::utils::finally([&] { ui.set_event_sink({}); });
+        for (const float x : {11.0f, 12.0f, 13.0f})
+        {
+            SDL_Event motion{};
+            motion.type = SDL_EVENT_MOUSE_MOTION;
+            motion.motion.windowID = SDL_GetWindowID(window);
+            motion.motion.state = SDL_BUTTON_LMASK;
+            motion.motion.x = x;
+            motion.motion.y = 10.0f;
+            require(SDL_PushEvent(&motion), "Could not queue drag motion");
+        }
+        ui.pump_events();
+        require(left == 103, "Queued mouse motion accumulated earlier window movements");
+    }
+
     int check_window_renderers(sogen::ui_backend& ui)
     {
         // The check counts renderers, not what draws them: the software renderer works wherever video does.
@@ -200,6 +228,7 @@ namespace
         ui.set_window_nonclient_rendering(window_id, false);
         require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) != 0, "A guest-drawn frame retained a host title bar");
         require((SDL_GetWindowFlags(window) & SDL_WINDOW_RESIZABLE) != 0, "A guest-drawn frame lost its sizing border");
+        check_queued_drag(ui, window);
         ui.set_window_nonclient_rendering(window_id, true);
         require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) == 0, "The host title bar was not restored");
         ui.destroy_window(window_id);

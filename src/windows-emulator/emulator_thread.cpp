@@ -1041,7 +1041,8 @@ namespace sogen
             return false;
         }
 
-        if (!this->pending_sent_messages.empty())
+        const auto* click = this->pending_hit_test();
+        if (!this->pending_sent_messages.empty() || (click && click->hit_test == hit_test_state::pending))
         {
             return true;
         }
@@ -1284,6 +1285,10 @@ namespace sogen
     {
         for (auto it = message_queue.begin(); it != message_queue.end(); ++it)
         {
+            if (it->hit_test != hit_test_state::none)
+            {
+                continue;
+            }
             if (hwnd_filter == static_cast<hwnd>(-1))
             {
                 if (it->window != 0)
@@ -1427,6 +1432,22 @@ namespace sogen
         }
     }
 
+    emulator_thread::queued_message* emulator_thread::pending_hit_test()
+    {
+        if ((this->message_queue_status_bits & QS_MOUSEBUTTON) == 0)
+        {
+            return nullptr;
+        }
+        for (auto& entry : this->message_queue)
+        {
+            if (entry.hit_test != hit_test_state::none)
+            {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
     void emulator_thread::post_message(windows_emulator& win_emu, msg msg, const bool try_coalesce)
     {
         msg.time = get_current_message_time(win_emu.clock());
@@ -1435,7 +1456,7 @@ namespace sogen
 
         if (try_coalesce && this->can_coalesce_message(msg))
         {
-            message_queue.back() = msg;
+            message_queue.back() = {msg};
             this->mark_queue_status_changed(bits);
             return;
         }
@@ -1445,7 +1466,7 @@ namespace sogen
         });
 
         this->message_queue_status_bits |= bits;
-        message_queue.push_back(msg);
+        message_queue.push_back({msg});
         this->mark_queue_status_changed(bits);
         win_emu.wake_idle_vcpu();
     }
@@ -1998,7 +2019,8 @@ namespace sogen
 
         if (this->await_msg.has_value())
         {
-            if (!this->pending_sent_messages.empty())
+            const auto* click = this->pending_hit_test();
+            if (!this->pending_sent_messages.empty() || (click && click->hit_test == hit_test_state::pending))
             {
                 return false;
             }

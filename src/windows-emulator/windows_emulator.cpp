@@ -381,8 +381,9 @@ namespace sogen
         // Single authority for routing a top-level-local pointer event to its destination window.
         // Backends only forward (top-level window, top-level-local x/y); capture and child hit-testing
         // are decided here, never in the host backends.
-        pointer_target route_pointer(process_context& process, const hwnd top_level, const int x, const int y)
+        pointer_target route_pointer(windows_emulator& win_emu, const hwnd top_level, const int x, const int y)
         {
+            auto& process = win_emu.process;
             if (process.mouse_capture_window != 0)
             {
                 if (const auto* captured = process.windows.get(process.mouse_capture_window);
@@ -402,7 +403,7 @@ namespace sogen
                 }
                 else
                 {
-                    process.set_mouse_capture(0);
+                    win_emu.change_mouse_capture(0);
                 }
 
                 return {.window = top_level, .x = x, .y = y};
@@ -2774,6 +2775,21 @@ namespace sogen
         return resolved;
     }
 
+    void windows_emulator::change_mouse_capture(const hwnd window)
+    {
+        const auto previous = this->process.mouse_capture_window;
+        if (previous != window && this->process.moving_window)
+        {
+            const auto* moving = this->process.windows.get(previous);
+            if (auto* owner = this->process.find_thread_by_id(moving->thread_id))
+            {
+                owner->post_message(*this, {.window = previous, .message = WM_CAPTURECHANGED, .lParam = window});
+                owner->post_message(*this, {.window = previous, .message = WM_EXITSIZEMOVE});
+            }
+        }
+        this->process.set_mouse_capture(window);
+    }
+
     void windows_emulator::deliver_ui_event(const ui_event& queued_event)
     {
         const auto event = this->resolve_injected_event(queued_event);
@@ -2876,7 +2892,7 @@ namespace sogen
                 post_activation();
             }
 
-            const auto target = route_pointer(this->process, event.window, point_x(l_param), point_y(l_param));
+            const auto target = route_pointer(*this, event.window, point_x(l_param), point_y(l_param));
             m.window = target.window;
 
             // Windows queues pointer input to the thread that owns the window it is routed to. The shell's windows (the
@@ -2890,6 +2906,10 @@ namespace sogen
         }
         else if (event.message == WM_ACTIVATE)
         {
+            if ((event.wParam & 0xFFFF) == WA_INACTIVE && this->process.moving_window && this->process.mouse_capture_window == event.window)
+            {
+                this->change_mouse_capture(0);
+            }
             // Backends report activation as one event so a guest activation and its host echo can be compared once.
             const bool activating = (event.wParam & 0xFFFF) != WA_INACTIVE;
             auto foreground = this->process.foreground_window;
@@ -2973,12 +2993,41 @@ namespace sogen
             this->deliver_raw_keyboard_input(vk, scan_code, event.message, extended);
         }
 
+        if (this->process.moving_window)
+        {
+            const auto captured = this->process.mouse_capture_window;
+            const auto* moving = this->process.windows.get(captured);
+            const bool cancel = event.message == WM_KEYDOWN && event.wParam == VK_ESCAPE;
+            const bool release = event.message == WM_LBUTTONUP;
+            if (moving && (event.message == WM_MOUSEMOVE || release || cancel))
+            {
+                const auto move = *this->process.moving_window;
+                const auto x = cancel ? move.start.x : move.start.x + this->process.cursor_x - move.anchor.x;
+                const auto y = cancel ? move.start.y : move.start.y + this->process.cursor_y - move.anchor.y;
+                if (moving->x != x || moving->y != y)
+                {
+                    this->move_window_from_host(captured, x, y);
+                    this->ui().set_window_rect(captured, {x, y, x + moving->width, y + moving->height});
+                }
+                if (release || cancel)
+                {
+                    this->change_mouse_capture(0);
+                }
+                return;
+            }
+        }
+
         if (!thread)
         {
             return;
         }
 
         thread->post_message(*this, m, true);
+        if (event.message == WM_LBUTTONDOWN && !this->process.mouse_capture_window &&
+            win->nonclient_policy == nonclient_rendering_policy::disabled)
+        {
+            thread->message_queue.back().hit_test = emulator_thread::hit_test_state::pending;
+        }
 
         if (event.injected && is_key_down_message(event.message))
         {

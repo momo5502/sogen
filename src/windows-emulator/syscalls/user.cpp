@@ -1463,6 +1463,21 @@ namespace sogen
         {
             switch (msg)
             {
+            case WM_NCHITTEST:
+                return HTCLIENT;
+
+            case WM_SYSCOMMAND:
+                if ((w_param & 0xFFF0) == SC_MOVE && (c.proc.key_state[VK_LBUTTON] & 0x80) != 0 && c.proc.is_surface_root(win) &&
+                    win.host_surface_window && !c.proc.moving_window && (win.style & (WS_DISABLED | WS_MAXIMIZE)) == 0)
+                {
+                    c.win_emu.change_mouse_capture(win.handle);
+                    const POINT anchor = l_param ? POINT{static_cast<int16_t>(l_param), static_cast<int16_t>(l_param >> 16)}
+                                                 : POINT{c.proc.cursor_x, c.proc.cursor_y};
+                    c.proc.moving_window = process_context::caption_move{{win.x, win.y}, anchor};
+                    c.thread().post_message(c.win_emu, {.window = win.handle, .message = WM_ENTERSIZEMOVE});
+                }
+                return 0;
+
             case WM_SETTEXT:
                 if (l_param == 0)
                 {
@@ -3083,14 +3098,14 @@ namespace sogen
             const auto previous = c.proc.mouse_capture_window;
             if (window == 0 || c.proc.windows.get(window))
             {
-                c.proc.set_mouse_capture(window);
+                c.win_emu.change_mouse_capture(window);
             }
             return previous;
         }
 
         BOOL handle_NtUserReleaseCapture(const syscall_context& c)
         {
-            c.proc.set_mouse_capture(0);
+            c.win_emu.change_mouse_capture(0);
             return TRUE;
         }
 
@@ -6310,6 +6325,16 @@ namespace sogen
                     return advance_window_destroy(c, state, state.destruction, callback_id::NtUserMessageCall);
                 }
 
+                if (msg == WM_NCLBUTTONDOWN && w_param == HTCAPTION && win->wnd_proc != 0)
+                {
+                    message_call_state state{};
+                    state.window = hwnd;
+                    state.message = WM_SYSCOMMAND;
+                    dispatch_window_message(c, callback_id::NtUserMessageCall, std::move(state), *win, WM_SYSCOMMAND, SC_MOVE | HTCAPTION,
+                                            l_param);
+                    return {};
+                }
+
                 if (msg == WM_WINDOWPOSCHANGING && win->wnd_proc != 0 && dispatch_min_max_info_query(c, *win, l_param, result_info))
                 {
                     return {};
@@ -6385,6 +6410,11 @@ namespace sogen
                                               const uint64_t l_param, const uint64_t result_info, const DWORD type, const BOOL ansi)
         {
             auto& state = c.get_completion_state<message_call_state>();
+
+            if (type == FNID_DEFWINDOW && msg == WM_NCLBUTTONDOWN)
+            {
+                return write_message_call_result(c, result_info, 0) ? TRUE : FALSE;
+            }
 
             if (state.dispatching_nested_send)
             {
@@ -6670,6 +6700,66 @@ namespace sogen
             return c.vcpu.active_thread ? c.vcpu.active_thread->current_message_position : 0;
         }
 
+        lparam pack_mouse_position(const LONG x, const LONG y)
+        {
+            return static_cast<uint16_t>(x) | (static_cast<uint64_t>(static_cast<uint16_t>(y)) << 16);
+        }
+
+        bool dispatch_pointer_hit_test(const syscall_context& c, const callback_id callback)
+        {
+            auto& thread = c.thread();
+            while (auto* click = thread.pending_hit_test())
+            {
+                if (click->hit_test == emulator_thread::hit_test_state::active)
+                {
+                    break;
+                }
+                const auto* win = c.proc.windows.get(click->window);
+                if (!win || !win->wnd_proc || c.proc.mouse_capture_window)
+                {
+                    click->hit_test = emulator_thread::hit_test_state::none;
+                    continue;
+                }
+                click->hit_test = emulator_thread::hit_test_state::active;
+                message_retrieval_state state{};
+                state.callback = message_retrieval_callback::hit_test;
+                const auto point = pack_mouse_position(click->pt.x, click->pt.y);
+                dispatch_window_message(c, callback, std::move(state), *win, WM_NCHITTEST, 0, point);
+                return true;
+            }
+            return false;
+        }
+
+        void complete_pointer_hit_test(const syscall_context& c)
+        {
+            auto* click = c.thread().pending_hit_test();
+            if (!click || click->hit_test != emulator_thread::hit_test_state::active)
+            {
+                return;
+            }
+            click->hit_test = emulator_thread::hit_test_state::none;
+            const auto hit = static_cast<int32_t>(c.get_callback_result<uint64_t>());
+            if (hit == HTTRANSPARENT)
+            {
+                const auto* win = c.proc.windows.get(click->window);
+                const auto* parent = win && !c.proc.is_surface_root(*win) ? c.proc.windows.get(win->parent_handle) : nullptr;
+                if (parent && parent->thread_id == c.thread().id)
+                {
+                    click->window = parent->handle;
+                    const auto x = static_cast<int16_t>(click->lParam) + win->client_x();
+                    const auto y = static_cast<int16_t>(click->lParam >> 16) + win->client_y();
+                    click->lParam = pack_mouse_position(x, y);
+                    click->hit_test = emulator_thread::hit_test_state::pending;
+                }
+            }
+            else if (hit == HTCAPTION)
+            {
+                click->message = WM_NCLBUTTONDOWN;
+                click->wParam = static_cast<uint32_t>(hit);
+                click->lParam = pack_mouse_position(click->pt.x, click->pt.y);
+            }
+        }
+
         BOOL handle_NtUserGetMessage(const syscall_context& c, const emulator_object<msg> message, const hwnd hwnd,
                                      const UINT msg_filter_min, const UINT msg_filter_max)
         {
@@ -6685,6 +6775,10 @@ namespace sogen
 
             auto& t = c.thread();
             c.win_emu.apply_input_activation(t);
+            if (dispatch_pointer_hit_test(c, callback_id::NtUserGetMessage))
+            {
+                return {};
+            }
 
             if (auto pending_msg = t.peek_pending_message(c.win_emu, hwnd, msg_filter_min, msg_filter_max, message_retrieval_mode::get))
             {
@@ -6716,7 +6810,12 @@ namespace sogen
                 return hooked.message != WM_QUIT ? TRUE : FALSE;
             }
 
-            if (c.current_completion_state)
+            if (c.current_completion_state &&
+                c.get_completion_state<message_retrieval_state>().callback == message_retrieval_callback::hit_test)
+            {
+                complete_pointer_hit_test(c);
+            }
+            else if (c.current_completion_state)
             {
                 complete_active_sent_window_message(c);
             }
@@ -6742,6 +6841,10 @@ namespace sogen
 
             auto& t = c.thread();
             c.win_emu.apply_input_activation(t);
+            if (dispatch_pointer_hit_test(c, callback_id::NtUserPeekMessage))
+            {
+                return {};
+            }
 
             const bool should_remove = (remove_message & PM_REMOVE) != 0;
             const auto mode = should_remove ? message_retrieval_mode::remove : message_retrieval_mode::peek;
@@ -6772,7 +6875,12 @@ namespace sogen
                 return TRUE;
             }
 
-            if (c.current_completion_state)
+            if (c.current_completion_state &&
+                c.get_completion_state<message_retrieval_state>().callback == message_retrieval_callback::hit_test)
+            {
+                complete_pointer_hit_test(c);
+            }
+            else if (c.current_completion_state)
             {
                 complete_active_sent_window_message(c);
             }
