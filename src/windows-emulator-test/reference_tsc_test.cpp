@@ -4,6 +4,7 @@ namespace sogen::syscalls
 {
     NTSTATUS handle_NtQueryPerformanceCounter(const syscall_context& c, emulator_object<LARGE_INTEGER> performance_counter,
                                               emulator_object<LARGE_INTEGER> performance_frequency);
+    NTSTATUS handle_NtDCompositionGetFrameStatistics(const syscall_context& c, emulator_pointer statistics, emulator_pointer details);
 }
 
 namespace sogen::test
@@ -61,6 +62,34 @@ namespace sogen::test
         {
             return static_cast<uint64_t>(kusd.access([](const KUSER_SHARED_DATA64& kusd_data) { return kusd_data.QpcFrequency; }));
         }
+    }
+
+    TEST(ReferenceTscTest, CompositionUsesTheGuestPerformanceCounterAndDisplayCadence)
+    {
+        auto emu = create_sample_emulator();
+        emu.setup_process_if_necessary();
+        const syscall_context c{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        const auto page = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const auto statistics = page + 16;
+        const auto details = statistics + 40;
+        const emulator_object<LARGE_INTEGER> counter{emu.memory, page};
+        const emulator_object<LARGE_INTEGER> frequency{emu.memory, page + 8};
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtQueryPerformanceCounter(c, counter, frequency));
+        const auto before = static_cast<uint64_t>(counter.read().QuadPart);
+        emu.memory.write_memory(details + 20, uint32_t{0xfeed});
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDCompositionGetFrameStatistics(c, statistics, details));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtQueryPerformanceCounter(c, counter, frequency));
+        const auto now = emu.memory.read_memory<uint64_t>(statistics + 16);
+        const auto ticks = emu.memory.read_memory<uint64_t>(statistics + 24);
+        EXPECT_LE(before, now);
+        EXPECT_LE(now, static_cast<uint64_t>(counter.read().QuadPart));
+        EXPECT_EQ(static_cast<uint64_t>(frequency.read().QuadPart), ticks);
+        const auto period = emu.memory.read_memory<uint64_t>(statistics + 32) - emu.memory.read_memory<uint64_t>(statistics);
+        EXPECT_NEAR(static_cast<double>(ticks) / 60.0, static_cast<double>(period), 1.0);
+        EXPECT_EQ(0xfeedu, emu.memory.read_memory<uint32_t>(details + 20));
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtDCompositionGetFrameStatistics(c, statistics, 0));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtDCompositionGetFrameStatistics(c, 0, details));
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, syscalls::handle_NtDCompositionGetFrameStatistics(c, statistics, 1));
     }
 
     TEST(ReferenceTscTest, ScaleMatchesHyperV)

@@ -1233,49 +1233,55 @@ namespace sogen
                                                       emulator_object<FILE_IO_COMPLETION_INFORMATION<EmulatorTraits<Emu64>>> mini_packets,
                                                       ULONG count, emulator_object<ULONG> packets_returned, emulator_pointer deferred_work);
 
+        namespace
+        {
+            uint64_t performance_counter_ticks(const syscall_context& c)
+            {
+#ifdef _WIN32
+                if (c.win_emu.emu().guest_sees_host_shared_data())
+                {
+                    LARGE_INTEGER counter{};
+                    QueryPerformanceCounter(&counter);
+                    return static_cast<uint64_t>(counter.QuadPart);
+                }
+#endif
+                // Read before the TSC: the call keeps its clock's first reading, so a page anchored to it never runs ahead
+                // of the steady clock.
+                const auto now = c.win_emu.clock().steady_now();
+                const auto tsc = c.proc.kusd.reference_tsc_page() ? c.emu.read_native_timestamp_counter() : std::nullopt;
+                return tsc ? c.proc.kusd.query_performance_counter(*tsc) : static_cast<uint64_t>(now.time_since_epoch().count());
+            }
+
+            uint64_t performance_counter_frequency(const syscall_context& c)
+            {
+#ifdef _WIN32
+                if (c.win_emu.emu().guest_sees_host_shared_data())
+                {
+                    LARGE_INTEGER frequency{};
+                    QueryPerformanceFrequency(&frequency);
+                    return static_cast<uint64_t>(frequency.QuadPart);
+                }
+#endif
+                return static_cast<uint64_t>(c.proc.kusd.access([](const KUSER_SHARED_DATA64& kusd) { return kusd.QpcFrequency; }));
+            }
+        }
+
         NTSTATUS handle_NtQueryPerformanceCounter(const syscall_context& c, const emulator_object<LARGE_INTEGER> performance_counter,
                                                   const emulator_object<LARGE_INTEGER> performance_frequency)
         {
             try
             {
-#ifdef _WIN32
-                // The guest reads the host's KUSER_SHARED_DATA, whose QPC frequency and bias describe the host's counter.
-                if (c.win_emu.emu().guest_sees_host_shared_data())
-                {
-                    LARGE_INTEGER counter{};
-                    LARGE_INTEGER frequency{};
-                    QueryPerformanceCounter(&counter);
-                    QueryPerformanceFrequency(&frequency);
-                    if (performance_counter)
-                    {
-                        performance_counter.write(counter);
-                    }
-                    if (performance_frequency)
-                    {
-                        performance_frequency.write(frequency);
-                    }
-                    return STATUS_SUCCESS;
-                }
-#endif
-
+                LARGE_INTEGER value{};
                 if (performance_counter)
                 {
-                    // Read before the TSC: the call keeps its clock's first reading, so a page anchored to it never runs ahead
-                    // of the steady clock.
-                    const auto now = c.win_emu.clock().steady_now();
-                    // With the reference TSC page this is the value ntdll computes from it in user mode, from the same TSC.
-                    const auto tsc = c.proc.kusd.reference_tsc_page() ? c.emu.read_native_timestamp_counter() : std::nullopt;
-                    performance_counter.access([&](LARGE_INTEGER& value) {
-                        value.QuadPart =
-                            tsc ? static_cast<LONGLONG>(c.proc.kusd.query_performance_counter(*tsc)) : now.time_since_epoch().count();
-                    });
+                    value.QuadPart = static_cast<LONGLONG>(performance_counter_ticks(c));
+                    performance_counter.write(value);
                 }
 
                 if (performance_frequency)
                 {
-                    performance_frequency.access([&](LARGE_INTEGER& value) {
-                        value.QuadPart = c.proc.kusd.access([](const KUSER_SHARED_DATA64& kusd) { return kusd.QpcFrequency; }); //
-                    });
+                    value.QuadPart = static_cast<LONGLONG>(performance_counter_frequency(c));
+                    performance_frequency.write(value);
                 }
 
                 return STATUS_SUCCESS;
@@ -1284,6 +1290,49 @@ namespace sogen
             {
                 return STATUS_ACCESS_VIOLATION;
             }
+        }
+
+        NTSTATUS handle_NtDCompositionGetFrameStatistics(const syscall_context& c, const emulator_pointer statistics,
+                                                         const emulator_pointer details)
+        {
+            if (!statistics)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            struct frame_statistics
+            {
+                uint64_t last_frame_time;
+                uint32_t rate_numerator;
+                uint32_t rate_denominator;
+                uint64_t current_time;
+                uint64_t time_frequency;
+                uint64_t next_estimated_frame_time;
+            };
+
+            static_assert(sizeof(frame_statistics) == 40);
+
+            const auto now = performance_counter_ticks(c);
+            const auto frequency = performance_counter_frequency(c);
+            const auto period = (frequency + display_frequency / 2) / display_frequency;
+            if (!period)
+            {
+                return STATUS_NOT_SUPPORTED;
+            }
+            const auto last = now - now % period;
+            if (!c.emu.try_write_memory(statistics, &frame, sizeof(frame)))
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+            if (details)
+            {
+                constexpr std::array<uint32_t, 5> group{0, 0, 0, 1, 0};
+                if (!c.emu.try_write_memory(details, group.data(), sizeof(group)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+            }
+            return STATUS_SUCCESS;
         }
 
         NTSTATUS handle_NtManageHotPatch()
@@ -2492,6 +2541,7 @@ namespace sogen
         add_handler(NtUnBindCompositionSurface);
         add_handler(NtNotifyPresentToCompositionSurface);
         add_handler(NtQueryCompositionSurfaceStatistics);
+        add_handler(NtDCompositionGetFrameStatistics);
         add_handler(NtGdiSelectFont);
         add_handler(NtGdiFillRgn);
         add_handler(NtUserInitThreadCoreMessagingIocp2);
