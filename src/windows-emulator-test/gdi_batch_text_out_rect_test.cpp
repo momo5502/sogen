@@ -10,6 +10,14 @@ namespace sogen::syscalls
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
     BOOL handle_NtGdiFlush(const syscall_context& c);
+    BOOL handle_NtGdiPatBlt(const syscall_context& c, hdc dc, LONG x, LONG y, LONG width, LONG height, DWORD rop);
+    BOOL handle_NtGdiExtTextOutW(const syscall_context& c, hdc dc, LONG x, LONG y, UINT options, emulator_pointer rect,
+                                 emulator_pointer text, UINT count, emulator_pointer dx, DWORD code_page);
+    BOOL handle_NtGdiBitBlt(const syscall_context& c, hdc dst_dc, int x_dst, int y_dst, int width, int height, hdc src_dc, int x_src,
+                            int y_src, DWORD rop, DWORD cr_back_color, FLONG flags);
+    BOOL handle_NtGdiRectangle(const syscall_context& c, hdc dc, LONG left, LONG top, LONG right, LONG bottom);
+    BOOL handle_NtGdiMoveToEx(const syscall_context& c, hdc dc, LONG x, LONG y, emulator_pointer old_point_ptr);
+    BOOL handle_NtGdiLineTo(const syscall_context& c, hdc dc, LONG x_end, LONG y_end);
 }
 
 namespace sogen::test
@@ -72,6 +80,15 @@ namespace sogen::test
                 }
             }
 
+            void set_origins(const POINTL window, const POINTL viewport)
+            {
+                const auto table = this->emu.process.peb64.read().GdiSharedHandleTable;
+                const auto index = static_cast<uint32_t>(this->dc) & 0xFFFF;
+                const auto attr = this->emu.memory.read_memory<GDI_HANDLE_ENTRY64>(table + index * sizeof(GDI_HANDLE_ENTRY64)).Object;
+                this->emu.memory.write_memory(attr + 0x130, std::array<int32_t, 3>{window.x, window.x, window.y});
+                this->emu.memory.write_memory(attr + 0x144, viewport);
+            }
+
             void queue_and_flush(const batch_text_out_rect& record)
             {
                 this->emu.vcpu(0).active_thread->teb64->access([&](TEB64& teb) {
@@ -93,6 +110,74 @@ namespace sogen::test
             windows_emulator emu = create_sample_emulator();
             hdc dc{};
         };
+    }
+
+    TEST_F(GdiBatchTextOutRectTest, UsesWindowOriginAndTheViewportAtQueueTime)
+    {
+        this->fill_background();
+        this->set_origins({7, 5}, {11, 12});
+        this->queue_and_flush(batch_text_out_rect{
+            .background = colorref_of(k_fill), .options = k_eto_opaque, .rect = {9, 9, 20, 17}, .viewport_org = {-2, -4}});
+        this->set_origins({}, {});
+        EXPECT_EQ(k_fill, this->pixel(0, 0));
+        EXPECT_EQ(k_fill, this->pixel(10, 7));
+        EXPECT_EQ(k_background, this->pixel(11, 7));
+        EXPECT_EQ(k_background, this->pixel(10, 8));
+    }
+
+    TEST_F(GdiBatchTextOutRectTest, TranslatesDirectOpaqueTextAndPatternFillsOnTheSameBitmap)
+    {
+        this->fill_background();
+        this->set_origins({4, 6}, {-5, -3});
+        const auto address = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        this->emu.memory.write_memory(address, RECT{9, 9, 20, 17});
+        ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), this->dc, 0, 0, k_eto_opaque, address, 0, 0, 0, 0));
+        ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), this->dc, 10, 10, 2, 2, 0x00000042));
+        this->set_origins({}, {});
+        EXPECT_EQ(0xFFFFFFu, this->pixel(0, 0));
+        EXPECT_EQ(0u, this->pixel(1, 1));
+        EXPECT_EQ(0xFFFFFFu, this->pixel(3, 3));
+        EXPECT_EQ(0xFFFFFFu, this->pixel(10, 7));
+        EXPECT_EQ(k_background, this->pixel(11, 8));
+    }
+
+    TEST_F(GdiBatchTextOutRectTest, BlitsUseTheSameLogicalCoordinatesAsFillsOnBothDevices)
+    {
+        this->fill_background();
+        const auto other = static_cast<hdc>(syscalls::handle_NtGdiCreateCompatibleDC(this->context(), 0));
+        const auto bitmap = syscalls::handle_NtGdiCreateBitmap(this->context(), k_side, k_side, 1, 32, 0);
+        ASSERT_NE(0u, bitmap);
+        syscalls::handle_NtGdiSelectBitmap(this->context(), other, make_handle(bitmap));
+
+        constexpr DWORD copy = 0x00CC0020;
+        this->set_origins({5, 6}, {-3, -2});
+        ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), this->dc, 9, 9, 3, 3, 0x00FF0062));
+        ASSERT_TRUE(syscalls::handle_NtGdiBitBlt(this->context(), other, 0, 0, 3, 3, this->dc, 9, 9, copy, 0, 0));
+        EXPECT_EQ(0xFFFFFFu, syscalls::handle_NtGdiGetPixel(this->context(), other, 0, 0));
+        ASSERT_EQ(0u, syscalls::handle_NtGdiSetPixel(this->context(), other, 4, 4, 0));
+        ASSERT_TRUE(syscalls::handle_NtGdiBitBlt(this->context(), this->dc, 10, 10, 1, 1, other, 4, 4, copy, 0, 0));
+        EXPECT_EQ(0u, this->pixel(10, 10));
+        syscalls::handle_NtGdiSetPixel(this->context(), this->dc, 11, 11, colorref_of(k_fill));
+        this->set_origins({}, {});
+        EXPECT_EQ(0xFFFFFFu, this->pixel(1, 1));
+        EXPECT_EQ(0u, this->pixel(2, 2));
+        EXPECT_EQ(k_fill, this->pixel(3, 3));
+        EXPECT_EQ(k_background, this->pixel(10, 10));
+    }
+
+    TEST_F(GdiBatchTextOutRectTest, RectangleAndLineUseTheSameDeviceOrigin)
+    {
+        this->fill_background();
+        this->set_origins({9, 7}, {1, -1});
+        ASSERT_TRUE(syscalls::handle_NtGdiRectangle(this->context(), this->dc, 9, 9, 16, 16));
+        ASSERT_TRUE(syscalls::handle_NtGdiMoveToEx(this->context(), this->dc, 10, 11, 0));
+        ASSERT_TRUE(syscalls::handle_NtGdiLineTo(this->context(), this->dc, 13, 11));
+        this->set_origins({}, {});
+        EXPECT_EQ(0u, this->pixel(1, 1));
+        EXPECT_EQ(0xFFFFFFu, this->pixel(2, 2));
+        EXPECT_EQ(0u, this->pixel(2, 3));
+        EXPECT_EQ(0u, this->pixel(4, 3));
+        EXPECT_EQ(k_background, this->pixel(9, 9));
     }
 
     TEST_F(GdiBatchTextOutRectTest, FillsLikeTheWindowsCaptureOfOpaqueExtTextOut)
