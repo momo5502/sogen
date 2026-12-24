@@ -1161,14 +1161,7 @@ namespace sogen
         }
         else
         {
-            const auto width = static_cast<uint32_t>(root->client_width());
-            const auto height = static_cast<uint32_t>(root->client_height());
-            if (surface.width != width || surface.height != height || surface.pixels.size() != static_cast<size_t>(width) * height)
-            {
-                surface.width = width;
-                surface.height = height;
-                surface.pixels.assign(static_cast<size_t>(width) * height, 0xFFFFFFFFu);
-            }
+            gdi::resize_window_surface(win_emu, *root, surface);
 
             for (const auto& rect : visible.rects())
             {
@@ -1176,7 +1169,7 @@ namespace sogen
                 for (auto y = rect.top; y < rect.bottom; ++y)
                 {
                     const auto src = static_cast<size_t>(y - origin.y) * frame.width + static_cast<size_t>(rect.left - origin.x);
-                    const auto dst = static_cast<size_t>(y) * width + static_cast<size_t>(rect.left);
+                    const auto dst = static_cast<size_t>(y) * surface.width + static_cast<size_t>(rect.left);
                     std::memcpy(surface.pixels.data() + dst, frame.pixels.data() + src, copy_bytes);
                 }
             }

@@ -1271,6 +1271,45 @@ namespace sogen
 
             uint32_t window_surface_fill_color(const syscall_context& c, const window& win);
 
+            void resize_window_surface(const syscall_context& c, const window& root, gdi_bitmap_surface& surface)
+            {
+                const auto width = static_cast<uint32_t>(root.client_width());
+                const auto height = static_cast<uint32_t>(root.client_height());
+                const auto count = static_cast<size_t>(width) * height;
+                if (surface.width == width && surface.height == height && surface.pixels.size() == count)
+                {
+                    return;
+                }
+
+                const auto fill = window_surface_fill_color(c, root);
+                if (surface.width == width || surface.pixels.empty())
+                {
+                    surface.pixels.resize(count, fill);
+                }
+                else
+                {
+                    std::vector<uint32_t> pixels;
+                    pixels.reserve(count);
+                    const auto columns = std::min(width, surface.width);
+                    const auto rows = std::min(height, surface.height);
+                    for (uint32_t y = 0; y < rows; ++y)
+                    {
+                        const auto offset = static_cast<size_t>(y) * surface.width;
+                        if (offset + columns > surface.pixels.size())
+                        {
+                            break;
+                        }
+                        const auto* row = surface.pixels.data() + offset;
+                        pixels.insert(pixels.end(), row, row + columns);
+                        pixels.insert(pixels.end(), width - columns, fill);
+                    }
+                    pixels.resize(count, fill);
+                    surface.pixels = std::move(pixels);
+                }
+                surface.width = width;
+                surface.height = height;
+            }
+
             // Resolves the bitmap surface a DC draws into, plus the offset from DC-local coordinates to surface
             // coordinates, and the host window handle the surface should be presented to. For a window DC this is
             // the top-level host window's persistent surface; child controls draw into it at their client offset.
@@ -1320,16 +1359,8 @@ namespace sogen
                 }
 
                 const auto top_handle = static_cast<uint32_t>(win->handle);
-                const auto width = static_cast<uint32_t>(win->client_width());
-                const auto height = static_cast<uint32_t>(win->client_height());
-
                 auto& surface = c.proc.gdi_window_surfaces[top_handle];
-                if (surface.width != width || surface.height != height || surface.pixels.size() != static_cast<size_t>(width) * height)
-                {
-                    surface.width = width;
-                    surface.height = height;
-                    surface.pixels.assign(static_cast<size_t>(width) * height, window_surface_fill_color(c, *win));
-                }
+                resize_window_surface(c, *win, surface);
 
                 origin_x = origin.x;
                 origin_y = origin.y;
@@ -9816,6 +9847,13 @@ namespace sogen
         {
             return TRUE;
         }
+    }
+
+    void gdi::resize_window_surface(windows_emulator& emu, const window& root, gdi_bitmap_surface& surface)
+    {
+        auto& vcpu = emu.vcpu(0);
+        const syscall_context context{.win_emu = emu, .emu = vcpu.cpu, .vcpu = vcpu, .proc = emu.process};
+        syscalls::resize_window_surface(context, root, surface);
     }
 
 } // namespace sogen

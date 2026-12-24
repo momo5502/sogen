@@ -5,6 +5,7 @@
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state);
+    COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
     NTSTATUS handle_NtGdiDdDDIDestroyDevice(const syscall_context& c, emulator_object<uint32_t> device_desc);
     NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters);
@@ -361,6 +362,61 @@ namespace sogen::test
         uint32_t retired{};
         EXPECT_FALSE(win_emu.memory.try_read_memory(backing, &retired, sizeof(retired)));
         EXPECT_TRUE(proc.gdi_window_surfaces.empty());
+    }
+
+    TEST(DxgkSubmissionTest, ChildPresentPreservesSmallerRootFrameAndFillsExposedClient)
+    {
+        auto win_emu = make_emulator();
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, device, false);
+        const auto allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 2, .height = 2, .pitch = 8});
+        ASSERT_NE(0u, allocation);
+        const auto backing = dxgk.get_allocation(allocation)->backing_memory;
+
+        proc.user_handles.setup(false);
+        const auto [root_handle, root] = proc.windows.create(win_emu.memory);
+        root.handle = static_cast<hwnd>(root_handle.bits);
+        root.style = WS_VISIBLE;
+        root.host_surface_window = true;
+        root.width = 4;
+        root.height = 4;
+        root.class_key = u"Root";
+        proc.classes[root.class_key].wnd_class.hbrBackground = 16; // COLOR_BTNFACE + 1
+
+        const auto [child_handle, child] = proc.windows.create(win_emu.memory);
+        child.handle = static_cast<hwnd>(child_handle.bits);
+        child.parent_handle = root.handle;
+        child.style = WS_CHILD | WS_VISIBLE;
+        child.host_surface_window = true;
+        child.x = 1;
+        child.y = 1;
+        child.width = 2;
+        child.height = 2;
+
+        dxgk_state::present_request request{
+            .window_handle = root.handle,
+            .source_handle = allocation,
+            .flags = d3dkmt_present_redirected_flip,
+        };
+        win_emu.memory.write_memory(backing, std::array<uint32_t, 4>{0xFFFF0000, 0xFF00FF00, 0xFF0000FF, 0xFFFFFFFF});
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        request.window_handle = child.handle;
+        win_emu.memory.write_memory(backing, std::array<uint32_t, 4>{0xFF123456, 0xFF123456, 0xFF123456, 0xFF123456});
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+
+        constexpr uint32_t dc = 1;
+        proc.gdi_dc_states[dc].target_window = root.handle;
+        const syscall_context syscall{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = proc};
+        EXPECT_EQ(0x000000FFu, syscalls::handle_NtGdiGetPixel(syscall, dc, 0, 0));
+        EXPECT_EQ(0x0000FF00u, syscalls::handle_NtGdiGetPixel(syscall, dc, 1, 0));
+        EXPECT_EQ(0x00FF0000u, syscalls::handle_NtGdiGetPixel(syscall, dc, 0, 1));
+        EXPECT_EQ(0x00563412u, syscalls::handle_NtGdiGetPixel(syscall, dc, 1, 1));
+        EXPECT_EQ(0x00563412u, syscalls::handle_NtGdiGetPixel(syscall, dc, 2, 2));
+        EXPECT_EQ(0x00F0F0F0u, syscalls::handle_NtGdiGetPixel(syscall, dc, 2, 0));
+        EXPECT_EQ(0x00F0F0F0u, syscalls::handle_NtGdiGetPixel(syscall, dc, 0, 2));
     }
 
     TEST(DxgkSubmissionTest, RedirectedFlipCompositesChildPixelsIntoParentSurface)
