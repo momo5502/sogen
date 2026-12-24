@@ -14,6 +14,7 @@ namespace sogen::syscalls
 {
     NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state);
     hdc handle_NtUserGetDC(const syscall_context& c, hwnd window);
+    NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
     NTSTATUS handle_NtGdiDdDDIDestroyDevice(const syscall_context& c, emulator_object<uint32_t> device_desc);
     NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query);
@@ -729,6 +730,60 @@ namespace sogen::test
         dxgk.advance(this->emu);
         EXPECT_EQ(3u, this->emu.memory.read_memory<uint64_t>(this->fence_address));
         EXPECT_EQ(6u, this->emu.memory.read_memory<uint64_t>(replacement_cpu));
+    }
+
+    TEST(DxgkSubmissionTest, QueuedPresentClipsAndScalesCapturedSourceSubrectangles)
+    {
+        auto win_emu = make_emulator();
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, device, false);
+        const auto allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 4, .height = 1, .pitch = 16});
+        ASSERT_NE(0u, allocation);
+        const auto backing = dxgk.get_allocation(allocation)->backing_memory;
+        win_emu.memory.write_memory(backing, std::array<uint32_t, 4>{1, 2, 3, 4});
+
+        proc.user_handles.setup(false);
+        auto [window_handle, win] = proc.windows.create(win_emu.memory);
+        win.handle = static_cast<hwnd>(window_handle.bits);
+        win.host_surface_window = true;
+        win.width = 7;
+        win.height = 1;
+        auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(win.handle)];
+        surface = {.width = 7, .height = 1, .pixels = {9, 9, 9, 9, 9, 9, 9}};
+
+        const syscall_context syscall{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = proc};
+        const auto address = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const emulator_object<EMU_D3DKMT_PRESENT> desc{syscall.emu, address};
+        const auto rects = address + 0x800;
+        win_emu.memory.write_memory(
+            rects, std::array<RECT, 2>{{{.left = 0, .top = 0, .right = 2, .bottom = 1}, {.left = 3, .top = 0, .right = 5, .bottom = 1}}});
+        desc.write({.hContext = context,
+                    .Padding0 = 0,
+                    .hWindow = window_handle.bits,
+                    .VidPnSourceId = 0,
+                    .hSource = allocation,
+                    .hDestination = 0,
+                    .Color = 0,
+                    .DstRect = {.left = -1, .top = 0, .right = 7, .bottom = 1},
+                    .SrcRect = {.left = 0, .top = 0, .right = 4, .bottom = 1},
+                    .SubRectCnt = 2,
+                    .Padding1 = 0,
+                    .pSrcSubRects = rects,
+                    .PresentCount = 0,
+                    .FlipInterval = 0,
+                    .Flags = 0x10001 | 0x40 | 0x80,
+                    .BroadcastContextCount = 0});
+        const auto finish = proc.events.store(event{});
+        const std::array contexts{context};
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.submit(proc, contexts, dxgk_state::submission_events{.completion = finish}));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIPresent(syscall, desc));
+        win_emu.memory.write_memory(rects, std::array<RECT, 2>{});
+        win_emu.signal_event(*proc.events.get(finish));
+        dxgk.advance(win_emu);
+        EXPECT_EQ((std::vector<uint32_t>{2, 2, 9, 9, 9, 4, 4}), surface.pixels);
     }
 
     TEST(DxgkSubmissionTest, ChildPresentPreservesSmallerRootFrameAndFillsExposedClient)

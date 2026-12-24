@@ -215,6 +215,7 @@ namespace sogen
             int32_t destination_bottom{};
             uint64_t composition_binding_id{};
             uint64_t flip_fence_value{};
+            std::vector<RECT> source_rects{};
 
             void serialize(utils::buffer_serializer& buffer) const
             {
@@ -233,6 +234,7 @@ namespace sogen
                 buffer.write(this->destination_bottom);
                 buffer.write(this->composition_binding_id);
                 buffer.write(this->flip_fence_value);
+                buffer.write_vector(this->source_rects);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
@@ -252,6 +254,7 @@ namespace sogen
                 buffer.read(this->destination_bottom);
                 buffer.read(this->composition_binding_id);
                 buffer.read(this->flip_fence_value);
+                buffer.read_vector(this->source_rects);
             }
         };
 
@@ -299,8 +302,7 @@ namespace sogen
         static bool valid_submission_events(process_context& proc, const submission_events& events);
 
         NTSTATUS submit(process_context& proc, std::span<const uint32_t> context_handles, const std::optional<submission_events>& events);
-        NTSTATUS present(windows_emulator& win_emu, uint32_t context_handle, const present_request& request,
-                         handle composition_surface = {});
+        NTSTATUS present(windows_emulator& win_emu, uint32_t context_handle, present_request request, handle composition_surface = {});
 
         NTSTATUS signal_from_gpu(windows_emulator& win_emu, std::span<const uint32_t> context_handles, std::vector<fence_point> points,
                                  handle notification, bool at_submission, bool allow_rewind);

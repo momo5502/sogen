@@ -8755,22 +8755,49 @@ namespace sogen
 
             const auto flip = read_flip_present_info(present_desc, present->Flags);
 
-            const dxgk_state::present_request request{.window_handle = present->hWindow,
-                                                      .source_handle = present->hSource,
-                                                      .destination_handle = present->hDestination,
-                                                      .vsync = flip.vsync,
-                                                      .flags = present->Flags,
-                                                      .source_left = present->SrcRect.left,
-                                                      .source_top = present->SrcRect.top,
-                                                      .source_right = present->SrcRect.right,
-                                                      .source_bottom = present->SrcRect.bottom,
-                                                      .destination_left = present->DstRect.left,
-                                                      .destination_top = present->DstRect.top,
-                                                      .destination_right = present->DstRect.right,
-                                                      .destination_bottom = present->DstRect.bottom,
-                                                      .composition_binding_id = flip.binding_id,
-                                                      .flip_fence_value = flip.fence_value};
-            const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request, flip.composition_surface);
+            dxgk_state::present_request request{.window_handle = present->hWindow,
+                                                .source_handle = present->hSource,
+                                                .destination_handle = present->hDestination,
+                                                .vsync = flip.vsync,
+                                                .flags = present->Flags,
+                                                .source_left = present->SrcRect.left,
+                                                .source_top = present->SrcRect.top,
+                                                .source_right = present->SrcRect.right,
+                                                .source_bottom = present->SrcRect.bottom,
+                                                .destination_left = present->DstRect.left,
+                                                .destination_top = present->DstRect.top,
+                                                .destination_right = present->DstRect.right,
+                                                .destination_bottom = present->DstRect.bottom,
+                                                .composition_binding_id = flip.binding_id,
+                                                .flip_fence_value = flip.fence_value};
+
+            if (present->SubRectCnt != 0)
+            {
+                if (!present->pSrcSubRects)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const auto bytes = static_cast<uint64_t>(present->SubRectCnt) * sizeof(RECT);
+                if (bytes > std::numeric_limits<uint32_t>::max())
+                {
+                    return STATUS_INTEGER_OVERFLOW;
+                }
+
+                if (!is_readable_range(c.win_emu, present->pSrcSubRects, bytes))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                request.source_rects.resize(present->SubRectCnt);
+
+                if (!c.emu.try_read_memory(present->pSrcSubRects, request.source_rects.data(), static_cast<size_t>(bytes)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+            }
+
+            const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, std::move(request), flip.composition_surface);
             if (status != STATUS_SUCCESS)
             {
                 return status;
