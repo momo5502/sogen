@@ -1012,7 +1012,7 @@ namespace sogen
                 return rects.size() == 1 ? SIMPLEREGION : COMPLEXREGION;
             }
 
-            std::optional<std::vector<RECT>> read_gdi_region(const syscall_context& c, const uint32_t region)
+            std::optional<gdi_region_attr> read_region_attr(const syscall_context& c, const uint32_t region)
             {
                 uint64_t attr_address = 0;
                 if (!get_gdi_object_address(c, region, k_gdi_region_type, attr_address))
@@ -1026,6 +1026,17 @@ namespace sogen
                     return std::nullopt;
                 }
 
+                return attr;
+            }
+
+            std::optional<std::vector<RECT>> read_gdi_region(const syscall_context& c, const uint32_t region)
+            {
+                const auto metadata = read_region_attr(c, region);
+                if (!metadata)
+                {
+                    return std::nullopt;
+                }
+                const auto& attr = *metadata;
                 switch (attr.complexity)
                 {
                 case NULLREGION:
@@ -6199,18 +6210,20 @@ namespace sogen
 
         int32_t handle_NtGdiGetRgnBox(const syscall_context& c, const handle region, const emulator_pointer output)
         {
-            const auto rects = read_gdi_region(c, static_cast<uint32_t>(region.bits));
-            if (!rects)
+            const auto id = static_cast<uint32_t>(region.bits);
+            const auto attr = read_region_attr(c, id);
+            if (!attr || attr->complexity < NULLREGION || attr->complexity > COMPLEXREGION ||
+                (attr->complexity == COMPLEXREGION && !c.proc.gdi_regions.contains(id)))
             {
                 return RGN_ERROR;
             }
 
-            const auto bounds = region_bounds(*rects);
+            const auto bounds = attr->complexity == NULLREGION ? RECT{} : attr->bounds;
             if (!c.emu.try_write_memory(output, &bounds, sizeof(bounds)))
             {
                 return RGN_ERROR;
             }
-            return static_cast<int32_t>(region_complexity(*rects));
+            return static_cast<int32_t>(attr->complexity);
         }
 
         uint32_t handle_NtGdiGetRegionData(const syscall_context& c, const handle hrgn, const ULONG buffer_size,
