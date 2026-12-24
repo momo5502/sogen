@@ -8332,7 +8332,7 @@ namespace sogen
                 }
 
                 return flip_present_info{
-                    .composition_surface = make_handle(static_cast<uint64_t>(token->Flip.hCompSurf)),
+                    .composition_surface = make_handle(token->Flip.hLogicalSurface),
                     .vsync = token->Flip.FlipInterval != 0,
                     .binding_id = token->CompositionBindingId,
                     .fence_value = token->Flip.FenceValue,

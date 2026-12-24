@@ -36,6 +36,8 @@ namespace sogen::test
                   offsetof(::D3DKMT_PRESENTHISTORYTOKEN, CompositionBindingId));
     static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, FenceValue) ==
                   offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, FenceValue));
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hLogicalSurface) ==
+                  offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hLogicalSurface));
     static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hCompSurf) ==
                   offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hCompSurf));
     static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hSyncObject) ==
@@ -167,7 +169,7 @@ namespace sogen::test
                 token.Model = static_cast<decltype(token.Model)>(2);
                 token.CompositionBindingId = binding.value_or(this->binding_id);
                 flip.FenceValue = value;
-                flip.hCompSurf = std::bit_cast<decltype(flip.hCompSurf)>(this->surface.bits);
+                flip.hLogicalSurface = this->surface.bits;
                 flip.hSyncObject = std::bit_cast<decltype(flip.hSyncObject)>(token_sync.bits);
                 syscall.emu.write_memory(address + token_offset, token);
                 return syscalls::handle_NtGdiDdDDIPresent(syscall, present);
