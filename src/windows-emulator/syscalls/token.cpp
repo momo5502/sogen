@@ -1492,14 +1492,8 @@ namespace sogen
 
             if (token_information_class == TokenIntegrityLevel)
             {
-                // S-1-16-8192 (medium) or S-1-16-12288 (high)
-                std::array<uint8_t, 20> integrity_sid = {
-                    0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-                };
-                if (!anonymous && c.win_emu.runs_elevated())
-                {
-                    integrity_sid[9] = 0x30;
-                }
+                std::array<uint8_t, 20> integrity_sid{};
+                std::ranges::copy(token_integrity_sid(c.win_emu, token_handle), integrity_sid.begin());
 
                 constexpr auto required_size = sizeof(integrity_sid) + sizeof(TOKEN_MANDATORY_LABEL64);
                 return_length.write(required_size);
@@ -1959,6 +1953,12 @@ namespace sogen
         {
             return STATUS_NOT_SUPPORTED;
         }
+    }
+
+    const std::array<uint8_t, 12>& token_integrity_sid(const windows_emulator& win_emu, const handle identity)
+    {
+        return identity != ANONYMOUS_IMPERSONATION_TOKEN && win_emu.runs_elevated() ? syscalls::high_integrity_sid
+                                                                                    : syscalls::medium_integrity_sid;
     }
 
     bool token_holds_sid(const windows_emulator& win_emu, const handle token, const std::span<const uint8_t> sid)

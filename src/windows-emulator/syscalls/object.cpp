@@ -4,6 +4,7 @@
 #include "../io_completion_wait.hpp"
 #include "../low_level_hooks.hpp"
 #include "../syscall_utils.hpp"
+#include "../token.hpp"
 #include "../devices/named_pipe.hpp"
 
 namespace sogen
@@ -1489,6 +1490,42 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
+        namespace
+        {
+            struct mandatory_label_acl
+            {
+                ACL acl;
+                ACE_HEADER ace;
+                ACCESS_MASK mask;
+                std::array<uint8_t, 12> sid;
+            };
+
+            static_assert(sizeof(mandatory_label_acl) == 28);
+
+            std::optional<mandatory_label_acl> object_label(const syscall_context& c, const handle h)
+            {
+                constexpr ACCESS_MASK no_write_up = 1;
+                constexpr ACCESS_MASK no_read_up = 2;
+                const bool token = h.value.type == handle_types::token || h == CURRENT_PROCESS_TOKEN || h == CURRENT_THREAD_TOKEN ||
+                                   h == CURRENT_THREAD_EFFECTIVE_TOKEN;
+                if (!token && h != CURRENT_PROCESS && h != CURRENT_THREAD && h.value.type != handle_types::process &&
+                    h.value.type != handle_types::thread && h.value.type != handle_types::managed_thread)
+                {
+                    return std::nullopt;
+                }
+
+                const auto identity = token ? resolve_token(c, h) : CURRENT_PROCESS_TOKEN;
+                return mandatory_label_acl{
+                    .acl = {.AclRevision = ACL_REVISION, .Sbz1 = 0, .AclSize = sizeof(mandatory_label_acl), .AceCount = 1, .Sbz2 = 0},
+                    .ace = {.AceType = SYSTEM_MANDATORY_LABEL_ACE_TYPE,
+                            .AceFlags = 0,
+                            .AceSize = sizeof(mandatory_label_acl) - sizeof(ACL)},
+                    .mask = token ? no_write_up : no_write_up | no_read_up,
+                    .sid = token_integrity_sid(c.win_emu, identity),
+                };
+            }
+        }
+
         NTSTATUS handle_NtQuerySecurityObject(const syscall_context& c, const handle h, const SECURITY_INFORMATION security_information,
                                               const emulator_pointer security_descriptor, const ULONG length,
                                               const emulator_object<ULONG> length_needed)
@@ -1503,9 +1540,6 @@ namespace sogen
             const auto& owner_sid = c.proc.sid;
             const auto& group_sid = c.proc.sid;
 
-            // Windows files carry no mandatory label unless one was set, and then count as medium integrity.
-            const auto include_label = (security_information & LABEL_SECURITY_INFORMATION) && !c.proc.files.get(h);
-
             // DACL structure
             // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays)
             const uint8_t dacl_data[] = {
@@ -1518,10 +1552,7 @@ namespace sogen
                 0x01, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x05, 0x20, 0x00, 0x00, 0x00, 0x20, 0x02, 0x00, 0x00, 0x00, 0x0B, 0x14, 0x00,
                 0x00, 0x00, 0x00, 0x10, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00};
 
-            // SACL structure
-            // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,hicpp-avoid-c-arrays,modernize-avoid-c-arrays)
-            const uint8_t sacl_data[] = {0x02, 0x00, 0x1C, 0x00, 0x01, 0x00, 0x00, 0x00, 0x11, 0x00, 0x14, 0x00, 0x01, 0x00,
-                                         0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x00, 0x10, 0x00, 0x00};
+            const auto label = (security_information & LABEL_SECURITY_INFORMATION) ? object_label(c, h) : std::nullopt;
 
             ULONG total_size = sizeof(SECURITY_DESCRIPTOR_RELATIVE);
 
@@ -1540,9 +1571,9 @@ namespace sogen
                 total_size += sizeof(dacl_data);
             }
 
-            if (include_label)
+            if (label)
             {
-                total_size += sizeof(sacl_data);
+                total_size += sizeof(*label);
             }
 
             length_needed.write(total_size);
@@ -1585,12 +1616,12 @@ namespace sogen
                 current_offset += sizeof(dacl_data);
             }
 
-            if (include_label)
+            if (label)
             {
                 sd.Control |= SE_SACL_PRESENT | SE_SACL_AUTO_INHERITED;
                 sd.Sacl = current_offset;
-                c.emu.write_memory(security_descriptor + current_offset, sacl_data);
-                current_offset += sizeof(sacl_data);
+                c.emu.write_memory(security_descriptor + current_offset, *label);
+                current_offset += sizeof(*label);
             }
 
             assert(current_offset == total_size);

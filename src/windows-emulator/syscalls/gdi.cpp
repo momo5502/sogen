@@ -22,6 +22,117 @@
 namespace sogen
 {
 
+    namespace gdi
+    {
+        const window* resolve_surface_root(const process_context& proc, const window& target, POINT& origin)
+        {
+            origin = {};
+            const auto* win = &target;
+            for (size_t depth = 0; win && depth < proc.windows.size(); ++depth)
+            {
+                if (proc.is_surface_root(*win))
+                {
+                    return win->host_surface_window ? win : nullptr;
+                }
+
+                origin.x += win->client_x();
+                origin.y += win->client_y();
+                win = proc.windows.get(win->parent_handle);
+            }
+            return nullptr;
+        }
+
+        namespace
+        {
+            // Visits the children front to back: the guest's child list runs from the top of the Z order down.
+            template <typename Visitor>
+            void for_each_child_in_z_order(windows_emulator& emu, const window& parent, Visitor&& visit)
+            {
+                uint64_t next = 0;
+                parent.guest.access([&](const USER_WINDOW& guest_parent) { next = guest_parent.spwndChild; });
+                for (size_t guard = 0; next != 0 && guard < emu.process.windows.size(); ++guard)
+                {
+                    USER_WINDOW guest_child{};
+                    emu.memory.read_memory(next, &guest_child, sizeof(guest_child));
+                    next = guest_child.spwndNext;
+                    const auto* child = emu.process.windows.get(guest_child.hWnd);
+                    if (child && !visit(*child))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            RECT window_rect_in_parent(const window& win, const POINT parent_client_origin)
+            {
+                return {.left = parent_client_origin.x + win.x,
+                        .top = parent_client_origin.y + win.y,
+                        .right = parent_client_origin.x + win.x + win.width,
+                        .bottom = parent_client_origin.y + win.y + win.height};
+            }
+
+            void subtract_siblings_in_front(windows_emulator& emu, clip_region& visible, const window& win, const window& parent,
+                                            const POINT parent_client_origin)
+            {
+                for_each_child_in_z_order(emu, parent, [&](const window& sibling) {
+                    if (&sibling == &win)
+                    {
+                        return false;
+                    }
+                    if ((sibling.style & WS_VISIBLE) != 0)
+                    {
+                        visible.subtract(window_rect_in_parent(sibling, parent_client_origin));
+                    }
+                    return true;
+                });
+            }
+        }
+
+        clip_region window_clip(windows_emulator& emu, const window& target, POINT origin, const window_clip_mode mode)
+        {
+            const auto& proc = emu.process;
+            auto visible = clip_region{RECT{
+                .left = origin.x, .top = origin.y, .right = origin.x + target.client_width(), .bottom = origin.y + target.client_height()}};
+            if ((target.style & WS_CLIPCHILDREN) != 0)
+            {
+                for_each_child_in_z_order(emu, target, [&](const window& child) {
+                    if ((child.style & WS_VISIBLE) != 0)
+                    {
+                        visible.subtract(window_rect_in_parent(child, origin));
+                    }
+                    return true;
+                });
+            }
+
+            const auto* win = &target;
+            while (!visible.rects().empty())
+            {
+                if (mode == window_clip_mode::child_present && (win->style & WS_VISIBLE) == 0)
+                {
+                    return {};
+                }
+                if (proc.is_surface_root(*win))
+                {
+                    break;
+                }
+
+                const auto* parent = proc.windows.get(win->parent_handle);
+                origin.x -= win->client_x();
+                origin.y -= win->client_y();
+                visible.intersect({.left = origin.x,
+                                   .top = origin.y,
+                                   .right = origin.x + parent->client_width(),
+                                   .bottom = origin.y + parent->client_height()});
+                if (mode == window_clip_mode::child_present || (win->style & WS_CLIPSIBLINGS) != 0)
+                {
+                    subtract_siblings_in_front(emu, visible, *win, *parent, origin);
+                }
+                win = parent;
+            }
+            return visible;
+        }
+    }
+
     namespace syscalls
     {
 
@@ -1160,6 +1271,45 @@ namespace sogen
 
             uint32_t window_surface_fill_color(const syscall_context& c, const window& win);
 
+            void resize_window_surface(const syscall_context& c, const window& root, gdi_bitmap_surface& surface)
+            {
+                const auto width = static_cast<uint32_t>(root.client_width());
+                const auto height = static_cast<uint32_t>(root.client_height());
+                const auto count = static_cast<size_t>(width) * height;
+                if (surface.width == width && surface.height == height && surface.pixels.size() == count)
+                {
+                    return;
+                }
+
+                const auto fill = window_surface_fill_color(c, root);
+                if (surface.width == width || surface.pixels.empty())
+                {
+                    surface.pixels.resize(count, fill);
+                }
+                else
+                {
+                    std::vector<uint32_t> pixels;
+                    pixels.reserve(count);
+                    const auto columns = std::min(width, surface.width);
+                    const auto rows = std::min(height, surface.height);
+                    for (uint32_t y = 0; y < rows; ++y)
+                    {
+                        const auto offset = static_cast<size_t>(y) * surface.width;
+                        if (offset + columns > surface.pixels.size())
+                        {
+                            break;
+                        }
+                        const auto* row = surface.pixels.data() + offset;
+                        pixels.insert(pixels.end(), row, row + columns);
+                        pixels.insert(pixels.end(), width - columns, fill);
+                    }
+                    pixels.resize(count, fill);
+                    surface.pixels = std::move(pixels);
+                }
+                surface.width = width;
+                surface.height = height;
+            }
+
             // Resolves the bitmap surface a DC draws into, plus the offset from DC-local coordinates to surface
             // coordinates, and the host window handle the surface should be presented to. For a window DC this is
             // the top-level host window's persistent surface; child controls draw into it at their client offset.
@@ -1201,127 +1351,22 @@ namespace sogen
                     return nullptr;
                 }
 
-                // Walk up to the owning top-level window, accumulating each child's client-area offset.
-                int32_t off_x = 0;
-                int32_t off_y = 0;
-                while (win && !c.proc.is_surface_root(*win))
-                {
-                    off_x += win->client_x();
-                    off_y += win->client_y();
-                    win = win->parent_handle != 0 ? c.proc.windows.get(win->parent_handle) : nullptr;
-                }
-
-                if (!win || !win->host_surface_window || win->client_width() <= 0 || win->client_height() <= 0)
+                POINT origin{};
+                win = gdi::resolve_surface_root(c.proc, *win, origin);
+                if (!win || win->client_width() <= 0 || win->client_height() <= 0)
                 {
                     return nullptr;
                 }
 
                 const auto top_handle = static_cast<uint32_t>(win->handle);
-                const auto width = static_cast<uint32_t>(win->client_width());
-                const auto height = static_cast<uint32_t>(win->client_height());
-
                 auto& surface = c.proc.gdi_window_surfaces[top_handle];
-                if (surface.width != width || surface.height != height || surface.pixels.size() != static_cast<size_t>(width) * height)
-                {
-                    surface.width = width;
-                    surface.height = height;
-                    surface.pixels.assign(static_cast<size_t>(width) * height, window_surface_fill_color(c, *win));
-                }
+                resize_window_surface(c, *win, surface);
 
-                origin_x = off_x;
-                origin_y = off_y;
+                origin_x = origin.x;
+                origin_y = origin.y;
                 present_handle = top_handle;
                 sync_surface_from_guest_dib(c, surface);
                 return &surface;
-            }
-
-            // Visits the children front to back: the guest's child list runs from the top of the Z order down.
-            template <typename Visitor>
-            void for_each_child_in_z_order(const syscall_context& c, const window& parent, Visitor&& visit)
-            {
-                uint64_t next = 0;
-                parent.guest.access([&](const USER_WINDOW& guest_parent) { next = guest_parent.spwndChild; });
-                for (size_t guard = 0; next != 0 && guard < c.proc.windows.size(); ++guard)
-                {
-                    USER_WINDOW guest_child{};
-                    c.emu.read_memory(next, &guest_child, sizeof(guest_child));
-                    next = guest_child.spwndNext;
-                    const auto* child = c.proc.windows.get(guest_child.hWnd);
-                    if (child && !visit(*child))
-                    {
-                        return;
-                    }
-                }
-            }
-
-            RECT window_rect_in_parent(const window& win, const POINT parent_client_origin)
-            {
-                return {.left = parent_client_origin.x + win.x,
-                        .top = parent_client_origin.y + win.y,
-                        .right = parent_client_origin.x + win.x + win.width,
-                        .bottom = parent_client_origin.y + win.y + win.height};
-            }
-
-            void subtract_siblings_in_front(const syscall_context& c, gdi::clip_region& visible, const window& win, const window& parent,
-                                            const POINT parent_client_origin)
-            {
-                for_each_child_in_z_order(c, parent, [&](const window& sibling) {
-                    if (&sibling == &win)
-                    {
-                        return false;
-                    }
-                    if ((sibling.style & WS_VISIBLE) != 0)
-                    {
-                        visible.subtract(window_rect_in_parent(sibling, parent_client_origin));
-                    }
-                    return true;
-                });
-            }
-
-            // A window DC paints only inside the window's client area and those of its ancestors. WS_CLIPCHILDREN
-            // keeps it off the window's children, and WS_CLIPSIBLINGS keeps a window off the siblings in front of it.
-            gdi::clip_region window_dc_clip(const syscall_context& c, const window& target, const gdi_bitmap_surface& surface,
-                                            const POINT target_client_origin)
-            {
-                auto visible = gdi::clip_region::whole(surface.width, surface.height);
-
-                if ((target.style & WS_CLIPCHILDREN) != 0)
-                {
-                    for_each_child_in_z_order(c, target, [&](const window& child) {
-                        if ((child.style & WS_VISIBLE) != 0)
-                        {
-                            visible.subtract(window_rect_in_parent(child, target_client_origin));
-                        }
-                        return true;
-                    });
-                }
-
-                const auto* win = &target;
-                auto origin = target_client_origin;
-                while (win)
-                {
-                    visible.intersect({.left = origin.x,
-                                       .top = origin.y,
-                                       .right = origin.x + win->client_width(),
-                                       .bottom = origin.y + win->client_height()});
-
-                    const auto* parent = c.proc.is_surface_root(*win) ? nullptr : c.proc.windows.get(win->parent_handle);
-                    if (!parent)
-                    {
-                        break;
-                    }
-
-                    const POINT parent_origin{.x = origin.x - win->client_x(), .y = origin.y - win->client_y()};
-                    if ((win->style & WS_CLIPSIBLINGS) != 0)
-                    {
-                        subtract_siblings_in_front(c, visible, *win, *parent, parent_origin);
-                    }
-
-                    win = parent;
-                    origin = parent_origin;
-                }
-
-                return visible;
             }
 
             // Like resolve_dc_surface, plus the part of the surface the DC may change; only for the surface a call draws into.
@@ -1336,7 +1381,7 @@ namespace sogen
 
                 const auto& dc_state = c.proc.gdi_dc_states.at(static_cast<uint32_t>(dc));
                 const auto* target = dc_state.selected_bitmap == 0 ? c.proc.windows.get(dc_state.target_window) : nullptr;
-                visible = target ? window_dc_clip(c, *target, *surface, POINT{.x = origin_x, .y = origin_y})
+                visible = target ? gdi::window_clip(c.win_emu, *target, POINT{.x = origin_x, .y = origin_y}, gdi::window_clip_mode::dc)
                                  : gdi::clip_region::whole(surface->width, surface->height);
                 return surface;
             }
@@ -1868,13 +1913,9 @@ namespace sogen
                 const int sy = y0 < y1 ? 1 : -1;
                 int err = dx + dy;
 
-                for (;;)
+                while (x0 != x1 || y0 != y1)
                 {
                     set_clipped_pixel(surface, visible, x0, y0, color);
-                    if (x0 == x1 && y0 == y1)
-                    {
-                        break;
-                    }
 
                     const int e2 = err * 2;
                     if (e2 >= dy)
@@ -9822,6 +9863,13 @@ namespace sogen
         {
             return TRUE;
         }
+    }
+
+    void gdi::resize_window_surface(windows_emulator& emu, const window& root, gdi_bitmap_surface& surface)
+    {
+        auto& vcpu = emu.vcpu(0);
+        const syscall_context context{.win_emu = emu, .emu = vcpu.cpu, .vcpu = vcpu, .proc = emu.process};
+        syscalls::resize_window_surface(context, root, surface);
     }
 
 } // namespace sogen

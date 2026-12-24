@@ -837,6 +837,33 @@ namespace sogen
                 return query_exact_size<ULONG>(c, process_information, process_information_length, return_length,
                                                [&](ULONG& session_id) { session_id = c.proc.peb64.read().SessionId; });
 
+            case ProcessProtectionInformation: {
+                if (return_length)
+                {
+                    if (const auto status = probe_output_buffer(c, return_length.value(), sizeof(uint32_t)); status != STATUS_SUCCESS)
+                    {
+                        return status;
+                    }
+                }
+
+                constexpr uint8_t unprotected = 0;
+                if (process_information_length < sizeof(unprotected))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                if (const auto status = probe_output_buffer(c, process_information, sizeof(unprotected)); status != STATUS_SUCCESS)
+                {
+                    return status;
+                }
+
+                c.emu.write_memory(process_information, unprotected);
+                if (return_length)
+                {
+                    return_length.write(sizeof(unprotected));
+                }
+                return STATUS_SUCCESS;
+            }
+
             case ProcessBreakOnTermination:
                 return query_exact_size<ULONG>(c, process_information, process_information_length, return_length, [](ULONG&) {});
 

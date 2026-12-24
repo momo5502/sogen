@@ -59,6 +59,9 @@ namespace sogen
         constexpr uint32_t k_hook_uniqueness_last = 0x7FFE;
         constexpr size_t k_max_hook_text_length = 0x8000;
         constexpr int k_hcbt_createwnd = 3;
+        constexpr int gclp_hicon = -14;
+        constexpr int gclp_hcursor = -12;
+        constexpr int gclp_hiconsm = -34;
 
         constexpr size_t k_client_pfn_button_wndproc_index = 7;
         constexpr size_t k_client_pfn_dialog_wndproc_index = 10;
@@ -217,8 +220,7 @@ namespace sogen
             return name;
         }
 
-        // user32 answers GetClassLongPtr from the class object, never through a syscall, so it has to carry the
-        // registered values.
+        // user32 reads most GetClassLongPtr values directly from the guest class object.
         void publish_class_to_guest(memory_manager& memory, const process_context::class_entry& entry)
         {
             emulator_object<USER_CLASS>{memory, entry.guest_obj_addr}.access([&](USER_CLASS& cls) {
@@ -4800,6 +4802,35 @@ namespace sogen
             return entry->atom;
         }
 
+        emulator_pointer handle_NtUserGetClassIcoCur(const syscall_context& c, const handle hWnd, const int index)
+        {
+            const auto* win = c.proc.windows.get(hWnd);
+            if (!win)
+            {
+                set_guest_last_error(c, 1400); // ERROR_INVALID_WINDOW_HANDLE
+                return 0;
+            }
+
+            const auto entry = c.proc.classes.find(win->class_key);
+            if (entry == c.proc.classes.end())
+            {
+                return 0;
+            }
+
+            const auto& cls = entry->second.wnd_class;
+            switch (index)
+            {
+            case gclp_hicon:
+                return cls.hIcon;
+            case gclp_hcursor:
+                return cls.hCursor;
+            case gclp_hiconsm:
+                return cls.hIconSm;
+            default:
+                return 0;
+            }
+        }
+
         int handle_NtUserGetClassName(const syscall_context& c, const hwnd win_hwnd, const BOOL /*real*/,
                                       const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name)
         {
@@ -8135,10 +8166,7 @@ namespace sogen
             constexpr int gcl_style = -26;
             constexpr int gclp_wndproc = -24;
             constexpr int gclp_hmodule = -16;
-            constexpr int gclp_hicon = -14;
-            constexpr int gclp_hcursor = -12;
             constexpr int gclp_hbrbackground = -10;
-            constexpr int gclp_hiconsm = -34;
 
             switch (nIndex)
             {
@@ -8212,6 +8240,51 @@ namespace sogen
             dispatch_window_message(c, callback, std::move(state), *win, WM_STYLECHANGING,
                                     static_cast<uint64_t>(static_cast<int64_t>(nIndex)), address);
             return 0;
+        }
+
+        uint16_t handle_NtUserSetWindowWord(const syscall_context& c, const handle window_handle, const int index, const uint16_t value)
+        {
+            constexpr DWORD error_invalid_window_handle = 1400;
+            constexpr DWORD error_invalid_index = 1413;
+            auto* win = c.proc.windows.get(window_handle);
+            if (!win)
+            {
+                set_guest_last_error(c, error_invalid_window_handle);
+                return 0;
+            }
+
+            if (index == GWL_STYLE)
+            {
+                const auto previous = static_cast<uint16_t>(win->style);
+                win->style = (win->style & 0xFFFF0000u) | value;
+                win->guest.access([&](USER_WINDOW& guest) { guest.dwStyle = win->style; });
+                return previous;
+            }
+
+            if (index == GWLP_USERDATA)
+            {
+                uint16_t previous{};
+                win->guest.access([&](USER_WINDOW& guest) {
+                    previous = static_cast<uint16_t>(guest.userData);
+                    const auto updated = static_cast<int32_t>((guest.userData & 0xFFFF0000u) | value);
+                    guest.userData = static_cast<uint64_t>(updated);
+                });
+                return previous;
+            }
+
+            const auto guest = win->guest.read();
+            const auto offset = static_cast<uint32_t>(index);
+            if (index < 0 || offset < guest.wndExtraOffset || (offset - guest.wndExtraOffset) + sizeof(value) > guest.cbWndExtra ||
+                !guest.pExtraBytes)
+            {
+                set_guest_last_error(c, error_invalid_index);
+                return 0;
+            }
+
+            const auto address = guest.pExtraBytes + (offset - guest.wndExtraOffset);
+            const auto previous = c.win_emu.memory.read_memory<uint16_t>(address);
+            c.win_emu.memory.write_memory(address, value);
+            return previous;
         }
 
         emulator_pointer handle_NtUserSetWindowLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong,
@@ -10272,9 +10345,15 @@ namespace sogen
             return 500;
         }
 
-        uint32_t handle_NtUserGetCaretBlinkTime()
+        uint32_t handle_NtUserGetCaretBlinkTime(const syscall_context& c)
         {
-            return 530;
+            return c.proc.accessibility.caret_blink_time;
+        }
+
+        BOOL handle_NtUserSetCaretBlinkTime(const syscall_context& c, const uint32_t milliseconds)
+        {
+            c.proc.accessibility.caret_blink_time = milliseconds;
+            return TRUE;
         }
 
         BOOL handle_NtUserFlashWindowEx()

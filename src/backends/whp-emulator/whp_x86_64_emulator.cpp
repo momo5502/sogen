@@ -3987,6 +3987,16 @@ namespace sogen::whp
                 {
                     std::shared_lock lock(this->partition_mutex_);
                     resolved_address = this->translate_guest_physical_address(memory_access.Gpa).value_or(memory_access.Gpa);
+
+                    if (access_type == WHvMemoryAccessExecute)
+                    {
+                        // AMD processors report the page of an instruction fetch without the offset in it.
+                        const auto instruction = vcpu.read_instruction_pointer();
+                        if (align_down_to_page(instruction) == align_down_to_page(resolved_address))
+                        {
+                            resolved_address = instruction;
+                        }
+                    }
                 }
 
                 if (access_type == WHvMemoryAccessExecute && this->handle_execution_hook(vcpu, resolved_address))

@@ -139,6 +139,18 @@ namespace sogen::test
         EXPECT_EQ(this->free(base, 0x30000, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS), STATUS_SUCCESS);
     }
 
+    TEST_F(PlaceholderMemoryTest, APlaceholderSplitAtAPageIsReplacedAtThatPage)
+    {
+        uint64_t base{};
+        ASSERT_EQ(this->allocate(base, 0x10000, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER), STATUS_SUCCESS);
+        ASSERT_EQ(this->free(base, 0x3000, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER), STATUS_SUCCESS);
+
+        const auto split = base + 0x3000;
+        auto replacement = split;
+        EXPECT_EQ(this->allocate(replacement, 0xD000, MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE), STATUS_SUCCESS);
+        EXPECT_EQ(replacement, split);
+    }
+
     TEST_F(PlaceholderMemoryTest, PlaceholderCannotBeCommittedWithoutReplacement)
     {
         uint64_t base{};

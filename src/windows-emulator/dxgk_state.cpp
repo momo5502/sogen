@@ -1,7 +1,9 @@
 #include "std_include.hpp"
 #include "dxgk_state.hpp"
+#include "gdi_clip.hpp"
 #include "windows_emulator.hpp"
 
+#include <cstring>
 #include <limits>
 #include <utils/finally.hpp>
 
@@ -35,8 +37,8 @@ namespace sogen
                 (present.flags & d3dkmt_present_redirected_flip) != 0 || (present.flags & (blt | redirected_blt)) == (blt | redirected_blt);
             constexpr uint32_t supported_flags =
                 blt | src_rect_valid | present_count_valid | d3dkmt_present_redirected_flip | redirected_blt;
-            if (!allocation || allocation->surface.pitch == 0 || !win || !win->host_surface_window || !proc.is_surface_root(*win) ||
-                present.destination_handle != 0 || !redirected_present || (present.flags & ~supported_flags) != 0)
+            if (!allocation || allocation->surface.pitch == 0 || !win || !win->host_surface_window || present.destination_handle != 0 ||
+                !redirected_present || (present.flags & ~supported_flags) != 0)
             {
                 return STATUS_SUCCESS;
             }
@@ -1153,6 +1155,28 @@ namespace sogen
         frame.width = static_cast<uint32_t>(source->right - source->left);
         frame.height = static_cast<uint32_t>(source->bottom - source->top);
 
+        POINT origin{};
+        const auto* root = gdi::resolve_surface_root(proc, *win, origin);
+        if (!root)
+        {
+            return STATUS_INVALID_HANDLE;
+        }
+
+        gdi::clip_region visible;
+        if (root != win)
+        {
+            visible = gdi::window_clip(win_emu, *win, origin, gdi::window_clip_mode::child_present);
+            visible.intersect(
+                {.left = origin.x,
+                 .top = origin.y,
+                 .right = static_cast<LONG>(std::min<int64_t>(root->client_width(), static_cast<int64_t>(origin.x) + frame.width)),
+                 .bottom = static_cast<LONG>(std::min<int64_t>(root->client_height(), static_cast<int64_t>(origin.y) + frame.height))});
+            if (visible.rects().empty())
+            {
+                return STATUS_SUCCESS;
+            }
+        }
+
         const auto row_bytes = static_cast<size_t>(frame.width) * sizeof(uint32_t);
         if (row_bytes > static_cast<size_t>(std::numeric_limits<int>::max()))
         {
@@ -1171,8 +1195,26 @@ namespace sogen
             }
         }
 
-        auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(win->handle)];
-        surface = std::move(frame);
+        auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(root->handle)];
+        if (root == win)
+        {
+            surface = std::move(frame);
+        }
+        else
+        {
+            gdi::resize_window_surface(win_emu, *root, surface);
+
+            for (const auto& rect : visible.rects())
+            {
+                const auto copy_bytes = static_cast<size_t>(rect.right - rect.left) * sizeof(uint32_t);
+                for (auto y = rect.top; y < rect.bottom; ++y)
+                {
+                    const auto src = static_cast<size_t>(y - origin.y) * frame.width + static_cast<size_t>(rect.left - origin.x);
+                    const auto dst = static_cast<size_t>(y) * surface.width + static_cast<size_t>(rect.left);
+                    std::memcpy(surface.pixels.data() + dst, frame.pixels.data() + src, copy_bytes);
+                }
+            }
+        }
 
         std::function<void()> completion;
         if (present.present_limit_semaphore || present.flip_fence.handle != 0)
@@ -1183,11 +1225,11 @@ namespace sogen
             present.flip_fence = {};
         }
 
-        win_emu.ui().present_surface(win->handle, ui_present_request{
-                                                      .surface = make_window_surface_desc(surface, win),
-                                                      .vsync = present.request.vsync,
-                                                      .completion = std::move(completion),
-                                                  });
+        win_emu.ui().present_surface(root->handle, ui_present_request{
+                                                       .surface = make_window_surface_desc(surface, root),
+                                                       .vsync = present.request.vsync,
+                                                       .completion = std::move(completion),
+                                                   });
 
         return STATUS_SUCCESS;
     }
