@@ -473,6 +473,8 @@ namespace sogen
         NTSTATUS handle_NtYieldExecution(const syscall_context& c);
         NTSTATUS handle_NtSetThreadExecutionState(const syscall_context& c, ULONG new_flags, emulator_object<ULONG> previous_flags);
         NTSTATUS handle_NtSuspendThread(const syscall_context& c, handle thread_handle, emulator_object<ULONG> previous_suspend_count);
+        NTSTATUS handle_NtSuspendProcess(const syscall_context& c, handle process_handle);
+        NTSTATUS handle_NtResumeProcess(const syscall_context& c, handle process_handle);
         NTSTATUS handle_NtCreateThreadStateChange(const syscall_context& c, emulator_object<handle> state_change_handle,
                                                   ACCESS_MASK desired_access, uint64_t object_attributes, handle thread_handle,
                                                   uint64_t reserved);
@@ -2260,6 +2262,8 @@ namespace sogen
         add_handler(NtQueryDefaultLocale);
         add_handler(NtSetTimerResolution);
         add_handler(NtSuspendThread);
+        add_handler(NtSuspendProcess);
+        add_handler(NtResumeProcess);
         add_handler(NtCreateThreadStateChange);
         add_handler(NtChangeThreadState);
         add_handler(NtResumeThread);
