@@ -1467,13 +1467,15 @@ namespace sogen
 
                 RECT translate(const RECT& rect) const
                 {
-                    return {clamp_to_long(rect.left + x), clamp_to_long(rect.top + y), clamp_to_long(rect.right + x),
-                            clamp_to_long(rect.bottom + y)};
+                    return {.left = clamp_to_long(rect.left + x),
+                            .top = clamp_to_long(rect.top + y),
+                            .right = clamp_to_long(rect.right + x),
+                            .bottom = clamp_to_long(rect.bottom + y)};
                 }
 
                 drawing_offset shifted(const POINTL& point) const
                 {
-                    return {x + point.x, y + point.y};
+                    return {.x = x + point.x, .y = y + point.y};
                 }
             };
 
@@ -1482,7 +1484,7 @@ namespace sogen
                 std::array<int32_t, 3> origin{};
                 if (dc_attr != 0 && c.emu.try_read_memory(dc_attr + k_gdi_dc_attr_window_org_x_offset, &origin, sizeof(origin)))
                 {
-                    return {-static_cast<int64_t>(origin[0]), -static_cast<int64_t>(origin[2])};
+                    return {.x = -static_cast<int64_t>(origin[0]), .y = -static_cast<int64_t>(origin[2])};
                 }
                 return {};
             }
@@ -1505,7 +1507,7 @@ namespace sogen
 
             drawing_offset device_position(const syscall_context& c, const hdc dc, const LONG x, const LONG y)
             {
-                return drawing_origin(c, drawing_dc_attr(c, dc)).shifted({x, y});
+                return drawing_origin(c, drawing_dc_attr(c, dc)).shifted({.x = x, .y = y});
             }
 
             std::optional<RECT> poly_pat_blt_device_rect(const std::array<int32_t, 4>& entry, const int64_t origin_x,
@@ -2427,7 +2429,7 @@ namespace sogen
                     {
                         const auto* text_out = reinterpret_cast<const gdi_batch_text_out*>(header);
                         const auto offset_on_dc = base.shifted(text_out->viewport_org);
-                        const auto shift = offset_on_dc.shifted({origin_x, origin_y});
+                        const auto shift = offset_on_dc.shifted({.x = origin_x, .y = origin_y});
                         const auto clip_rect = shift.translate(text_out->rect);
                         const auto has_rect = (text_out->options & k_gdibs_no_rect) == 0;
                         if ((text_out->options & ETO_OPAQUE) != 0 && has_rect)
@@ -7060,7 +7062,7 @@ namespace sogen
             uint64_t dc_attr = 0;
             const auto has_dc_attr = get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr);
             const auto offset_on_dc = drawing_origin(c, dc_attr);
-            const auto shift = offset_on_dc.shifted({origin_x, origin_y});
+            const auto shift = offset_on_dc.shifted({.x = origin_x, .y = origin_y});
 
             RECT clip_rect{};
             const auto has_rect = rect != 0 && (options & k_gdibs_no_rect) == 0;
