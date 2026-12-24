@@ -4630,7 +4630,7 @@ namespace sogen
             {
                 return 0;
             }
-            const auto& surface = it->second;
+            auto& surface = it->second;
 
             // With a buffer, the caller's header describes the requested format, and a negative height asks for top-down rows.
             int32_t requested_height = 0;
@@ -4678,6 +4678,12 @@ namespace sogen
                     break;
                 }
                 const uint32_t src_y = top_down ? dib_row : surface.height - 1 - dib_row;
+                if (!transfer_dib(c, surface,
+                                  RECT{0, static_cast<LONG>(src_y), static_cast<LONG>(surface.width), static_cast<LONG>(src_y + 1)},
+                                  dib_transfer::load))
+                {
+                    return static_cast<int>(copied);
+                }
                 const std::span source{surface.pixels.data() + (static_cast<size_t>(src_y) * surface.width), surface.width};
                 if (bit_count == 32)
                 {
