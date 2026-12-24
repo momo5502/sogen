@@ -7,10 +7,12 @@ namespace sogen::syscalls
                                              emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_version,
                                              emulator_object<CLSMENUNAME<EmulatorTraits<Emu64>>> class_menu_name, DWORD function_id,
                                              DWORD flags, emulator_pointer wow);
+    emulator_pointer handle_NtUserGetClassIcoCur(const syscall_context& c, handle hWnd, int index);
     uint16_t handle_NtUserGetClassInfoEx(const syscall_context& c, hinstance instance,
                                          emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                          emulator_object<EMU_WNDCLASSEX> wnd_class_ex, emulator_pointer menu_name, BOOL ansi);
     emulator_pointer handle_NtUserSetClassLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong, BOOL Ansi);
+    uint16_t handle_NtUserSetWindowWord(const syscall_context& c, handle window, int index, uint16_t value);
 }
 
 namespace sogen::test
@@ -31,8 +33,8 @@ namespace sogen::test
             .cbClsExtra = 8,
             .cbWndExtra = 16,
             .hInstance = 0x140000000,
-            .hIcon = 0,
-            .hCursor = 0,
+            .hIcon = 0x1235,
+            .hCursor = 0x1236,
             .hbrBackground = 6,
             .lpszMenuName = 0,
             .lpszClassName = 0,
@@ -107,6 +109,48 @@ namespace sogen::test
         };
     }
 
+    TEST_F(WindowClassTest, WindowWordWritesOnlyTheRequestedExtraBytes)
+    {
+        const auto hwnd_handle = this->create_window();
+        auto* win = this->emu.process.windows.get(hwnd_handle);
+        ASSERT_NE(nullptr, win);
+        win->guest.access([&](USER_WINDOW& guest) {
+            guest.cbWndExtra = 5;
+            guest.wndExtraOffset = 2;
+            guest.pExtraBytes = this->storage;
+        });
+        this->emu.memory.write_memory(this->storage, uint64_t{0x8877665544332211});
+
+        EXPECT_EQ(0x5544u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, 5, 0xBEEF));
+        EXPECT_EQ(0u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, 6, 0xAAAA));
+        EXPECT_EQ(1413u, this->last_error());
+        EXPECT_EQ(0u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, 1, 0xAAAA));
+        EXPECT_EQ(1413u, this->last_error());
+        EXPECT_EQ(0x887766BEEF332211ull, this->emu.memory.read_memory<uint64_t>(this->storage));
+        EXPECT_EQ(0u, syscalls::handle_NtUserSetWindowWord(this->context, {}, 0, 1));
+        EXPECT_EQ(1400u, this->last_error());
+    }
+
+    TEST_F(WindowClassTest, WindowWordUpdatesTheLowWordOfStyleAndSignedUserData)
+    {
+        const auto hwnd_handle = this->create_window();
+        auto* win = this->emu.process.windows.get(hwnd_handle);
+        ASSERT_NE(nullptr, win);
+        win->style = WS_CHILD | 0x1234;
+        win->guest.access([&](USER_WINDOW& guest) {
+            guest.dwStyle = win->style;
+            guest.userData = 0x1234567887654321ull;
+        });
+
+        EXPECT_EQ(0x4321u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, GWLP_USERDATA, 0xA0B1));
+        EXPECT_EQ(0xFFFFFFFF8765A0B1ull, win->guest.read().userData);
+        EXPECT_EQ(0x1234u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, GWL_STYLE, 0xABCD));
+        EXPECT_EQ(WS_CHILD | 0xABCD, win->style);
+        EXPECT_EQ(win->style, win->guest.read().dwStyle);
+        EXPECT_EQ(0u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, GWLP_ID, 1));
+        EXPECT_EQ(1413u, this->last_error());
+    }
+
     TEST_F(WindowClassTest, ClassObjectCarriesTheRegisteredValues)
     {
         const auto atom = this->register_class(this->menu_name_buffer);
@@ -153,6 +197,24 @@ namespace sogen::test
     {
         this->register_class(this->empty_menu_name_buffer);
         EXPECT_EQ(0u, this->class_object().lpszMenuName);
+    }
+
+    TEST_F(WindowClassTest, ClassIconsAndCursorFollowChangesAcrossWindows)
+    {
+        constexpr int icon = -14;
+        constexpr int cursor = -12;
+        constexpr int small_icon = -34;
+        ASSERT_NE(0u, this->register_class(0));
+        const auto first = this->create_window();
+        const auto second = this->create_window();
+        EXPECT_EQ(test_class.hIcon, syscalls::handle_NtUserGetClassIcoCur(this->context, first, icon));
+        EXPECT_EQ(test_class.hCursor, syscalls::handle_NtUserGetClassIcoCur(this->context, first, cursor));
+        EXPECT_EQ(test_class.hIconSm, syscalls::handle_NtUserGetClassIcoCur(this->context, first, small_icon));
+        EXPECT_EQ(test_class.hIcon, syscalls::handle_NtUserSetClassLongPtr(this->context, first, icon, 0x5678, FALSE));
+        EXPECT_EQ(0x5678u, syscalls::handle_NtUserGetClassIcoCur(this->context, second, icon));
+        EXPECT_EQ(test_class.hCursor, syscalls::handle_NtUserGetClassIcoCur(this->context, second, cursor));
+        EXPECT_EQ(0u, syscalls::handle_NtUserGetClassIcoCur(this->context, {}, icon));
+        EXPECT_EQ(1400u, this->last_error());
     }
 
     TEST_F(WindowClassTest, SetClassLongPtrUpdatesTheClassObject)

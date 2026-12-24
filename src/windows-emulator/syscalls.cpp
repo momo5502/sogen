@@ -689,6 +689,7 @@ namespace sogen
                                                  DWORD flags, emulator_pointer wow);
         BOOL handle_NtUserUnregisterClass(const syscall_context& c, emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                           emulator_pointer instance, emulator_object<CLSMENUNAME<EmulatorTraits<Emu64>>> class_menu_name);
+        emulator_pointer handle_NtUserGetClassIcoCur(const syscall_context& c, handle hWnd, int index);
         uint16_t handle_NtUserGetClassInfoEx(const syscall_context& c, hinstance /*instance*/,
                                              emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                              emulator_object<EMU_WNDCLASSEX> wnd_class_ex, emulator_pointer menu_name, BOOL /*ansi*/);
@@ -801,6 +802,7 @@ namespace sogen
                                                            BOOL Ansi);
         emulator_pointer handle_NtUserSetClassLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong,
                                                       BOOL Ansi);
+        uint16_t handle_NtUserSetWindowWord(const syscall_context& c, handle window, int index, uint16_t value);
         uint32_t handle_NtUserSetWindowLong(const syscall_context& c, handle hWnd, int nIndex, uint32_t dwNewLong, BOOL Ansi);
         uint32_t completion_NtUserSetWindowLong(const syscall_context& c, handle hWnd, int nIndex, uint32_t dwNewLong, BOOL Ansi);
         uint64_t handle_NtUserGetAncestor(const syscall_context& c, hwnd child_hwnd, UINT flags);
@@ -881,7 +883,8 @@ namespace sogen
         hwnd handle_NtUserChildWindowFromPointEx(const syscall_context& c, hwnd parent, uint64_t point, uint32_t flags);
         BOOL handle_NtUserGetKeyboardState(const syscall_context& c, emulator_pointer key_state);
         uint32_t handle_NtUserGetDoubleClickTime();
-        uint32_t handle_NtUserGetCaretBlinkTime();
+        uint32_t handle_NtUserGetCaretBlinkTime(const syscall_context& c);
+        BOOL handle_NtUserSetCaretBlinkTime(const syscall_context& c, uint32_t milliseconds);
         BOOL handle_NtUserFlashWindowEx();
         BOOL handle_NtUserModifyWindowTouchCapability();
         BOOL handle_NtUserEnableMouseInPointer(const syscall_context&, BOOL enable);
@@ -2396,6 +2399,7 @@ namespace sogen
         add_handler(NtUserZapActiveAndFocus);
         add_handler(NtUserSetWindowLongPtr);
         add_handler(NtUserSetClassLongPtr);
+        add_handler(NtUserSetWindowWord);
         add_handler(NtUserSetWindowLong);
         add_handler(NtUserGetAncestor);
         add_handler(NtUserIsTopLevelWindow);
@@ -2414,6 +2418,7 @@ namespace sogen
         add_handler(NtUserGetSystemMenu);
         add_handler(NtCallbackReturn);
         add_handler(NtUserPostQuitMessage);
+        add_handler(NtUserGetClassIcoCur);
         add_handler(NtUserGetClassInfoEx);
         add_handler(NtUserGetClassName);
         add_handler(NtUserGetDisplayConfigBufferSizes);
@@ -2554,6 +2559,7 @@ namespace sogen
         add_handler(NtUserSwapMouseButton);
         add_handler(NtUserGetDoubleClickTime);
         add_handler(NtUserGetCaretBlinkTime);
+        add_handler(NtUserSetCaretBlinkTime);
         add_handler(NtUserFlashWindowEx);
         add_handler(NtGdiSetIcmMode);
         add_handler(NtUserGetKeyboardState);
