@@ -7,6 +7,7 @@ namespace sogen::syscalls
                                              emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_version,
                                              emulator_object<CLSMENUNAME<EmulatorTraits<Emu64>>> class_menu_name, DWORD function_id,
                                              DWORD flags, emulator_pointer wow);
+    emulator_pointer handle_NtUserGetClassIcoCur(const syscall_context& c, handle hWnd, int index);
     uint16_t handle_NtUserGetClassInfoEx(const syscall_context& c, hinstance instance,
                                          emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                          emulator_object<EMU_WNDCLASSEX> wnd_class_ex, emulator_pointer menu_name, BOOL ansi);
@@ -31,8 +32,8 @@ namespace sogen::test
             .cbClsExtra = 8,
             .cbWndExtra = 16,
             .hInstance = 0x140000000,
-            .hIcon = 0,
-            .hCursor = 0,
+            .hIcon = 0x1235,
+            .hCursor = 0x1236,
             .hbrBackground = 6,
             .lpszMenuName = 0,
             .lpszClassName = 0,
@@ -153,6 +154,24 @@ namespace sogen::test
     {
         this->register_class(this->empty_menu_name_buffer);
         EXPECT_EQ(0u, this->class_object().lpszMenuName);
+    }
+
+    TEST_F(WindowClassTest, ClassIconsAndCursorFollowChangesAcrossWindows)
+    {
+        constexpr int icon = -14;
+        constexpr int cursor = -12;
+        constexpr int small_icon = -34;
+        ASSERT_NE(0u, this->register_class(0));
+        const auto first = this->create_window();
+        const auto second = this->create_window();
+        EXPECT_EQ(test_class.hIcon, syscalls::handle_NtUserGetClassIcoCur(this->context, first, icon));
+        EXPECT_EQ(test_class.hCursor, syscalls::handle_NtUserGetClassIcoCur(this->context, first, cursor));
+        EXPECT_EQ(test_class.hIconSm, syscalls::handle_NtUserGetClassIcoCur(this->context, first, small_icon));
+        EXPECT_EQ(test_class.hIcon, syscalls::handle_NtUserSetClassLongPtr(this->context, first, icon, 0x5678, FALSE));
+        EXPECT_EQ(0x5678u, syscalls::handle_NtUserGetClassIcoCur(this->context, second, icon));
+        EXPECT_EQ(test_class.hCursor, syscalls::handle_NtUserGetClassIcoCur(this->context, second, cursor));
+        EXPECT_EQ(0u, syscalls::handle_NtUserGetClassIcoCur(this->context, {}, icon));
+        EXPECT_EQ(1400u, this->last_error());
     }
 
     TEST_F(WindowClassTest, SetClassLongPtrUpdatesTheClassObject)

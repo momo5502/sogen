@@ -689,6 +689,7 @@ namespace sogen
                                                  DWORD flags, emulator_pointer wow);
         BOOL handle_NtUserUnregisterClass(const syscall_context& c, emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                           emulator_pointer instance, emulator_object<CLSMENUNAME<EmulatorTraits<Emu64>>> class_menu_name);
+        emulator_pointer handle_NtUserGetClassIcoCur(const syscall_context& c, handle hWnd, int index);
         uint16_t handle_NtUserGetClassInfoEx(const syscall_context& c, hinstance /*instance*/,
                                              emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                              emulator_object<EMU_WNDCLASSEX> wnd_class_ex, emulator_pointer menu_name, BOOL /*ansi*/);
@@ -2414,6 +2415,7 @@ namespace sogen
         add_handler(NtUserGetSystemMenu);
         add_handler(NtCallbackReturn);
         add_handler(NtUserPostQuitMessage);
+        add_handler(NtUserGetClassIcoCur);
         add_handler(NtUserGetClassInfoEx);
         add_handler(NtUserGetClassName);
         add_handler(NtUserGetDisplayConfigBufferSizes);
