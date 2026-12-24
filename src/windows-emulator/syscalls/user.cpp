@@ -59,6 +59,9 @@ namespace sogen
         constexpr uint32_t k_hook_uniqueness_last = 0x7FFE;
         constexpr size_t k_max_hook_text_length = 0x8000;
         constexpr int k_hcbt_createwnd = 3;
+        constexpr int gclp_hicon = -14;
+        constexpr int gclp_hcursor = -12;
+        constexpr int gclp_hiconsm = -34;
 
         constexpr size_t k_client_pfn_button_wndproc_index = 7;
         constexpr size_t k_client_pfn_dialog_wndproc_index = 10;
@@ -217,8 +220,7 @@ namespace sogen
             return name;
         }
 
-        // user32 answers GetClassLongPtr from the class object, never through a syscall, so it has to carry the
-        // registered values.
+        // user32 reads most GetClassLongPtr values directly from the guest class object.
         void publish_class_to_guest(memory_manager& memory, const process_context::class_entry& entry)
         {
             emulator_object<USER_CLASS>{memory, entry.guest_obj_addr}.access([&](USER_CLASS& cls) {
@@ -4800,6 +4802,35 @@ namespace sogen
             return entry->atom;
         }
 
+        emulator_pointer handle_NtUserGetClassIcoCur(const syscall_context& c, const handle hWnd, const int index)
+        {
+            const auto* win = c.proc.windows.get(hWnd);
+            if (!win)
+            {
+                set_guest_last_error(c, 1400); // ERROR_INVALID_WINDOW_HANDLE
+                return 0;
+            }
+
+            const auto entry = c.proc.classes.find(win->class_key);
+            if (entry == c.proc.classes.end())
+            {
+                return 0;
+            }
+
+            const auto& cls = entry->second.wnd_class;
+            switch (index)
+            {
+            case gclp_hicon:
+                return cls.hIcon;
+            case gclp_hcursor:
+                return cls.hCursor;
+            case gclp_hiconsm:
+                return cls.hIconSm;
+            default:
+                return 0;
+            }
+        }
+
         int handle_NtUserGetClassName(const syscall_context& c, const hwnd win_hwnd, const BOOL /*real*/,
                                       const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name)
         {
@@ -8135,10 +8166,7 @@ namespace sogen
             constexpr int gcl_style = -26;
             constexpr int gclp_wndproc = -24;
             constexpr int gclp_hmodule = -16;
-            constexpr int gclp_hicon = -14;
-            constexpr int gclp_hcursor = -12;
             constexpr int gclp_hbrbackground = -10;
-            constexpr int gclp_hiconsm = -34;
 
             switch (nIndex)
             {
