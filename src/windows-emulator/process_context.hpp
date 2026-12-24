@@ -647,8 +647,9 @@ namespace sogen
         std::optional<handle> install_shared_object(const process_shared_object& shared, std::optional<handle> at = std::nullopt);
         // A job that kills its processes on close does so when its last handle is closed, which includes the owning
         // process exiting.
-        static void terminate_job_processes(windows_emulator& win_emu, const job_object& job);
-        void terminate_kill_on_close_jobs(windows_emulator& win_emu) const;
+        static void close_job(windows_emulator& win_emu, job_object& job);
+        static void terminate_job_processes(windows_emulator& win_emu, job_object& job, uint32_t exit_status);
+        void terminate_kill_on_close_jobs(windows_emulator& win_emu);
         // Like win32k's ApplyKeyStateToQueue, after key_state changes: advances the key-state generation, so user32's
         // GetKeyState stops answering keys below 0x20 from a thread's CLIENTINFO cache until NtUserGetKeyState
         // refreshes it.

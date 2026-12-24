@@ -898,20 +898,33 @@ namespace sogen
         }
     }
 
-    void process_context::terminate_job_processes(windows_emulator& win_emu, const job_object& job)
+    void process_context::close_job(windows_emulator& win_emu, job_object& job)
     {
         constexpr uint32_t kill_on_job_close = 0x2000;
 #ifdef _WIN32
         static_assert(kill_on_job_close == JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE);
 #endif
-        if ((job.limit_flags() & kill_on_job_close) == 0 || !win_emu.processes())
+        if ((job.limit_flags() & kill_on_job_close) != 0)
+        {
+            terminate_job_processes(win_emu, job, 0);
+        }
+    }
+
+    void process_context::terminate_job_processes(windows_emulator& win_emu, job_object& job, const uint32_t exit_status)
+    {
+        auto* manager = win_emu.processes();
+        if (!manager)
         {
             return;
         }
 
-        for (const auto& member : job.processes)
+        for (auto& member : job.processes)
         {
-            (void)win_emu.processes()->terminate_process(managed_process{.value = member.process}, 0);
+            if (!member.terminated)
+            {
+                const auto error = manager->terminate_process(managed_process{.value = member.process}, exit_status);
+                member.terminated = error == process_error::none;
+            }
         }
     }
 
@@ -979,11 +992,11 @@ namespace sogen
         }
     }
 
-    void process_context::terminate_kill_on_close_jobs(windows_emulator& win_emu) const
+    void process_context::terminate_kill_on_close_jobs(windows_emulator& win_emu)
     {
-        for (const auto& job : this->jobs | std::views::values)
+        for (auto& job : this->jobs | std::views::values)
         {
-            terminate_job_processes(win_emu, job);
+            close_job(win_emu, job);
         }
     }
 

@@ -196,4 +196,23 @@ namespace sogen::test
         ASSERT_TRUE(this->emu->process.exit_status.has_value());
         EXPECT_EQ(0x1234, *this->emu->process.exit_status);
     }
+
+    TEST_F(JobObjectTest, TerminatingAKillOnCloseJobEndsEachProcessOnce)
+    {
+        constexpr uint32_t kill_on_job_close = 0x2000;
+        ASSERT_EQ(STATUS_SUCCESS, this->set_limit_flags(kill_on_job_close));
+
+        for (const uint64_t id : {42ULL, 43ULL})
+        {
+            emulator_process child{};
+            child.process.value = id;
+            const auto child_handle = this->emu->process.processes.store(std::move(child));
+            ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtAssignProcessToJobObject(this->context(), this->job, child_handle));
+        }
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtAssignProcessToJobObject(this->context(), this->job, CURRENT_PROCESS));
+
+        EXPECT_EQ(STATUS_SUCCESS,
+                  this->emu->synchronize([&] { return syscalls::handle_NtTerminateJobObject(this->context(), this->job, 0x1234); }));
+        EXPECT_EQ((std::vector<std::pair<uint64_t, uint64_t>>{{42, 0x1234}, {43, 0x1234}}), this->manager.terminated);
+    }
 }

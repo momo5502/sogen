@@ -170,7 +170,7 @@ namespace sogen
             {
                 if (auto* job = c.proc.jobs.get(h); job && job->ref_count == 1)
                 {
-                    process_context::terminate_job_processes(c.win_emu, *job);
+                    process_context::close_job(c.win_emu, *job);
                     io_completion_wait::release_reference(c.proc, job->completion_port);
                 }
             }

@@ -31,6 +31,8 @@ namespace sogen
             uint64_t process{};
             uint32_t process_id{};
             bool exit_reported{};
+            // Its first termination decides the exit status, so the job does not terminate it again.
+            bool terminated{};
         };
 
         std::u16string name{};
