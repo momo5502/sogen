@@ -1,5 +1,7 @@
 #include "std_include.hpp"
 
+#include <sys/stat.h>
+
 namespace sogen
 {
     struct file_system_test_access
@@ -169,6 +171,41 @@ namespace sogen::test
         auto names = fs.list_directory_names(windows_path{'c', {}});
         std::ranges::sort(names);
         EXPECT_EQ((std::vector<std::u16string>{u"mnt", u"windows", u"x.txt"}), names);
+    }
+
+    TEST_F(FileSystemTest, FoldersAboveADeeperMountExist)
+    {
+        file_system fs{this->root};
+        fs.map(windows_path{'c', {u"tools", u"deep", u"tool.exe"}}, this->root / "single.txt");
+        fs.map(windows_path{'c', {u"absent", u"deep"}}, this->root / "does-not-exist");
+
+        for (const auto& folder : {windows_path{'c', {u"tools"}}, windows_path{'c', {u"tools", u"deep"}}})
+        {
+            const auto folder_stat = fs.stat(folder);
+            ASSERT_TRUE(folder_stat);
+            EXPECT_TRUE((folder_stat->st_mode & S_IFMT) == S_IFDIR);
+        }
+
+        const auto tools = fs.stat(windows_path{'c', {u"tools"}})->st_ino;
+        const auto deep = fs.stat(windows_path{'c', {u"tools", u"deep"}})->st_ino;
+        const auto tool = fs.stat(windows_path{'c', {u"tools", u"deep", u"tool.exe"}})->st_ino;
+        EXPECT_NE(tools, deep);
+        EXPECT_NE(tools, tool);
+        EXPECT_NE(deep, tool);
+        EXPECT_EQ(tools, fs.stat(windows_path{'c', {u"Tools"}})->st_ino);
+
+        EXPECT_FALSE(fs.stat(windows_path{'c', {u"absent"}}));
+
+        auto names = fs.list_directory_names(windows_path{'c', {}});
+        std::ranges::sort(names);
+        EXPECT_EQ((std::vector<std::u16string>{u"tools", u"windows", u"x.txt"}), names);
+
+        const auto entries = fs.list_directory(windows_path{'c', {u"tools"}});
+        ASSERT_EQ(1u, entries.size());
+        EXPECT_EQ(u"deep", entries.front().name);
+        EXPECT_TRUE(entries.front().is_directory);
+        ASSERT_TRUE(entries.front().stat);
+        EXPECT_EQ(deep, entries.front().stat->st_ino);
     }
 
     TEST_F(FileSystemTest, RenameAcrossMountsCopiesFile)

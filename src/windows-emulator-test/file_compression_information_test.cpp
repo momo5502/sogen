@@ -37,6 +37,7 @@ namespace sogen::test
             {
                 const auto path = windows_path{'x', {name}};
                 file f{};
+                f.access_mask = FILE_READ_ATTRIBUTES;
                 f.handle = guest_file{this->emu.file_sys, path, u"rb", this->emu.file_sys.open(path, u"rb").file};
                 EXPECT_TRUE(f.handle);
                 return this->emu.process.files.store(std::move(f));
@@ -45,6 +46,7 @@ namespace sogen::test
             handle open_directory()
             {
                 file f{};
+                f.access_mask = FILE_READ_ATTRIBUTES;
                 f.handle = guest_file{this->emu.file_sys, windows_path{'x', {}}};
                 return this->emu.process.files.store(std::move(f));
             }
@@ -59,14 +61,14 @@ namespace sogen::test
                 return this->storage + 0x100;
             }
 
-            NTSTATUS query(const handle file_handle, const uint32_t length)
+            NTSTATUS query(const handle file_handle, const uint32_t length, const uint32_t info_class = FileCompressionInformation)
             {
                 const std::vector filler(0x200, untouched);
                 this->emu.memory.write_memory(this->storage, filler.data(), filler.size());
                 const syscall_context context{
                     .win_emu = this->emu, .emu = this->emu.vcpu(0).cpu, .vcpu = this->emu.vcpu(0), .proc = this->emu.process};
                 return syscalls::handle_NtQueryInformationFile(context, file_handle, this->status_block(), this->buffer(), length,
-                                                               FileCompressionInformation);
+                                                               info_class);
             }
 
             bool is_untouched(const uint64_t address, const size_t size) const
@@ -98,6 +100,50 @@ namespace sogen::test
             windows_emulator emu = create_empty_emulator();
             uint64_t storage{};
         };
+    }
+
+    TEST_F(FileCompressionInformationTest, NetworkOpenReportsFileMetadata)
+    {
+        const auto data = this->open_file(u"data.bin");
+        ASSERT_EQ(STATUS_SUCCESS, this->query(data, sizeof(FILE_STANDARD_INFORMATION), FileStandardInformation));
+        const auto standard = this->emu.memory.read_memory<FILE_STANDARD_INFORMATION>(this->buffer());
+        for (const auto length : {56u, 64u})
+        {
+            ASSERT_EQ(STATUS_SUCCESS, this->query(data, length, FileNetworkOpenInformation));
+            EXPECT_EQ(56u, this->status_block().read().Information);
+            const auto info = this->emu.memory.read_memory<FILE_NETWORK_OPEN_INFORMATION>(this->buffer());
+            EXPECT_EQ(5000, info.EndOfFile.QuadPart);
+            EXPECT_EQ(standard.AllocationSize.QuadPart, info.AllocationSize.QuadPart);
+            EXPECT_EQ(FILE_ATTRIBUTE_ARCHIVE, info.FileAttributes);
+            EXPECT_TRUE(this->is_untouched(this->buffer() + 56, 8));
+        }
+    }
+
+    TEST_F(FileCompressionInformationTest, NetworkOpenReportsDirectorySizesConsistentWithStandardInformation)
+    {
+        const auto directory_handle = this->open_directory();
+        ASSERT_EQ(STATUS_SUCCESS, this->query(directory_handle, sizeof(FILE_STANDARD_INFORMATION), FileStandardInformation));
+        const auto standard = this->emu.memory.read_memory<FILE_STANDARD_INFORMATION>(this->buffer());
+
+        ASSERT_EQ(STATUS_SUCCESS, this->query(directory_handle, sizeof(FILE_NETWORK_OPEN_INFORMATION), FileNetworkOpenInformation));
+        EXPECT_EQ(56u, this->status_block().read().Information);
+        const auto info = this->emu.memory.read_memory<FILE_NETWORK_OPEN_INFORMATION>(this->buffer());
+        EXPECT_EQ(FILE_ATTRIBUTE_DIRECTORY, info.FileAttributes);
+        EXPECT_EQ(0, info.EndOfFile.QuadPart);
+        EXPECT_EQ(0, info.AllocationSize.QuadPart);
+        EXPECT_EQ(standard.EndOfFile.QuadPart, info.EndOfFile.QuadPart);
+        EXPECT_EQ(standard.AllocationSize.QuadPart, info.AllocationSize.QuadPart);
+    }
+
+    TEST_F(FileCompressionInformationTest, ShortNetworkOpenBufferLeavesStatusBlockAndOutputUntouched)
+    {
+        const auto data = this->open_file(u"data.bin");
+        for (const auto length : {40u, 55u})
+        {
+            EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, this->query(data, length, FileNetworkOpenInformation));
+            EXPECT_TRUE(this->is_untouched(this->storage, sizeof(IO_STATUS_BLOCK<EmulatorTraits<Emu64>>)));
+            EXPECT_TRUE(this->is_untouched(this->buffer(), 56));
+        }
     }
 
     TEST_F(FileCompressionInformationTest, ReportsEndOfFileAsCompressedSize)

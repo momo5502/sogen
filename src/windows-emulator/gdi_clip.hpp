@@ -8,6 +8,14 @@
 
 #include <platform/platform.hpp>
 
+namespace sogen
+{
+    struct gdi_bitmap_surface;
+    struct process_context;
+    struct window;
+    class windows_emulator;
+}
+
 namespace sogen::gdi
 {
     // The pixels a drawing call may change, as non-overlapping rectangles in surface coordinates.
@@ -143,4 +151,14 @@ namespace sogen::gdi
                     .bottom = std::min(a.bottom, b.bottom)};
         }
     };
+
+    enum class window_clip_mode
+    {
+        dc,
+        child_present,
+    };
+
+    const window* resolve_surface_root(const process_context& proc, const window& target, POINT& origin);
+    void resize_window_surface(windows_emulator& emu, const window& root, gdi_bitmap_surface& surface);
+    clip_region window_clip(windows_emulator& emu, const window& target, POINT origin, window_clip_mode mode);
 }

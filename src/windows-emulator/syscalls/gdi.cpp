@@ -22,6 +22,117 @@
 namespace sogen
 {
 
+    namespace gdi
+    {
+        const window* resolve_surface_root(const process_context& proc, const window& target, POINT& origin)
+        {
+            origin = {};
+            const auto* win = &target;
+            for (size_t depth = 0; win && depth < proc.windows.size(); ++depth)
+            {
+                if (proc.is_surface_root(*win))
+                {
+                    return win->host_surface_window ? win : nullptr;
+                }
+
+                origin.x += win->client_x();
+                origin.y += win->client_y();
+                win = proc.windows.get(win->parent_handle);
+            }
+            return nullptr;
+        }
+
+        namespace
+        {
+            // Visits the children front to back: the guest's child list runs from the top of the Z order down.
+            template <typename Visitor>
+            void for_each_child_in_z_order(windows_emulator& emu, const window& parent, Visitor&& visit)
+            {
+                uint64_t next = 0;
+                parent.guest.access([&](const USER_WINDOW& guest_parent) { next = guest_parent.spwndChild; });
+                for (size_t guard = 0; next != 0 && guard < emu.process.windows.size(); ++guard)
+                {
+                    USER_WINDOW guest_child{};
+                    emu.memory.read_memory(next, &guest_child, sizeof(guest_child));
+                    next = guest_child.spwndNext;
+                    const auto* child = emu.process.windows.get(guest_child.hWnd);
+                    if (child && !visit(*child))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            RECT window_rect_in_parent(const window& win, const POINT parent_client_origin)
+            {
+                return {.left = parent_client_origin.x + win.x,
+                        .top = parent_client_origin.y + win.y,
+                        .right = parent_client_origin.x + win.x + win.width,
+                        .bottom = parent_client_origin.y + win.y + win.height};
+            }
+
+            void subtract_siblings_in_front(windows_emulator& emu, clip_region& visible, const window& win, const window& parent,
+                                            const POINT parent_client_origin)
+            {
+                for_each_child_in_z_order(emu, parent, [&](const window& sibling) {
+                    if (&sibling == &win)
+                    {
+                        return false;
+                    }
+                    if ((sibling.style & WS_VISIBLE) != 0)
+                    {
+                        visible.subtract(window_rect_in_parent(sibling, parent_client_origin));
+                    }
+                    return true;
+                });
+            }
+        }
+
+        clip_region window_clip(windows_emulator& emu, const window& target, POINT origin, const window_clip_mode mode)
+        {
+            const auto& proc = emu.process;
+            auto visible = clip_region{RECT{
+                .left = origin.x, .top = origin.y, .right = origin.x + target.client_width(), .bottom = origin.y + target.client_height()}};
+            if ((target.style & WS_CLIPCHILDREN) != 0)
+            {
+                for_each_child_in_z_order(emu, target, [&](const window& child) {
+                    if ((child.style & WS_VISIBLE) != 0)
+                    {
+                        visible.subtract(window_rect_in_parent(child, origin));
+                    }
+                    return true;
+                });
+            }
+
+            const auto* win = &target;
+            while (!visible.rects().empty())
+            {
+                if (mode == window_clip_mode::child_present && (win->style & WS_VISIBLE) == 0)
+                {
+                    return {};
+                }
+                if (proc.is_surface_root(*win))
+                {
+                    break;
+                }
+
+                const auto* parent = proc.windows.get(win->parent_handle);
+                origin.x -= win->client_x();
+                origin.y -= win->client_y();
+                visible.intersect({.left = origin.x,
+                                   .top = origin.y,
+                                   .right = origin.x + parent->client_width(),
+                                   .bottom = origin.y + parent->client_height()});
+                if (mode == window_clip_mode::child_present || (win->style & WS_CLIPSIBLINGS) != 0)
+                {
+                    subtract_siblings_in_front(emu, visible, *win, *parent, origin);
+                }
+                win = parent;
+            }
+            return visible;
+        }
+    }
+
     namespace syscalls
     {
 
@@ -1178,6 +1289,45 @@ namespace sogen
 
             uint32_t window_surface_fill_color(const syscall_context& c, const window& win);
 
+            void resize_window_surface(const syscall_context& c, const window& root, gdi_bitmap_surface& surface)
+            {
+                const auto width = static_cast<uint32_t>(root.client_width());
+                const auto height = static_cast<uint32_t>(root.client_height());
+                const auto count = static_cast<size_t>(width) * height;
+                if (surface.width == width && surface.height == height && surface.pixels.size() == count)
+                {
+                    return;
+                }
+
+                const auto fill = window_surface_fill_color(c, root);
+                if (surface.width == width || surface.pixels.empty())
+                {
+                    surface.pixels.resize(count, fill);
+                }
+                else
+                {
+                    std::vector<uint32_t> pixels;
+                    pixels.reserve(count);
+                    const auto columns = std::min(width, surface.width);
+                    const auto rows = std::min(height, surface.height);
+                    for (uint32_t y = 0; y < rows; ++y)
+                    {
+                        const auto offset = static_cast<size_t>(y) * surface.width;
+                        if (offset + columns > surface.pixels.size())
+                        {
+                            break;
+                        }
+                        const auto* row = surface.pixels.data() + offset;
+                        pixels.insert(pixels.end(), row, row + columns);
+                        pixels.insert(pixels.end(), width - columns, fill);
+                    }
+                    pixels.resize(count, fill);
+                    surface.pixels = std::move(pixels);
+                }
+                surface.width = width;
+                surface.height = height;
+            }
+
             // Resolves the bitmap surface a DC draws into, plus the offset from DC-local coordinates to surface
             // coordinates, and the host window handle the surface should be presented to. For a window DC this is
             // the top-level host window's persistent surface; child controls draw into it at their client offset.
@@ -1218,126 +1368,21 @@ namespace sogen
                     return nullptr;
                 }
 
-                // Walk up to the owning top-level window, accumulating each child's client-area offset.
-                int32_t off_x = 0;
-                int32_t off_y = 0;
-                while (win && !c.proc.is_surface_root(*win))
-                {
-                    off_x += win->client_x();
-                    off_y += win->client_y();
-                    win = win->parent_handle != 0 ? c.proc.windows.get(win->parent_handle) : nullptr;
-                }
-
-                if (!win || !win->host_surface_window || win->client_width() <= 0 || win->client_height() <= 0)
+                POINT origin{};
+                win = gdi::resolve_surface_root(c.proc, *win, origin);
+                if (!win || win->client_width() <= 0 || win->client_height() <= 0)
                 {
                     return nullptr;
                 }
 
                 const auto top_handle = static_cast<uint32_t>(win->handle);
-                const auto width = static_cast<uint32_t>(win->client_width());
-                const auto height = static_cast<uint32_t>(win->client_height());
-
                 auto& surface = c.proc.gdi_window_surfaces[top_handle];
-                if (surface.width != width || surface.height != height || surface.pixels.size() != static_cast<size_t>(width) * height)
-                {
-                    surface.width = width;
-                    surface.height = height;
-                    surface.pixels.assign(static_cast<size_t>(width) * height, window_surface_fill_color(c, *win));
-                }
+                resize_window_surface(c, *win, surface);
 
-                origin_x = off_x;
-                origin_y = off_y;
+                origin_x = origin.x;
+                origin_y = origin.y;
                 present_handle = top_handle;
                 return &surface;
-            }
-
-            // Visits the children front to back: the guest's child list runs from the top of the Z order down.
-            template <typename Visitor>
-            void for_each_child_in_z_order(const syscall_context& c, const window& parent, Visitor&& visit)
-            {
-                uint64_t next = 0;
-                parent.guest.access([&](const USER_WINDOW& guest_parent) { next = guest_parent.spwndChild; });
-                for (size_t guard = 0; next != 0 && guard < c.proc.windows.size(); ++guard)
-                {
-                    USER_WINDOW guest_child{};
-                    c.emu.read_memory(next, &guest_child, sizeof(guest_child));
-                    next = guest_child.spwndNext;
-                    const auto* child = c.proc.windows.get(guest_child.hWnd);
-                    if (child && !visit(*child))
-                    {
-                        return;
-                    }
-                }
-            }
-
-            RECT window_rect_in_parent(const window& win, const POINT parent_client_origin)
-            {
-                return {.left = parent_client_origin.x + win.x,
-                        .top = parent_client_origin.y + win.y,
-                        .right = parent_client_origin.x + win.x + win.width,
-                        .bottom = parent_client_origin.y + win.y + win.height};
-            }
-
-            void subtract_siblings_in_front(const syscall_context& c, gdi::clip_region& visible, const window& win, const window& parent,
-                                            const POINT parent_client_origin)
-            {
-                for_each_child_in_z_order(c, parent, [&](const window& sibling) {
-                    if (&sibling == &win)
-                    {
-                        return false;
-                    }
-                    if ((sibling.style & WS_VISIBLE) != 0)
-                    {
-                        visible.subtract(window_rect_in_parent(sibling, parent_client_origin));
-                    }
-                    return true;
-                });
-            }
-
-            // A window DC paints only inside the window's client area and those of its ancestors. WS_CLIPCHILDREN
-            // keeps it off the window's children, and WS_CLIPSIBLINGS keeps a window off the siblings in front of it.
-            gdi::clip_region window_dc_clip(const syscall_context& c, const window& target, const gdi_bitmap_surface& surface,
-                                            const POINT target_client_origin)
-            {
-                auto visible = gdi::clip_region::whole(surface.width, surface.height);
-
-                if ((target.style & WS_CLIPCHILDREN) != 0)
-                {
-                    for_each_child_in_z_order(c, target, [&](const window& child) {
-                        if ((child.style & WS_VISIBLE) != 0)
-                        {
-                            visible.subtract(window_rect_in_parent(child, target_client_origin));
-                        }
-                        return true;
-                    });
-                }
-
-                const auto* win = &target;
-                auto origin = target_client_origin;
-                while (win)
-                {
-                    visible.intersect({.left = origin.x,
-                                       .top = origin.y,
-                                       .right = origin.x + win->client_width(),
-                                       .bottom = origin.y + win->client_height()});
-
-                    const auto* parent = c.proc.is_surface_root(*win) ? nullptr : c.proc.windows.get(win->parent_handle);
-                    if (!parent)
-                    {
-                        break;
-                    }
-
-                    const POINT parent_origin{.x = origin.x - win->client_x(), .y = origin.y - win->client_y()};
-                    if ((win->style & WS_CLIPSIBLINGS) != 0)
-                    {
-                        subtract_siblings_in_front(c, visible, *win, *parent, parent_origin);
-                    }
-
-                    win = parent;
-                    origin = parent_origin;
-                }
-
-                return visible;
             }
 
             // Like resolve_dc_surface, plus the part of the surface the DC may change; only for the surface a call draws into.
@@ -1352,7 +1397,7 @@ namespace sogen
 
                 const auto& dc_state = c.proc.gdi_dc_states.at(static_cast<uint32_t>(dc));
                 const auto* target = dc_state.selected_bitmap == 0 ? c.proc.windows.get(dc_state.target_window) : nullptr;
-                visible = target ? window_dc_clip(c, *target, *surface, POINT{.x = origin_x, .y = origin_y})
+                visible = target ? gdi::window_clip(c.win_emu, *target, POINT{.x = origin_x, .y = origin_y}, gdi::window_clip_mode::dc)
                                  : gdi::clip_region::whole(surface->width, surface->height);
                 return surface;
             }
@@ -1420,8 +1465,67 @@ namespace sogen
                 }
             }
 
-            std::optional<RECT> poly_pat_blt_device_rect(const std::array<int32_t, 4>& entry, const int32_t origin_x,
-                                                         const int32_t origin_y)
+            RECT clamped_to_surface(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t right,
+                                    const int64_t bottom)
+            {
+                return {.left = static_cast<LONG>(std::clamp<int64_t>(left, 0, surface.width)),
+                        .top = static_cast<LONG>(std::clamp<int64_t>(top, 0, surface.height)),
+                        .right = static_cast<LONG>(std::clamp<int64_t>(right, 0, surface.width)),
+                        .bottom = static_cast<LONG>(std::clamp<int64_t>(bottom, 0, surface.height))};
+            }
+
+            struct drawing_offset
+            {
+                int64_t x{};
+                int64_t y{};
+
+                RECT translate(const RECT& rect) const
+                {
+                    return {.left = clamp_to_long(rect.left + x),
+                            .top = clamp_to_long(rect.top + y),
+                            .right = clamp_to_long(rect.right + x),
+                            .bottom = clamp_to_long(rect.bottom + y)};
+                }
+
+                drawing_offset shifted(const POINTL& point) const
+                {
+                    return {.x = x + point.x, .y = y + point.y};
+                }
+            };
+
+            drawing_offset window_offset(const syscall_context& c, const uint64_t dc_attr)
+            {
+                std::array<int32_t, 3> origin{};
+                if (dc_attr != 0 && c.emu.try_read_memory(dc_attr + k_gdi_dc_attr_window_org_x_offset, &origin, sizeof(origin)))
+                {
+                    return {.x = -static_cast<int64_t>(origin[0]), .y = -static_cast<int64_t>(origin[2])};
+                }
+                return {};
+            }
+
+            drawing_offset drawing_origin(const syscall_context& c, const uint64_t dc_attr)
+            {
+                POINTL viewport{};
+                if (dc_attr == 0 || !c.emu.try_read_memory(dc_attr + k_gdi_dc_attr_viewport_org_offset, &viewport, sizeof(viewport)))
+                {
+                    return {};
+                }
+                return window_offset(c, dc_attr).shifted(viewport);
+            }
+
+            uint64_t drawing_dc_attr(const syscall_context& c, const hdc dc)
+            {
+                uint64_t attr{};
+                return get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, attr) ? attr : 0;
+            }
+
+            drawing_offset device_position(const syscall_context& c, const hdc dc, const LONG x, const LONG y)
+            {
+                return drawing_origin(c, drawing_dc_attr(c, dc)).shifted({.x = x, .y = y});
+            }
+
+            std::optional<RECT> poly_pat_blt_device_rect(const std::array<int32_t, 4>& entry, const int64_t origin_x,
+                                                         const int64_t origin_y)
             {
                 // win32kfull forms x + cx and y + cy as wrapping 32-bit sums, orders the edges, then adds the DC origin in 64 bits
                 // and skips an entry with an edge outside the 32-bit range without failing the call.
@@ -2366,6 +2470,8 @@ namespace sogen
                 uint32_t present_handle = 0;
                 gdi::clip_region visible{};
                 (void)get_dc_state_and_draw_target(c, dc, dc_state, surface, origin_x, origin_y, visible, &present_handle);
+                // GDI flushes before changing the window origin, but each record carries its own viewport origin.
+                const auto base = surface ? window_offset(c, drawing_dc_attr(c, dc)) : drawing_offset{};
 
                 const auto* bytes = reinterpret_cast<const uint8_t*>(batch.Buffer);
                 size_t offset = 0;
@@ -2395,17 +2501,16 @@ namespace sogen
                              static_cast<size_t>(header->size) >= offsetof(gdi_batch_text_out, string))
                     {
                         const auto* text_out = reinterpret_cast<const gdi_batch_text_out*>(header);
-                        RECT clip_rect{.left = text_out->rect.left + origin_x,
-                                       .top = text_out->rect.top + origin_y,
-                                       .right = text_out->rect.right + origin_x,
-                                       .bottom = text_out->rect.bottom + origin_y};
+                        const auto offset_on_dc = base.shifted(text_out->viewport_org);
+                        const auto shift = offset_on_dc.shifted({.x = origin_x, .y = origin_y});
+                        const auto clip_rect = shift.translate(text_out->rect);
                         const auto has_rect = (text_out->options & k_gdibs_no_rect) == 0;
                         if ((text_out->options & ETO_OPAQUE) != 0 && has_rect)
                         {
                             fill_rect(c, *surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
                                       colorref_to_bgra(text_out->background));
-                            accumulate_drawing_bounds(c, dc, clip_rect.left - origin_x, clip_rect.top - origin_y,
-                                                      clip_rect.right - origin_x, clip_rect.bottom - origin_y);
+                            const auto bounds = offset_on_dc.translate(text_out->rect);
+                            accumulate_drawing_bounds(c, dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
                         }
 
                         // The payload after `string` holds the text, then the advances; with ETO_PDY each character
@@ -2444,9 +2549,8 @@ namespace sogen
                                 const auto input = (text_out->options & k_eto_glyph_index) != 0 ? gdi_text::glyph_input::indices
                                                                                                 : gdi_text::glyph_input::characters;
                                 const auto run = layout_for_logfont(c, logfont, text, input, advances, pdy);
-                                const auto origin = align_text_origin(text_out->x + text_out->viewport_org.x + origin_x,
-                                                                      text_out->y + text_out->viewport_org.y + origin_y,
-                                                                      text_out->text_align, run.width, run.ascent, run.descent);
+                                const auto origin = align_text_origin(text_out->x + shift.x, text_out->y + shift.y, text_out->text_align,
+                                                                      run.width, run.ascent, run.descent);
                                 draw_text_run(c, *surface, visible, run, text, advances, pdy, origin,
                                               colorref_to_bgra(text_out->foreground), colorref_to_bgra(text_out->background),
                                               text_out->bk_mode == k_bk_mode_opaque,
@@ -2463,23 +2567,23 @@ namespace sogen
                         const auto* text_out_rect = reinterpret_cast<const gdi_batch_text_out_rect*>(header);
                         if ((text_out_rect->options & ETO_OPAQUE) != 0)
                         {
-                            const int64_t shift_x = static_cast<int64_t>(text_out_rect->viewport_org.x) + origin_x;
-                            const int64_t shift_y = static_cast<int64_t>(text_out_rect->viewport_org.y) + origin_y;
-                            const auto& rect = text_out_rect->rect;
-                            fill_rect(c, *surface, visible, std::min(rect.left, rect.right) + shift_x,
-                                      std::min(rect.top, rect.bottom) + shift_y, std::max(rect.left, rect.right) + shift_x,
-                                      std::max(rect.top, rect.bottom) + shift_y, colorref_to_bgra(text_out_rect->background));
-                            accumulate_drawing_bounds(c, dc, static_cast<int64_t>(rect.left) + text_out_rect->viewport_org.x,
-                                                      static_cast<int64_t>(rect.top) + text_out_rect->viewport_org.y,
-                                                      static_cast<int64_t>(rect.right) + text_out_rect->viewport_org.x,
-                                                      static_cast<int64_t>(rect.bottom) + text_out_rect->viewport_org.y);
+                            const auto rect = base.shifted(text_out_rect->viewport_org).translate(text_out_rect->rect);
+                            fill_rect(*surface, visible, static_cast<int64_t>((std::min)(rect.left, rect.right)) + origin_x,
+                                      static_cast<int64_t>((std::min)(rect.top, rect.bottom)) + origin_y,
+                                      static_cast<int64_t>((std::max)(rect.left, rect.right)) + origin_x,
+                                      static_cast<int64_t>((std::max)(rect.top, rect.bottom)) + origin_y,
+                                      colorref_to_bgra(text_out_rect->background));
+                            accumulate_drawing_bounds(c, dc, rect.left, rect.top, rect.right, rect.bottom);
                         }
                     }
                     else if (surface && header->cmd == k_gdi_batch_cmd_poly_pat_blt &&
                              static_cast<size_t>(header->size) >= k_gdi_poly_pat_blt_rect_offset)
                     {
-                        uint32_t declared_count = 0;
-                        std::memcpy(&declared_count, bytes + offset + 0x0C, sizeof(declared_count));
+                        uint32_t declared_count{};
+                        POINTL viewport{};
+                        std::memcpy(&declared_count, bytes + offset + offsetof(gdi_batch_poly_pat_blt, count), sizeof(declared_count));
+                        std::memcpy(&viewport, bytes + offset + offsetof(gdi_batch_poly_pat_blt, viewport_org), sizeof(viewport));
+                        const auto shift = base.shifted(viewport);
 
                         const auto available_rects =
                             (static_cast<size_t>(header->size) - k_gdi_poly_pat_blt_rect_offset) / k_gdi_pat_rect_size;
@@ -2496,12 +2600,13 @@ namespace sogen
                                 brush != 0 ? get_brush_color_in_dc(c, dc, static_cast<uint32_t>(brush)) : get_dc_brush_color(c, dc);
                             if (color)
                             {
-                                fill_rect(c, *surface, visible, rect.x + origin_x, rect.y + origin_y, rect.x + rect.width + origin_x,
-                                          rect.y + rect.height + origin_y, *color);
+                                const auto left = rect.x + shift.x;
+                                const auto top = rect.y + shift.y;
+                                fill_rect(*surface, visible, left + origin_x, top + origin_y, left + rect.width + origin_x,
+                                          top + rect.height + origin_y, *color);
                                 if (rect.width != 0 && rect.height != 0)
                                 {
-                                    accumulate_drawing_bounds(c, dc, rect.x, rect.y, static_cast<int64_t>(rect.x) + rect.width,
-                                                              static_cast<int64_t>(rect.y) + rect.height);
+                                    accumulate_drawing_bounds(c, dc, left, top, left + rect.width, top + rect.height);
                                 }
                             }
                         }
@@ -3831,8 +3936,9 @@ namespace sogen
                 return;
             }
 
-            const int ox = x + origin_x;
-            const int oy = y + origin_y;
+            const auto position = device_position(c, dc, x, y);
+            const int ox = clamp_to_long(position.x + origin_x);
+            const int oy = clamp_to_long(position.y + origin_y);
 
             constexpr int k_glyph = 13;
             const auto area = clamped_to_surface(*surface, ox, oy, static_cast<int64_t>(ox) + k_glyph, static_cast<int64_t>(oy) + k_glyph);
@@ -4769,6 +4875,7 @@ namespace sogen
             c.emu.read_memory(bits, data.data(), data.size());
             const auto available_rows = static_cast<uint32_t>(data.size() / stride);
 
+            const auto position = device_position(c, dc, x_dest, y_dest);
             uint32_t copied = 0;
             for (uint32_t j = 0; j < height; ++j)
             {
@@ -4784,8 +4891,8 @@ namespace sogen
                 }
 
                 const uint8_t* row = data.data() + static_cast<size_t>(bits_row) * stride;
-                const int64_t left = static_cast<int64_t>(x_dest) + origin_x;
-                const int64_t out_y = static_cast<int64_t>(y_dest) + origin_y + j;
+                const int64_t left = position.x + origin_x;
+                const int64_t out_y = position.y + origin_y + j;
                 const auto first_column = std::max<int64_t>(0, -static_cast<int64_t>(x_src));
                 const auto end_column = std::min<int64_t>(width, static_cast<int64_t>(src_width) - x_src);
                 visible.for_each_span(clamped_to_surface(*surface, left + first_column, out_y, left + end_column, out_y + 1),
@@ -4832,6 +4939,7 @@ namespace sogen
                 return 0;
             }
 
+            const auto position = device_position(c, dc, x_dst, y_dst);
             const auto header = read_bitmap_info_header(c, info);
             if (!header)
             {
@@ -4888,8 +4996,8 @@ namespace sogen
                     continue;
                 }
                 const uint8_t* row = data.data() + static_cast<size_t>(bits_row) * stride;
-                const int64_t out_y = static_cast<int64_t>(y_dst) + origin_y + (flip_y ? (dst_h - 1 - dy) : dy);
-                const int64_t left = static_cast<int64_t>(x_dst) + origin_x;
+                const int64_t out_y = position.y + origin_y + (flip_y ? (dst_h - 1 - dy) : dy);
+                const int64_t left = position.x + origin_x;
 
                 visible.for_each_span(clamped_to_surface(*surface, left, out_y, left + dst_w, out_y + 1),
                                       [&](const LONG x_begin, const LONG x_end, const LONG y) {
@@ -5039,10 +5147,10 @@ namespace sogen
                 return TRUE;
             }
 
+            const auto shift = device_position(c, dc, origin_x, origin_y);
             const auto is_visible = [&](const RECT& rect) {
-                return static_cast<int64_t>(rect.left) + origin_x < surface->width &&
-                       static_cast<int64_t>(rect.top) + origin_y < surface->height && static_cast<int64_t>(rect.right) + origin_x > 0 &&
-                       static_cast<int64_t>(rect.bottom) + origin_y > 0;
+                return rect.left + shift.x < surface->width && rect.top + shift.y < surface->height && rect.right + shift.x > 0 &&
+                       rect.bottom + shift.y > 0;
             };
             if (!std::ranges::any_of(*rects, is_visible))
             {
@@ -5076,8 +5184,8 @@ namespace sogen
             const auto rop2 = static_cast<uint8_t>(((get_dc_rop2(c, dc) - 1u) & 0xFu) + 1u);
             for (const auto& rect : *rects)
             {
-                fill_rect_rop2(c, *surface, visible, static_cast<int64_t>(rect.left) + origin_x, static_cast<int64_t>(rect.top) + origin_y,
-                               static_cast<int64_t>(rect.right) + origin_x, static_cast<int64_t>(rect.bottom) + origin_y, *color, rop2);
+                fill_rect_rop2(*surface, visible, rect.left + shift.x, rect.top + shift.y, rect.right + shift.x, rect.bottom + shift.y,
+                               *color, rop2);
             }
 
             present_win_surface(c, present_handle, surface);
@@ -6401,11 +6509,15 @@ namespace sogen
             if (!is_stock_object_selected(c, dc, k_gdi_dc_attr_hpen_offset, k_stock_null_pen_index))
             {
                 const auto color = get_dc_pen_color(c, dc);
-                draw_line(c, *surface, visible, dc_state->current_x + origin_x, dc_state->current_y + origin_y, x_end + origin_x,
-                          y_end + origin_y, color);
-                accumulate_drawing_bounds(
-                    c, dc, (std::min<int64_t>)(dc_state->current_x, x_end), (std::min<int64_t>)(dc_state->current_y, y_end),
-                    (std::max<int64_t>)(dc_state->current_x, x_end) + 1, (std::max<int64_t>)(dc_state->current_y, y_end) + 1);
+                const auto shift = drawing_origin(c, dc_attr);
+                const auto start_x = dc_state->current_x + shift.x;
+                const auto start_y = dc_state->current_y + shift.y;
+                const auto end_x = x_end + shift.x;
+                const auto end_y = y_end + shift.y;
+                draw_line(*surface, visible, clamp_to_long(start_x + origin_x), clamp_to_long(start_y + origin_y),
+                          clamp_to_long(end_x + origin_x), clamp_to_long(end_y + origin_y), color);
+                accumulate_drawing_bounds(c, dc, (std::min)(start_x, end_x), (std::min)(start_y, end_y), (std::max)(start_x, end_x) + 1,
+                                          (std::max)(start_y, end_y) + 1);
             }
 
             dc_state->current_x = x_end;
@@ -6442,10 +6554,11 @@ namespace sogen
                 return TRUE;
             }
 
-            const auto x0 = static_cast<int64_t>((std::min)(left, right)) + origin_x;
-            const auto y0 = static_cast<int64_t>((std::min)(top, bottom)) + origin_y;
-            const auto x1 = static_cast<int64_t>((std::max)(left, right)) + origin_x;
-            const auto y1 = static_cast<int64_t>((std::max)(top, bottom)) + origin_y;
+            const auto shift = drawing_origin(c, dc_attr);
+            const auto x0 = (std::min)(left, right) + shift.x + origin_x;
+            const auto y0 = (std::min)(top, bottom) + shift.y + origin_y;
+            const auto x1 = (std::max)(left, right) + shift.x + origin_x;
+            const auto y1 = (std::max)(top, bottom) + shift.y + origin_y;
             const auto rop2 = get_dc_rop2(c, dc);
             const auto has_outline = !is_stock_object_selected(c, dc, k_gdi_dc_attr_hpen_offset, k_stock_null_pen_index);
 
@@ -6460,7 +6573,7 @@ namespace sogen
                 draw_rectangle_outline(c, *surface, visible, x0, y0, x1, y1, get_dc_pen_color(c, dc), rop2);
             }
 
-            accumulate_drawing_bounds(c, dc, left, top, right, bottom);
+            accumulate_drawing_bounds(c, dc, x0 - origin_x, y0 - origin_y, x1 - origin_x, y1 - origin_y);
             present_win_surface(c, present_handle, surface);
             return TRUE;
         }
@@ -6509,12 +6622,14 @@ namespace sogen
                 }
             }
 
-            accumulate_drawing_bounds(c, dst_dc, x_dst, y_dst, static_cast<int64_t>(x_dst) + width, static_cast<int64_t>(y_dst) + height);
+            const auto dst_position = device_position(c, dst_dc, x_dst, y_dst);
+            const auto src_position = needs_source ? device_position(c, src_dc, x_src, y_src) : drawing_offset{};
+            accumulate_drawing_bounds(c, dst_dc, dst_position.x, dst_position.y, dst_position.x + width, dst_position.y + height);
 
-            auto dx = static_cast<int64_t>(x_dst) + dst_origin_x;
-            auto dy = static_cast<int64_t>(y_dst) + dst_origin_y;
-            auto sx = static_cast<int64_t>(x_src) + src_origin_x;
-            auto sy = static_cast<int64_t>(y_src) + src_origin_y;
+            auto dx = dst_position.x + dst_origin_x;
+            auto dy = dst_position.y + dst_origin_y;
+            auto sx = src_position.x + src_origin_x;
+            auto sy = src_position.y + src_origin_y;
             int64_t w = width;
             int64_t h = height;
 
@@ -6682,8 +6797,9 @@ namespace sogen
                 }
             }
 
-            accumulate_drawing_bounds(c, dst_dc, x_dst, y_dst, static_cast<int64_t>(x_dst) + dst_width,
-                                      static_cast<int64_t>(y_dst) + dst_height);
+            const auto dst_position = device_position(c, dst_dc, x_dst, y_dst);
+            const auto src_position = needs_source ? device_position(c, src_dc, x_src, y_src) : drawing_offset{};
+            accumulate_drawing_bounds(c, dst_dc, dst_position.x, dst_position.y, dst_position.x + dst_width, dst_position.y + dst_height);
 
             const int dst_w = std::abs(dst_width);
             const int dst_h = std::abs(dst_height);
@@ -6703,32 +6819,16 @@ namespace sogen
             }
             const uint32_t pattern = pattern_color.value_or(0xFFFFFFFFu);
 
-            const int64_t left = static_cast<int64_t>(x_dst) + dst_origin_x;
-            const int64_t top = static_cast<int64_t>(y_dst) + dst_origin_y;
-            const auto dst_area = clamped_to_surface(*dst_surface, left, top, left + dst_w, top + dst_h);
-            if (!transfer_dib(c, *dst_surface, dst_area, dib_transfer::load))
-            {
-                return FALSE;
-            }
-            if (needs_source)
-            {
-                const int64_t src_left = static_cast<int64_t>(x_src) + src_origin_x;
-                const int64_t src_top = static_cast<int64_t>(y_src) + src_origin_y;
-                if (!transfer_dib(c, *src_surface, clamped_to_surface(*src_surface, src_left, src_top, src_left + src_w, src_top + src_h),
-                                  dib_transfer::load))
-                {
-                    return FALSE;
-                }
-            }
+            const int64_t left = dst_position.x + dst_origin_x;
             for (int dy = 0; dy < dst_h; ++dy)
             {
-                const int64_t out_y = top + (flip_y ? (dst_h - 1 - dy) : dy);
+                const int64_t out_y = dst_position.y + dst_origin_y + (flip_y ? (dst_h - 1 - dy) : dy);
 
-                int sy = 0;
+                int64_t sy = 0;
                 if (needs_source)
                 {
                     const int src_dy = static_cast<int>(static_cast<int64_t>(dy) * src_h / dst_h);
-                    sy = y_src + src_origin_y + (flip_src_y ? (src_h - 1 - src_dy) : src_dy);
+                    sy = src_position.y + src_origin_y + (flip_src_y ? (src_h - 1 - src_dy) : src_dy);
                     if (sy < 0 || sy >= static_cast<int>(src_surface->height))
                     {
                         continue;
@@ -6748,7 +6848,7 @@ namespace sogen
                             if (needs_source)
                             {
                                 const int src_dx = static_cast<int>(static_cast<int64_t>(dx) * src_w / dst_w);
-                                const int sx = x_src + src_origin_x + (flip_src_x ? (src_w - 1 - src_dx) : src_dx);
+                                const auto sx = src_position.x + src_origin_x + (flip_src_x ? (src_w - 1 - src_dx) : src_dx);
                                 if (sx < 0 || sx >= static_cast<int>(src_surface->width))
                                 {
                                     continue;
@@ -6816,16 +6916,18 @@ namespace sogen
 
             // Windows fails rather than clips when the source rectangle leaves the source surface, and when source and
             // destination overlap on the same surface.
-            const auto src_left = static_cast<int64_t>(x_src) + src_origin_x;
-            const auto src_top = static_cast<int64_t>(y_src) + src_origin_y;
+            const auto src_position = device_position(c, src_dc, x_src, y_src);
+            const auto src_left = src_position.x + src_origin_x;
+            const auto src_top = src_position.y + src_origin_y;
             if (src_left < 0 || src_top < 0 || src_left + src_width > static_cast<int64_t>(src_surface->width) ||
                 src_top + src_height > static_cast<int64_t>(src_surface->height))
             {
                 return FALSE;
             }
 
-            const auto dst_left = static_cast<int64_t>(x_dst) + dst_origin_x;
-            const auto dst_top = static_cast<int64_t>(y_dst) + dst_origin_y;
+            const auto dst_position = device_position(c, dst_dc, x_dst, y_dst);
+            const auto dst_left = dst_position.x + dst_origin_x;
+            const auto dst_top = dst_position.y + dst_origin_y;
             if (src_surface == dst_surface && dst_left < src_left + src_width && src_left < dst_left + dst_width &&
                 dst_top < src_top + src_height && src_top < dst_top + dst_height)
             {
@@ -6897,14 +6999,16 @@ namespace sogen
                 return TRUE;
             }
 
+            const auto shift = drawing_origin(c, drawing_dc_attr(c, dc));
+            const auto left = x + shift.x;
+            const auto top = y + shift.y;
             if (width != 0 && height != 0)
             {
-                accumulate_drawing_bounds(c, dc, x, y, static_cast<int64_t>(x) + width, static_cast<int64_t>(y) + height);
+                accumulate_drawing_bounds(c, dc, left, top, left + width, top + height);
             }
 
-            const int64_t left = static_cast<int64_t>(x) + origin_x;
-            const int64_t top = static_cast<int64_t>(y) + origin_y;
-            fill_rect_rop3(c, *surface, visible, left, top, left + width, top + height, rop3, color.value_or(0));
+            fill_rect_rop3(*surface, visible, left + origin_x, top + origin_y, left + width + origin_x, top + height + origin_y, rop3,
+                           color.value_or(0));
             return TRUE;
         }
 
@@ -7018,6 +7122,7 @@ namespace sogen
             // wow64win's whNtGdiPolyPatBlt hands a 32-bit guest's entries to this handler in the same 0x18 layout.
             constexpr uint64_t k_entry_size = 0x18;
             constexpr uint64_t k_brush_offset = 0x10;
+            const auto shift = drawing_origin(c, drawing_dc_attr(c, dc));
             for (DWORD i = 0; i < count; ++i)
             {
                 const auto entry = poly + static_cast<uint64_t>(i) * k_entry_size;
@@ -7035,7 +7140,7 @@ namespace sogen
                     continue;
                 }
 
-                const auto device_rect = poly_pat_blt_device_rect(rect, origin_x, origin_y);
+                const auto device_rect = poly_pat_blt_device_rect(rect, origin_x + shift.x, origin_y + shift.y);
                 if (!device_rect)
                 {
                     continue;
@@ -7071,22 +7176,21 @@ namespace sogen
 
             uint64_t dc_attr = 0;
             const auto has_dc_attr = get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr);
+            const auto offset_on_dc = drawing_origin(c, dc_attr);
+            const auto shift = offset_on_dc.shifted({.x = origin_x, .y = origin_y});
 
             RECT clip_rect{};
             const auto has_rect = rect != 0 && (options & k_gdibs_no_rect) == 0;
             if (has_rect)
             {
                 c.emu.read_memory(rect, &clip_rect, sizeof(clip_rect));
-                clip_rect.left += origin_x;
-                clip_rect.top += origin_y;
-                clip_rect.right += origin_x;
-                clip_rect.bottom += origin_y;
+                const auto bounds = offset_on_dc.translate(clip_rect);
+                clip_rect = shift.translate(clip_rect);
                 if ((options & ETO_OPAQUE) != 0)
                 {
                     fill_rect(c, *surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
                               get_dc_background_color(c, dc));
-                    accumulate_drawing_bounds(c, dc, clip_rect.left - origin_x, clip_rect.top - origin_y, clip_rect.right - origin_x,
-                                              clip_rect.bottom - origin_y);
+                    accumulate_drawing_bounds(c, dc, bounds.left, bounds.top, bounds.right, bounds.bottom);
                 }
             }
 
@@ -7141,7 +7245,7 @@ namespace sogen
                 const auto input = (options & k_eto_glyph_index) != 0 ? gdi_text::glyph_input::indices : gdi_text::glyph_input::characters;
                 const auto run = layout_for_logfont(c, logfont_for_dc(c, dc), glyphs, input, advances, pdy);
                 run_width = run.width;
-                const auto origin = align_text_origin(ref_x + origin_x, ref_y + origin_y, text_align, run.width, run.ascent, run.descent);
+                const auto origin = align_text_origin(ref_x + shift.x, ref_y + shift.y, text_align, run.width, run.ascent, run.descent);
                 draw_text_run(c, *surface, visible, run, glyphs, advances, pdy, origin, get_dc_text_color(c, dc),
                               get_dc_background_color(c, dc), bk_mode == k_bk_mode_opaque,
                               has_rect && (options & ETO_CLIPPED) != 0 ? &clip_rect : nullptr);
@@ -9547,8 +9651,9 @@ namespace sogen
                 return clr_invalid;
             }
 
-            const auto surface_x = x + origin_x;
-            const auto surface_y = y + origin_y;
+            const auto position = device_position(c, dc, x, y);
+            const auto surface_x = clamp_to_long(position.x + origin_x);
+            const auto surface_y = clamp_to_long(position.y + origin_y);
             if (!get_surface_pixel(*surface, surface_x, surface_y).has_value())
             {
                 return clr_invalid;
@@ -9561,9 +9666,7 @@ namespace sogen
 
             const auto bgra = colorref_to_bgra(color);
             set_surface_pixel(*surface, surface_x, surface_y, bgra);
-            accumulate_drawing_bounds(c, dc, x, y, static_cast<int64_t>(x) + 1, static_cast<int64_t>(y) + 1);
-            transfer_dib(c, *surface, RECT{.left = surface_x, .top = surface_y, .right = surface_x + 1, .bottom = surface_y + 1},
-                         dib_transfer::store);
+            accumulate_drawing_bounds(c, dc, position.x, position.y, position.x + 1, position.y + 1);
             present_win_surface(c, present_handle, surface);
 
             return bgra_to_colorref(bgra);
@@ -9582,14 +9685,8 @@ namespace sogen
                 return clr_invalid;
             }
 
-            const int64_t sx = static_cast<int64_t>(x) + origin_x;
-            const int64_t sy = static_cast<int64_t>(y) + origin_y;
-            const auto area = clamped_to_surface(*surface, sx, sy, sx + 1, sy + 1);
-            if (area.left >= area.right || area.top >= area.bottom || !transfer_dib(c, *surface, area, dib_transfer::load))
-            {
-                return clr_invalid;
-            }
-            const auto pixel = get_surface_pixel(*surface, area.left, area.top);
+            const auto position = device_position(c, dc, x, y);
+            const auto pixel = get_surface_pixel(*surface, clamp_to_long(position.x + origin_x), clamp_to_long(position.y + origin_y));
             if (!pixel.has_value())
             {
                 return clr_invalid;
@@ -9888,6 +9985,13 @@ namespace sogen
         {
             return TRUE;
         }
+    }
+
+    void gdi::resize_window_surface(windows_emulator& emu, const window& root, gdi_bitmap_surface& surface)
+    {
+        auto& vcpu = emu.vcpu(0);
+        const syscall_context context{.win_emu = emu, .emu = vcpu.cpu, .vcpu = vcpu, .proc = emu.process};
+        syscalls::resize_window_surface(context, root, surface);
     }
 
 } // namespace sogen
