@@ -105,13 +105,15 @@ namespace sogen::test
     TEST_F(FileCompressionInformationTest, NetworkOpenReportsFileAndDirectoryMetadata)
     {
         const auto data = this->open_file(u"data.bin");
+        ASSERT_EQ(STATUS_SUCCESS, this->query(data, sizeof(FILE_STANDARD_INFORMATION), FileStandardInformation));
+        const auto standard = this->emu.memory.read_memory<FILE_STANDARD_INFORMATION>(this->buffer());
         for (const auto length : {56u, 64u})
         {
             ASSERT_EQ(STATUS_SUCCESS, this->query(data, length, FileNetworkOpenInformation));
             EXPECT_EQ(56u, this->status_block().read().Information);
             const auto info = this->emu.memory.read_memory<FILE_NETWORK_OPEN_INFORMATION>(this->buffer());
             EXPECT_EQ(5000, info.EndOfFile.QuadPart);
-            EXPECT_GE(info.AllocationSize.QuadPart, info.EndOfFile.QuadPart);
+            EXPECT_EQ(standard.AllocationSize.QuadPart, info.AllocationSize.QuadPart);
             EXPECT_EQ(FILE_ATTRIBUTE_ARCHIVE, info.FileAttributes);
             EXPECT_TRUE(this->is_untouched(this->buffer() + 56, 8));
         }

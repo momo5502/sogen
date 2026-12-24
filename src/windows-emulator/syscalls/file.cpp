@@ -755,6 +755,11 @@ namespace sogen
             return convert_timespec_to_filetime(ts);
         }
 
+        LONGLONG file_allocation_size(const LONGLONG end_of_file)
+        {
+            return static_cast<LONGLONG>(align_up(end_of_file, 512));
+        }
+
         void fill_network_open_information(FILE_NETWORK_OPEN_INFORMATION& info, const struct compat_stat& file_stat,
                                            const bool deterministic)
         {
@@ -762,7 +767,6 @@ namespace sogen
             info.LastAccessTime = get_file_time(deterministic, file_stat.st_atimespec);
             info.LastWriteTime = get_file_time(deterministic, file_stat.st_mtimespec);
             info.ChangeTime = info.LastWriteTime;
-            info.AllocationSize.QuadPart = static_cast<LONGLONG>(file_stat.st_size);
             info.EndOfFile.QuadPart = static_cast<LONGLONG>(file_stat.st_size);
             info.FileAttributes = file_attributes_for((file_stat.st_mode & S_IFDIR) != 0);
         }
@@ -1193,6 +1197,7 @@ namespace sogen
 
                     FILE_NETWORK_OPEN_INFORMATION info{};
                     fill_network_open_information(info, *file_stat, c.win_emu.uses_relative_time());
+                    info.AllocationSize.QuadPart = file_allocation_size(info.EndOfFile.QuadPart);
                     return write_information(file_information, &info, sizeof(info));
                 }
 
@@ -1373,7 +1378,7 @@ namespace sogen
                 if (f->handle)
                 {
                     i.EndOfFile.QuadPart = f->handle.size();
-                    i.AllocationSize.QuadPart = static_cast<LONGLONG>(align_up(i.EndOfFile.QuadPart, 512));
+                    i.AllocationSize.QuadPart = file_allocation_size(i.EndOfFile.QuadPart);
                 }
 
                 info.write(i);
@@ -1679,7 +1684,7 @@ namespace sogen
 
                 const auto file_size = is_directory ? 0LL : file_stat.st_size;
                 i.EndOfFile.QuadPart = file_size;
-                i.AllocationSize.QuadPart = static_cast<LONGLONG>(align_up(file_size, 512));
+                i.AllocationSize.QuadPart = file_allocation_size(file_size);
 
                 c.emu.write_memory(file_information, i);
 
@@ -2950,6 +2955,7 @@ namespace sogen
 
             file_information.access([&](FILE_NETWORK_OPEN_INFORMATION& info) {
                 fill_network_open_information(info, *file_stat_result, c.win_emu.uses_relative_time());
+                info.AllocationSize = info.EndOfFile;
             });
 
             return STATUS_SUCCESS;
