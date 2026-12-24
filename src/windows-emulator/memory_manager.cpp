@@ -493,8 +493,12 @@ namespace sogen
                                      ? get_untagged_pointer_address(source.data)
                                      : this->find_free_host_allocation_base(size, host_memory_start(highest_address), highest_address);
 
-        if (address < MIN_ALLOCATION_ADDRESS || address >= MAX_ALLOCATION_END_EXCL || size > MAX_ALLOCATION_END_EXCL - address ||
-            address + size - 1 > highest_address)
+        const auto within_guest_bounds = [&](const uint64_t candidate) {
+            return candidate >= MIN_ALLOCATION_ADDRESS && candidate < MAX_ALLOCATION_END_EXCL &&
+                   size <= MAX_ALLOCATION_END_EXCL - candidate && candidate + size - 1 <= highest_address;
+        };
+
+        if (!within_guest_bounds(address))
         {
             return 0;
         }
@@ -503,7 +507,7 @@ namespace sogen
         {
             const uint64_t in_place = get_untagged_pointer_address(source.data);
             if (source.buffer || uses_existing_host_mapping || !this->memory_->host_memory_can_stay_in_place() ||
-                !this->allocate_host_memory_at(in_place, size, source, permissions))
+                !within_guest_bounds(in_place) || !this->allocate_host_memory_at(in_place, size, source, permissions))
             {
                 return 0;
             }

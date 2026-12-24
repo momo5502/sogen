@@ -1578,14 +1578,14 @@ namespace sogen::umi
             if (!buffer.map_alias(reinterpret_cast<void*>(address), offset, size))
             {
                 this->aliased_host_mappings_.erase(entry);
-                this->reserve_guest_address_range(address, size);
+                this->restore_released_range(address, size);
                 return false;
             }
             if (umi_map_external(this->engine_, address, size, to_umi_permissions(permissions)) != result_ok)
             {
                 utils::shared_host_buffer::unmap_alias(reinterpret_cast<void*>(address));
                 this->aliased_host_mappings_.erase(entry);
-                this->reserve_guest_address_range(address, size);
+                this->restore_released_range(address, size);
                 return false;
             }
             return true;
@@ -1693,6 +1693,13 @@ namespace sogen::umi
             {
                 throw host_memory_collision();
             }
+        }
+
+        // map_shared_host_memory must answer bool, so reclaiming the range it released cannot throw the way
+        // reserve_guest_address_range does: a concurrent host allocation taking the freed range loses it, not the caller.
+        void restore_released_range(const uint64_t address, const size_t size) noexcept
+        {
+            (void)umi_reserve(this->engine_, address, size);
         }
 
 #ifdef _WIN32
