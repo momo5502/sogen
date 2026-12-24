@@ -166,7 +166,7 @@ namespace sogen::test
         auto [handle, win] = this->emu.process.windows.create(this->emu.memory);
         win.handle = handle.bits;
         win.thread_id = this->context().thread().id;
-        win.style = WS_VISIBLE;
+        win.style = WS_VISIBLE | WS_MAXIMIZE;
         win.host_surface_window = true;
         win.x = 100;
         win.y = 80;
@@ -182,7 +182,9 @@ namespace sogen::test
         };
         start();
         ASSERT_EQ(win.handle, this->emu.process.mouse_capture_window);
+        EXPECT_NE(0u, win.style & WS_MAXIMIZE);
         move();
+        EXPECT_EQ(0u, win.guest.read().dwStyle & WS_MAXIMIZE);
         this->emu.handle_ui_event({.window = win.handle,
                                    .message = WM_MOUSEMOVE,
                                    .wParam = MK_LBUTTON,
@@ -191,12 +193,14 @@ namespace sogen::test
         EXPECT_EQ(111, win.x);
         EXPECT_EQ(85, win.y);
         this->emu.handle_ui_event({.window = win.handle, .message = WM_KEYDOWN, .wParam = VK_ESCAPE});
+        EXPECT_NE(0u, win.guest.read().dwStyle & WS_MAXIMIZE);
         EXPECT_EQ(100, win.x);
         EXPECT_EQ(80, win.y);
         EXPECT_EQ(0u, this->emu.process.mouse_capture_window);
         start();
         move();
         this->emu.handle_ui_event({.window = win.handle, .message = WM_LBUTTONUP, .lParam = (10u << 16) | 20u});
+        EXPECT_EQ(0u, win.style & WS_MAXIMIZE);
         EXPECT_EQ(0u, this->emu.process.mouse_capture_window);
         move();
         EXPECT_EQ(110, win.x);

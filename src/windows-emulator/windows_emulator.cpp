@@ -3004,8 +3004,16 @@ namespace sogen
                 const auto move = *this->process.moving_window;
                 const auto x = cancel ? move.start.x : move.start.x + this->process.cursor_x - move.anchor.x;
                 const auto y = cancel ? move.start.y : move.start.y + this->process.cursor_y - move.anchor.y;
+                if (cancel && move.maximized && !(moving->style & WS_MAXIMIZE))
+                {
+                    this->resize_window_from_host(captured, true, moving->client_width(), moving->client_height());
+                }
                 if (moving->x != x || moving->y != y)
                 {
+                    if (!cancel && (moving->style & WS_MAXIMIZE) != 0)
+                    {
+                        this->resize_window_from_host(captured, false, moving->client_width(), moving->client_height());
+                    }
                     this->move_window_from_host(captured, x, y);
                     this->ui().set_window_rect(captured, {x, y, x + moving->width, y + moving->height});
                 }

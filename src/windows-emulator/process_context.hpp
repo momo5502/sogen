@@ -472,6 +472,7 @@ namespace sogen
         {
             POINT start;
             POINT anchor;
+            bool maximized;
         };
 
         std::optional<caption_move> moving_window{};

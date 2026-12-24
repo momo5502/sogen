@@ -1468,12 +1468,12 @@ namespace sogen
 
             case WM_SYSCOMMAND:
                 if ((w_param & 0xFFF0) == SC_MOVE && (c.proc.key_state[VK_LBUTTON] & 0x80) != 0 && c.proc.is_surface_root(win) &&
-                    win.host_surface_window && !c.proc.moving_window && (win.style & (WS_DISABLED | WS_MAXIMIZE)) == 0)
+                    win.host_surface_window && !c.proc.moving_window && (win.style & (WS_DISABLED | WS_MINIMIZE)) == 0)
                 {
                     c.win_emu.change_mouse_capture(win.handle);
                     const POINT anchor = l_param ? POINT{static_cast<int16_t>(l_param), static_cast<int16_t>(l_param >> 16)}
                                                  : POINT{c.proc.cursor_x, c.proc.cursor_y};
-                    c.proc.moving_window = process_context::caption_move{{win.x, win.y}, anchor};
+                    c.proc.moving_window = process_context::caption_move{{win.x, win.y}, anchor, (win.style & WS_MAXIMIZE) != 0};
                     c.thread().post_message(c.win_emu, {.window = win.handle, .message = WM_ENTERSIZEMOVE});
                 }
                 return 0;
