@@ -8,6 +8,24 @@ namespace sogen
 
     namespace syscalls
     {
+        NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context&, const emulator_pointer channel,
+                                                    const emulator_object<uint32_t> size, const emulator_pointer buffer)
+        {
+            if (!channel || !size || !buffer)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            if (!size.try_read())
+            {
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            // Win32k checks the input size before looking up the process or session connection.
+            // Sogen presents directly, so no guest DWM has registered a DirectComposition connection.
+            return STATUS_ACCESS_DENIED;
+        }
+
         NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, const handle surface_handle, const uint32_t flags,
                                                  const uint32_t /*window_mode*/, const uint8_t /*bind_flags*/,
                                                  const emulator_pointer binding_info, const emulator_object<uint64_t> binding_id)

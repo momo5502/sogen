@@ -10,6 +10,8 @@ namespace sogen::syscalls
     NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters2(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS2> enum_adapters);
+    NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context& c, emulator_pointer channel, emulator_object<uint32_t> size,
+                                                emulator_pointer buffer);
     NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
                                              uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
 }
@@ -62,6 +64,26 @@ namespace sogen::test
                 emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false},
                 emulator_callbacks{}, std::move(interfaces));
         }
+    }
+
+    TEST(DxgkSubmissionTest, ChannelRequiresACompositorConnectionEvenWithValidOutputs)
+    {
+        auto win_emu = make_emulator();
+        const syscall_context c{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = win_emu.process};
+        const auto address = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, address);
+        constexpr std::array<uint32_t, 4> inputs{0xABCD, 4095, 0x1234, 0x5678};
+        win_emu.memory.write_memory(address, inputs);
+        const auto create = [&](const uint64_t channel, const uint64_t size, const uint64_t buffer) {
+            return syscalls::handle_NtDCompositionCreateChannel(c, channel, {win_emu.memory, size}, buffer);
+        };
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(0, 1, address + 8));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 0, address + 8));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 1, 0));
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, create(address, 1, address + 8));
+        EXPECT_EQ(STATUS_ACCESS_DENIED, create(address, address + 4, address + 8));
+        EXPECT_EQ(STATUS_ACCESS_DENIED, create(1, address + 4, 1));
+        EXPECT_EQ(inputs, (win_emu.memory.read_memory<std::array<uint32_t, 4>>(address)));
     }
 
     TEST(DxgkSubmissionTest, FinishEventResetBeforeSchedulerPassStillCompletesSubmission)
