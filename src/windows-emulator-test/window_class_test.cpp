@@ -12,6 +12,7 @@ namespace sogen::syscalls
                                          emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> class_name,
                                          emulator_object<EMU_WNDCLASSEX> wnd_class_ex, emulator_pointer menu_name, BOOL ansi);
     emulator_pointer handle_NtUserSetClassLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong, BOOL Ansi);
+    uint16_t handle_NtUserSetWindowWord(const syscall_context& c, handle window, int index, uint16_t value);
 }
 
 namespace sogen::test
@@ -106,6 +107,48 @@ namespace sogen::test
             uint64_t menu_name_buffer{};
             uint64_t empty_menu_name_buffer{};
         };
+    }
+
+    TEST_F(WindowClassTest, WindowWordWritesOnlyTheRequestedExtraBytes)
+    {
+        const auto hwnd_handle = this->create_window();
+        auto* win = this->emu.process.windows.get(hwnd_handle);
+        ASSERT_NE(nullptr, win);
+        win->guest.access([&](USER_WINDOW& guest) {
+            guest.cbWndExtra = 5;
+            guest.wndExtraOffset = 2;
+            guest.pExtraBytes = this->storage;
+        });
+        this->emu.memory.write_memory(this->storage, uint64_t{0x8877665544332211});
+
+        EXPECT_EQ(0x5544u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, 5, 0xBEEF));
+        EXPECT_EQ(0u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, 6, 0xAAAA));
+        EXPECT_EQ(1413u, this->last_error());
+        EXPECT_EQ(0u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, 1, 0xAAAA));
+        EXPECT_EQ(1413u, this->last_error());
+        EXPECT_EQ(0x887766BEEF332211ull, this->emu.memory.read_memory<uint64_t>(this->storage));
+        EXPECT_EQ(0u, syscalls::handle_NtUserSetWindowWord(this->context, {}, 0, 1));
+        EXPECT_EQ(1400u, this->last_error());
+    }
+
+    TEST_F(WindowClassTest, WindowWordUpdatesTheLowWordOfStyleAndSignedUserData)
+    {
+        const auto hwnd_handle = this->create_window();
+        auto* win = this->emu.process.windows.get(hwnd_handle);
+        ASSERT_NE(nullptr, win);
+        win->style = WS_CHILD | 0x1234;
+        win->guest.access([&](USER_WINDOW& guest) {
+            guest.dwStyle = win->style;
+            guest.userData = 0x1234567887654321ull;
+        });
+
+        EXPECT_EQ(0x4321u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, GWLP_USERDATA, 0xA0B1));
+        EXPECT_EQ(0xFFFFFFFF8765A0B1ull, win->guest.read().userData);
+        EXPECT_EQ(0x1234u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, GWL_STYLE, 0xABCD));
+        EXPECT_EQ(WS_CHILD | 0xABCD, win->style);
+        EXPECT_EQ(win->style, win->guest.read().dwStyle);
+        EXPECT_EQ(0u, syscalls::handle_NtUserSetWindowWord(this->context, hwnd_handle, GWLP_ID, 1));
+        EXPECT_EQ(1413u, this->last_error());
     }
 
     TEST_F(WindowClassTest, ClassObjectCarriesTheRegisteredValues)
