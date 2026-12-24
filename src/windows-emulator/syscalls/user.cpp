@@ -8214,6 +8214,51 @@ namespace sogen
             return 0;
         }
 
+        uint16_t handle_NtUserSetWindowWord(const syscall_context& c, const handle window_handle, const int index, const uint16_t value)
+        {
+            constexpr DWORD error_invalid_window_handle = 1400;
+            constexpr DWORD error_invalid_index = 1413;
+            auto* win = c.proc.windows.get(window_handle);
+            if (!win)
+            {
+                set_guest_last_error(c, error_invalid_window_handle);
+                return 0;
+            }
+
+            if (index == GWL_STYLE)
+            {
+                const auto previous = static_cast<uint16_t>(win->style);
+                win->style = (win->style & 0xFFFF0000u) | value;
+                win->guest.access([&](USER_WINDOW& guest) { guest.dwStyle = win->style; });
+                return previous;
+            }
+
+            if (index == GWLP_USERDATA)
+            {
+                uint16_t previous{};
+                win->guest.access([&](USER_WINDOW& guest) {
+                    previous = static_cast<uint16_t>(guest.userData);
+                    const auto updated = static_cast<int32_t>((guest.userData & 0xFFFF0000u) | value);
+                    guest.userData = static_cast<uint64_t>(updated);
+                });
+                return previous;
+            }
+
+            const auto guest = win->guest.read();
+            const auto offset = static_cast<uint32_t>(index);
+            if (index < 0 || offset < guest.wndExtraOffset || (offset - guest.wndExtraOffset) + sizeof(value) > guest.cbWndExtra ||
+                !guest.pExtraBytes)
+            {
+                set_guest_last_error(c, error_invalid_index);
+                return 0;
+            }
+
+            const auto address = guest.pExtraBytes + (offset - guest.wndExtraOffset);
+            const auto previous = c.win_emu.memory.read_memory<uint16_t>(address);
+            c.win_emu.memory.write_memory(address, value);
+            return previous;
+        }
+
         emulator_pointer handle_NtUserSetWindowLongPtr(const syscall_context& c, handle hWnd, int nIndex, emulator_pointer dwNewLong,
                                                        BOOL /*Ansi*/)
         {
