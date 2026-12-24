@@ -1827,25 +1827,37 @@ namespace sogen
                 int dy = -std::abs(y1 - y0);
                 const int sy = y0 < y1 ? 1 : -1;
                 int err = dx + dy;
-                auto start_x = x0;
+                bool row_dirty = false;
+                int row_min_x = x0;
+                int row_max_x = x0;
+                int row_y = y0;
                 const auto flush_row = [&] {
-                    if (surface.guest_bits)
+                    if (row_dirty && surface.guest_bits)
                     {
-                        const auto row = clamped_to_surface(surface, std::min(start_x, x0), y0,
-                                                            static_cast<int64_t>(std::max(start_x, x0)) + 1, static_cast<int64_t>(y0) + 1);
+                        const auto row = clamped_to_surface(surface, row_min_x, row_y, static_cast<int64_t>(row_max_x) + 1,
+                                                            static_cast<int64_t>(row_y) + 1);
                         transfer_dib(c, surface, row, dib_transfer::store);
                     }
+                    row_dirty = false;
                 };
 
                 while (x0 != x1 || y0 != y1)
                 {
                     set_clipped_pixel(surface, visible, x0, y0, color);
+                    if (row_dirty)
+                    {
+                        row_min_x = std::min(row_min_x, x0);
+                        row_max_x = std::max(row_max_x, x0);
+                    }
+                    else
+                    {
+                        row_dirty = true;
+                        row_min_x = x0;
+                        row_max_x = x0;
+                        row_y = y0;
+                    }
 
                     const int e2 = err * 2;
-                    if (e2 <= dx)
-                    {
-                        flush_row();
-                    }
                     if (e2 >= dy)
                     {
                         err += dy;
@@ -1855,7 +1867,7 @@ namespace sogen
                     {
                         err += dx;
                         y0 += sy;
-                        start_x = x0;
+                        flush_row();
                     }
                 }
 

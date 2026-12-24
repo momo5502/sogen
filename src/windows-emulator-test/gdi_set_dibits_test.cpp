@@ -240,6 +240,27 @@ namespace sogen::test
         }
     }
 
+    TEST_F(GdiSetDIBitsTest, LineToLeavesItsUndrawnEndpointPixelInGuestMemory)
+    {
+        const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
+        const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, 0, 0, this->info, 0,
+                                                                   sizeof(EMU_BITMAPINFOHEADER), 0, 0, bits_output);
+        ASSERT_NE(0u, bitmap);
+        syscalls::handle_NtGdiSelectBitmap(this->context(), this->dc, make_handle(bitmap));
+        const auto pixels = bits_output.read();
+
+        constexpr uint32_t endpoint_sentinel = 0x00ABCDEF;
+        const std::array<uint32_t, 4> seeded{endpoint_sentinel, endpoint_sentinel, endpoint_sentinel, endpoint_sentinel};
+        this->emu.memory.write_memory(pixels, seeded.data(), sizeof(seeded));
+
+        ASSERT_TRUE(syscalls::handle_NtGdiLineTo(this->context(), this->dc, 3, 0));
+
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(pixels + 0 * sizeof(uint32_t)) & 0xFFFFFFu);
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(pixels + 1 * sizeof(uint32_t)) & 0xFFFFFFu);
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(pixels + 2 * sizeof(uint32_t)) & 0xFFFFFFu);
+        EXPECT_EQ(endpoint_sentinel, this->emu.memory.read_memory<uint32_t>(pixels + 3 * sizeof(uint32_t)) & 0xFFFFFFu);
+    }
+
     TEST_F(GdiSetDIBitsTest, SourceColumnsLeftOfTheDibAreNotDrawn)
     {
         EXPECT_EQ(1, this->set_dibits(0, 6, -2));
