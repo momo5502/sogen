@@ -1899,6 +1899,18 @@ namespace sogen
                 while (x0 != x1 || y0 != y1)
                 {
                     set_clipped_pixel(surface, visible, x0, y0, color);
+                    if (row_dirty)
+                    {
+                        row_min_x = std::min(row_min_x, x0);
+                        row_max_x = std::max(row_max_x, x0);
+                    }
+                    else
+                    {
+                        row_dirty = true;
+                        row_min_x = x0;
+                        row_max_x = x0;
+                        row_y = y0;
+                    }
 
                     const int e2 = err * 2;
                     if (e2 <= dx)
@@ -1917,6 +1929,8 @@ namespace sogen
                         start_x = x0;
                     }
                 }
+
+                flush_row();
             }
 
             bool point_in_rect(const int x, const int y, const RECT* clip)
@@ -4703,7 +4717,7 @@ namespace sogen
             {
                 return 0;
             }
-            const auto& surface = it->second;
+            auto& surface = it->second;
 
             // With a buffer, the caller's header describes the requested format, and a negative height asks for top-down rows.
             int32_t requested_height = 0;
@@ -4756,6 +4770,15 @@ namespace sogen
                     break;
                 }
                 const uint32_t src_y = top_down ? dib_row : surface.height - 1 - dib_row;
+                if (!transfer_dib(c, surface,
+                                  RECT{.left = 0,
+                                       .top = static_cast<LONG>(src_y),
+                                       .right = static_cast<LONG>(surface.width),
+                                       .bottom = static_cast<LONG>(src_y + 1)},
+                                  dib_transfer::load))
+                {
+                    return static_cast<int>(copied);
+                }
                 const std::span source{surface.pixels.data() + (static_cast<size_t>(src_y) * surface.width), surface.width};
                 if (bit_count == 32)
                 {

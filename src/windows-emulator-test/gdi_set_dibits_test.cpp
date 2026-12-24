@@ -26,6 +26,10 @@ namespace sogen::syscalls
                                           emulator_object<emulator_pointer> bits);
     uint32_t handle_NtGdiExtGetObjectW(const syscall_context& c, uint32_t handle_value, uint32_t size, emulator_pointer buffer);
     uint32_t handle_NtGdiGetDeviceCaps(const syscall_context& c, hdc dc, uint32_t index);
+    BOOL handle_NtGdiBitBlt(const syscall_context& c, hdc dst_dc, int x_dst, int y_dst, int width, int height, hdc src_dc, int x_src,
+                            int y_src, DWORD rop, DWORD cr_back_color, FLONG fl);
+    int handle_NtGdiGetDIBitsInternal(const syscall_context& c, hdc dc, handle bitmap, uint32_t start_scan, uint32_t scan_lines,
+                                      emulator_pointer bits, emulator_pointer info, uint32_t usage, uint32_t max_bits, uint32_t max_info);
 }
 
 namespace sogen::test
@@ -98,6 +102,166 @@ namespace sogen::test
             emulator_pointer info{};
             emulator_pointer bits{};
         };
+    }
+
+    TEST_F(GdiSetDIBitsTest, GetDibitsLoadsOnlyRowsThatFitTheOutput)
+    {
+        const auto output = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        for (const LONG height : {3, -3})
+        {
+            const EMU_BITMAPINFOHEADER header{.biSize = sizeof(EMU_BITMAPINFOHEADER),
+                                              .biWidth = 1024,
+                                              .biHeight = height,
+                                              .biPlanes = 1,
+                                              .biBitCount = 32,
+                                              .biCompression = 0,
+                                              .biSizeImage = 0,
+                                              .biXPelsPerMeter = 0,
+                                              .biYPelsPerMeter = 0,
+                                              .biClrUsed = 0,
+                                              .biClrImportant = 0};
+            this->emu.memory.write_memory(this->info, header);
+            const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
+            const auto bitmap =
+                syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, 0, 0, this->info, 0, sizeof(header), 0, 0, bits_output);
+            ASSERT_NE(0u, bitmap);
+            const auto pixels = bits_output.read();
+            ASSERT_TRUE(this->emu.memory.decommit_memory(pixels + 0x1000, 0x2000));
+            this->emu.memory.write_memory(pixels, 0x00112233u);
+            this->emu.memory.write_memory(pixels + 4092, 0x00445566u);
+            EXPECT_EQ(1, syscalls::handle_NtGdiGetDIBitsInternal(this->context(), this->dc, make_handle(bitmap), 0, 3, output, this->info,
+                                                                 0, 0x1000, sizeof(header)));
+            EXPECT_EQ(0x00112233u, this->emu.memory.read_memory<uint32_t>(output));
+            EXPECT_EQ(0x00445566u, this->emu.memory.read_memory<uint32_t>(output + 4092));
+        }
+    }
+
+    TEST_F(GdiSetDIBitsTest, GetDibitsRefreshesBitsOutsideAnEarlierBlit)
+    {
+        for (const LONG height : {2, -2})
+        {
+            for (const LONG output_height : {2, -2})
+            {
+                const EMU_BITMAPINFOHEADER header{.biSize = sizeof(EMU_BITMAPINFOHEADER),
+                                                  .biWidth = 4,
+                                                  .biHeight = height,
+                                                  .biPlanes = 1,
+                                                  .biBitCount = 32,
+                                                  .biCompression = 0,
+                                                  .biSizeImage = 0,
+                                                  .biXPelsPerMeter = 0,
+                                                  .biYPelsPerMeter = 0,
+                                                  .biClrUsed = 0,
+                                                  .biClrImportant = 0};
+                this->emu.memory.write_memory(this->info, header);
+                const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
+                const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, 0, 0, this->info, 0, sizeof(header),
+                                                                           0, 0, bits_output);
+                ASSERT_NE(0u, bitmap);
+                const auto src_dc = static_cast<hdc>(syscalls::handle_NtGdiCreateCompatibleDC(this->context(), 0));
+                ASSERT_NE(0u, src_dc);
+                const auto old_bitmap = syscalls::handle_NtGdiSelectBitmap(this->context(), src_dc, make_handle(bitmap));
+                const std::array<uint32_t, 8> pixels{0x00112233, 0x00445566, 0x00778899, 0x00AABBCC,
+                                                     0x00010203, 0x00040506, 0x00070809, 0x000A0B0C};
+                this->emu.memory.write_memory(bits_output.read(), pixels.data(), sizeof(pixels));
+                ASSERT_TRUE(syscalls::handle_NtGdiBitBlt(this->context(), this->dc, 0, 0, 1, 1, src_dc, 1, 0, 0x00CC0020, 0, 0));
+                syscalls::handle_NtGdiSelectBitmap(this->context(), src_dc, make_handle(old_bitmap));
+                auto output_header = header;
+                output_header.biHeight = output_height;
+                this->emu.memory.write_memory(this->info + 0x300, output_header);
+                ASSERT_EQ(2, syscalls::handle_NtGdiGetDIBitsInternal(this->context(), src_dc, make_handle(bitmap), 0, 2, this->info + 0x400,
+                                                                     this->info + 0x300, 0, sizeof(pixels), sizeof(header)));
+                std::array<uint32_t, 8> actual{};
+                this->emu.memory.read_memory(this->info + 0x400, actual.data(), sizeof(actual));
+                for (size_t y = 0; y < 2; ++y)
+                {
+                    const auto src_row = (height < 0) == (output_height < 0) ? y : 1 - y;
+                    for (size_t x = 0; x < 4; ++x)
+                    {
+                        EXPECT_EQ(pixels[src_row * 4 + x], actual[y * 4 + x]) << height << "/" << output_height << ":" << x << "," << y;
+                    }
+                }
+            }
+        }
+    }
+
+    TEST_F(GdiSetDIBitsTest, ClippedDrawPreservesPaddingAndAdjacentPixelsInBottomUp24BitDib)
+    {
+        const EMU_BITMAPINFOHEADER header{.biSize = sizeof(EMU_BITMAPINFOHEADER),
+                                          .biWidth = 3,
+                                          .biHeight = 2,
+                                          .biPlanes = 1,
+                                          .biBitCount = 24,
+                                          .biCompression = 0,
+                                          .biSizeImage = 0,
+                                          .biXPelsPerMeter = 0,
+                                          .biYPelsPerMeter = 0,
+                                          .biClrUsed = 0,
+                                          .biClrImportant = 0};
+        this->emu.memory.write_memory(this->info, header);
+        const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
+        const auto bitmap =
+            syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, 0, 0, this->info, 0, sizeof(header), 0, 0, bits_output);
+        ASSERT_NE(0u, bitmap);
+        syscalls::handle_NtGdiSelectBitmap(this->context(), this->dc, make_handle(bitmap));
+        std::array<uint8_t, 24> expected{};
+        expected.fill(0x35);
+        this->emu.memory.write_memory(bits_output.read(), expected.data(), expected.size());
+        constexpr DWORD dst_invert = 0x00550009;
+        ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), this->dc, 2, -1, 3, 2, dst_invert));
+        ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), this->dc, 0, 0, 0, 0, 0, 0, 0, 0));
+        expected[18] = expected[19] = expected[20] = 0xCA;
+        std::array<uint8_t, 24> actual{};
+        this->emu.memory.read_memory(bits_output.read(), actual.data(), actual.size());
+        EXPECT_EQ(expected, actual);
+    }
+
+    TEST_F(GdiSetDIBitsTest, DirectDrawsUpdateGuestDibPixelsAcrossCalls)
+    {
+        const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
+        const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, 0, 0, this->info, 0,
+                                                                   sizeof(EMU_BITMAPINFOHEADER), 0, 0, bits_output);
+        ASSERT_NE(0u, bitmap);
+        syscalls::handle_NtGdiSelectBitmap(this->context(), this->dc, make_handle(bitmap));
+        const auto pixels = bits_output.read();
+        this->emu.memory.write_memory(pixels, k_dib_row.data(), sizeof(k_dib_row));
+
+        constexpr DWORD whiteness = 0x00FF0062;
+        const std::array<int32_t, 6> entry{2, 0, 1, 1, 0, 0};
+        this->emu.memory.write_memory(this->bits, entry.data(), sizeof(entry));
+        ASSERT_TRUE(syscalls::handle_NtGdiLineTo(this->context(), this->dc, 1, 0));
+        ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), this->dc, 1, 0, 1, 1, whiteness));
+        ASSERT_TRUE(syscalls::handle_NtGdiPolyPatBlt(this->context(), this->dc, whiteness, this->bits, 1, 0));
+
+        constexpr UINT opaque = 0x2;
+        this->emu.memory.write_memory(this->bits, RECT{3, 0, 4, 1});
+        ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), this->dc, 0, 0, opaque, this->bits, 0, 0, 0, 0));
+        for (size_t x = 0; x < k_dib_row.size(); ++x)
+        {
+            const auto pixel = this->emu.memory.read_memory<uint32_t>(pixels + x * sizeof(uint32_t));
+            EXPECT_EQ(x == 0 ? 0u : 0xFFFFFFu, pixel & 0xFFFFFFu) << "column " << x;
+        }
+    }
+
+    TEST_F(GdiSetDIBitsTest, LineToLeavesItsUndrawnEndpointPixelInGuestMemory)
+    {
+        const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
+        const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, 0, 0, this->info, 0,
+                                                                   sizeof(EMU_BITMAPINFOHEADER), 0, 0, bits_output);
+        ASSERT_NE(0u, bitmap);
+        syscalls::handle_NtGdiSelectBitmap(this->context(), this->dc, make_handle(bitmap));
+        const auto pixels = bits_output.read();
+
+        constexpr uint32_t endpoint_sentinel = 0x00ABCDEF;
+        const std::array<uint32_t, 4> seeded{endpoint_sentinel, endpoint_sentinel, endpoint_sentinel, endpoint_sentinel};
+        this->emu.memory.write_memory(pixels, seeded.data(), sizeof(seeded));
+
+        ASSERT_TRUE(syscalls::handle_NtGdiLineTo(this->context(), this->dc, 3, 0));
+
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(pixels + 0 * sizeof(uint32_t)) & 0xFFFFFFu);
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(pixels + 1 * sizeof(uint32_t)) & 0xFFFFFFu);
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(pixels + 2 * sizeof(uint32_t)) & 0xFFFFFFu);
+        EXPECT_EQ(endpoint_sentinel, this->emu.memory.read_memory<uint32_t>(pixels + 3 * sizeof(uint32_t)) & 0xFFFFFFu);
     }
 
     TEST_F(GdiSetDIBitsTest, SourceColumnsLeftOfTheDibAreNotDrawn)
