@@ -18,6 +18,9 @@ namespace sogen::syscalls
                                               uint32_t transform_coordinates, uint64_t color_transform);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
+    BOOL handle_NtGdiPatBlt(const syscall_context& c, hdc dc, LONG x, LONG y, LONG width, LONG height, DWORD rop);
+    BOOL handle_NtGdiExtTextOutW(const syscall_context& c, hdc dc, LONG x, LONG y, UINT options, emulator_pointer rect,
+                                 emulator_pointer text, UINT count, emulator_pointer dx, DWORD code_page);
     uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, hdc dc, uint64_t section_app, uint32_t offset, emulator_pointer info,
                                           uint32_t usage, uint32_t header_size, uint32_t flags, uint64_t color_space,
                                           emulator_object<emulator_pointer> bits);
@@ -165,6 +168,14 @@ namespace sogen::test
             this->emu.memory.write_memory(this->bits + 36, 0x11223344u);
             this->emu.memory.write_memory(output, 0xFFFFFFFFu);
             EXPECT_EQ(0x102030u, syscalls::handle_NtGdiSetPixel(this->context(), memory_dc, 1, 1, 0x102030));
+            constexpr DWORD whiteness = 0x00FF0062;
+            ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), memory_dc, 2, 1, 1, 1, whiteness));
+            EXPECT_EQ(0xFFFFFFu, this->emu.memory.read_memory<uint32_t>(this->bits + 40) & 0xFFFFFFu);
+            this->emu.memory.write_memory(this->bits + 12, 0u);
+            this->emu.memory.write_memory(this->info + 0x500, RECT{3, 0, 4, 1});
+            ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), memory_dc, 0, 0, 0x2, this->info + 0x500, 0, 0, 0, 0));
+            EXPECT_EQ(0xFFFFFFu, this->emu.memory.read_memory<uint32_t>(this->bits + 12) & 0xFFFFFFu);
+            EXPECT_EQ(0xFFFFFFu, syscalls::handle_NtGdiGetPixel(this->context(), memory_dc, 2, 1));
             EXPECT_TRUE(syscalls::handle_NtGdiEndGdiRendering(this->context(), bitmap, FALSE, output, 0));
             EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(output));
             EXPECT_EQ(0x00302010u, this->emu.memory.read_memory<uint32_t>(this->bits + 36));
@@ -185,6 +196,24 @@ namespace sogen::test
             EXPECT_EQ(0xAABBCCDDu, this->emu.memory.read_memory<uint32_t>(this->bits + 36));
             EXPECT_FALSE(syscalls::handle_NtGdiBeginGdiRendering(this->context(), bitmap, FALSE, 0));
         }
+    }
+
+    TEST_F(GdiSetDIBitsTest, PixelAccessDoesNotDependOnUnrelatedMemoryDcPages)
+    {
+        const auto pixels = this->emu.memory.allocate_memory(0x4000, memory_permission::read_write);
+        const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create{this->emu.memory, this->info + 0x200};
+        create.write({.pMemory = pixels, .Format = 21, .Width = 2048, .Height = 2, .Pitch = 8192});
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
+        const auto handles = create.read();
+        const auto memory_dc = static_cast<hdc>(handles.hDc);
+        ASSERT_TRUE(this->emu.memory.decommit_memory(pixels, 0x3000));
+        this->emu.memory.write_memory(pixels + 0x3000, 0x00112233u);
+        EXPECT_EQ(0x332211u, syscalls::handle_NtGdiGetPixel(this->context(), memory_dc, 1024, 1));
+        ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), memory_dc, 1024, 1, 1, 1, 0x00550009));
+        EXPECT_EQ(0xEEDDCCu, this->emu.memory.read_memory<uint32_t>(pixels + 0x3000) & 0xFFFFFFu);
+        const emulator_object<EMU_D3DKMT_DESTROYDCFROMMEMORY> destroy{this->emu.memory, this->info + 0x300};
+        destroy.write({.hDc = handles.hDc, .hBitmap = handles.hBitmap});
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIDestroyDCFromMemory(this->context(), destroy));
     }
 
     TEST_F(GdiSetDIBitsTest, MemoryDcRejectsIncompatiblePixelLayouts)
