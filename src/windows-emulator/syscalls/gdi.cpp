@@ -4688,7 +4688,10 @@ namespace sogen
                 }
                 const uint32_t src_y = top_down ? dib_row : surface.height - 1 - dib_row;
                 if (!transfer_dib(c, surface,
-                                  RECT{0, static_cast<LONG>(src_y), static_cast<LONG>(surface.width), static_cast<LONG>(src_y + 1)},
+                                  RECT{.left = 0,
+                                       .top = static_cast<LONG>(src_y),
+                                       .right = static_cast<LONG>(surface.width),
+                                       .bottom = static_cast<LONG>(src_y + 1)},
                                   dib_transfer::load))
                 {
                     return static_cast<int>(copied);
@@ -4793,7 +4796,8 @@ namespace sogen
                                               const auto src_x = static_cast<uint32_t>(x_src + (x - left));
                                               out[x] = dib_pixel_to_bgra32(row, src_x, bit_count, palette);
                                           }
-                                          transfer_dib(c, *surface, RECT{x_begin, y, x_end, y + 1}, dib_transfer::store);
+                                          transfer_dib(c, *surface, RECT{.left = x_begin, .top = y, .right = x_end, .bottom = y + 1},
+                                                       dib_transfer::store);
                                       });
                 ++copied;
             }
@@ -4889,7 +4893,7 @@ namespace sogen
 
                 visible.for_each_span(clamped_to_surface(*surface, left, out_y, left + dst_w, out_y + 1),
                                       [&](const LONG x_begin, const LONG x_end, const LONG y) {
-                                          const RECT area{x_begin, y, x_end, y + 1};
+                                          const RECT area{.left = x_begin, .top = y, .right = x_end, .bottom = y + 1};
                                           if (!transfer_dib(c, *surface, area, dib_transfer::load))
                                           {
                                               return;
@@ -9558,7 +9562,8 @@ namespace sogen
             const auto bgra = colorref_to_bgra(color);
             set_surface_pixel(*surface, surface_x, surface_y, bgra);
             accumulate_drawing_bounds(c, dc, x, y, static_cast<int64_t>(x) + 1, static_cast<int64_t>(y) + 1);
-            transfer_dib(c, *surface, RECT{surface_x, surface_y, surface_x + 1, surface_y + 1}, dib_transfer::store);
+            transfer_dib(c, *surface, RECT{.left = surface_x, .top = surface_y, .right = surface_x + 1, .bottom = surface_y + 1},
+                         dib_transfer::store);
             present_win_surface(c, present_handle, surface);
 
             return bgra_to_colorref(bgra);
