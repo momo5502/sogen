@@ -809,7 +809,8 @@ namespace sogen
         UINT64 confirmationCookie;
         UINT64 CompositionSyncKey;
         RECT ScrollRect;
-        POINT ScrollOffset;
+        LONG ScrollOffsetX;
+        LONG ScrollOffsetY;
         UINT32 PresentCount;
         float RevealColor[4];
         UINT32 Rotation;
