@@ -1138,7 +1138,7 @@ namespace sogen
                     continue;
                 }
                 auto origin = parent_origin;
-                auto* ancestor = child;
+                const auto* ancestor = child;
                 for (size_t depth = 1; ancestor && depth < proc.windows.size() && !proc.is_surface_root(*ancestor); ++depth)
                 {
                     origin.x += ancestor->client_x();
@@ -1146,7 +1146,7 @@ namespace sogen
                     ancestor = proc.windows.get(ancestor->parent_handle);
                     if (ancestor == &parent)
                     {
-                        layers.push_back({depth, origin, child, &frame});
+                        layers.push_back({.depth = depth, .origin = origin, .child = child, .frame = &frame});
                         break;
                     }
                 }
