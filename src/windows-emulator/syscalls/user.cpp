@@ -1467,14 +1467,25 @@ namespace sogen
                 return HTCLIENT;
 
             case WM_SYSCOMMAND:
-                if ((w_param & 0xFFF0) == SC_MOVE && (c.proc.key_state[VK_LBUTTON] & 0x80) != 0 && c.proc.is_surface_root(win) &&
-                    win.host_surface_window && !c.proc.moving_window && (win.style & (WS_DISABLED | WS_MINIMIZE)) == 0)
+                if ((w_param & 0xFFF0) == SC_MOVE && c.proc.is_surface_root(win) && win.host_surface_window && !c.proc.moving_window &&
+                    (win.style & (WS_DISABLED | WS_MINIMIZE)) == 0)
                 {
+                    const auto release = (w_param & 0xF) == HTCAPTION ? c.thread().take_caption_release(c.proc, win.handle) : std::nullopt;
+                    if (!release && (c.proc.key_state[VK_LBUTTON] & 0x80) == 0)
+                    {
+                        return 0;
+                    }
                     c.win_emu.change_mouse_capture(win.handle);
-                    const POINT anchor = l_param ? POINT{static_cast<int16_t>(l_param), static_cast<int16_t>(l_param >> 16)}
-                                                 : POINT{c.proc.cursor_x, c.proc.cursor_y};
+                    const auto position = l_param ? l_param : c.thread().current_message_position;
+                    const POINT anchor = position || release ? POINT{static_cast<int16_t>(position), static_cast<int16_t>(position >> 16)}
+                                                             : POINT{c.proc.cursor_x, c.proc.cursor_y};
                     c.proc.moving_window = process_context::caption_move{{win.x, win.y}, anchor, (win.style & WS_MAXIMIZE) != 0};
                     c.thread().post_message(c.win_emu, {.window = win.handle, .message = WM_ENTERSIZEMOVE});
+                    if (release)
+                    {
+                        c.win_emu.update_caption_move(win, *release, false);
+                        c.win_emu.change_mouse_capture(0);
+                    }
                 }
                 return 0;
 

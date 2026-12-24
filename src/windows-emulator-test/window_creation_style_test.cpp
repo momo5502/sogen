@@ -216,6 +216,66 @@ namespace sogen::test
         EXPECT_EQ(4, exits());
     }
 
+    TEST_F(WindowCreationStyleTest, CaptionMoveUsesQueuedChildReleaseAndLeavesNextClickAlone)
+    {
+        auto& proc = this->emu.process;
+        auto& thread = this->context().thread();
+        auto [handle, win] = proc.windows.create(this->emu.memory);
+        win.handle = handle.bits;
+        win.thread_id = thread.id;
+        win.style = WS_VISIBLE | WS_MAXIMIZE;
+        win.host_surface_window = true;
+        win.x = 100;
+        win.y = 80;
+        win.width = 300;
+        win.height = 200;
+        auto [child_handle, child] = proc.windows.create(this->emu.memory);
+        child.handle = child_handle.bits;
+        child.thread_id = thread.id;
+        child.parent_handle = win.handle;
+        child.style = WS_VISIBLE | WS_CHILD;
+        child.width = 220;
+        child.height = 60;
+        const auto pointer = [&](const UINT message, const int x) {
+            this->emu.handle_ui_event({.window = win.handle,
+                                       .message = message,
+                                       .wParam = message == WM_LBUTTONUP ? 0u : MK_LBUTTON,
+                                       .lParam = (10u << 16) | static_cast<uint32_t>(x)});
+        };
+        pointer(WM_LBUTTONDOWN, 20);
+        pointer(WM_MOUSEMOVE, 40);
+        pointer(WM_LBUTTONUP, 55);
+        pointer(WM_LBUTTONDOWN, 80);
+        pointer(WM_LBUTTONUP, 81);
+        const auto pop = [&] {
+            return thread.peek_pending_message(this->emu, win.handle, WM_MOUSEMOVE, WM_LBUTTONUP, message_retrieval_mode::remove);
+        };
+        const emulator_object<msg> press{this->emu.memory, this->storage + 0x500};
+        ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(this->context(), press, win.handle, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE));
+        ASSERT_EQ(child.handle, press.read().window);
+        const auto command = [&] {
+            syscalls::handle_NtUserMessageCall(this->context(), win.handle, WM_SYSCOMMAND, SC_MOVE | HTCAPTION, 0, this->storage + 0x500,
+                                               FNID_DEFWINDOW, FALSE);
+        };
+        command();
+        EXPECT_EQ(135, win.x);
+        EXPECT_EQ(80, win.y);
+        EXPECT_EQ(0u, win.style & WS_MAXIMIZE);
+        EXPECT_EQ(0u, proc.mouse_capture_window);
+        const auto next = pop();
+        ASSERT_TRUE(next);
+        EXPECT_EQ(WM_LBUTTONDOWN, next->message);
+        EXPECT_EQ(180, next->pt.x);
+        const auto up = pop();
+        ASSERT_TRUE(up);
+        EXPECT_EQ(WM_LBUTTONUP, up->message);
+        EXPECT_FALSE(pop());
+        command();
+        EXPECT_EQ(135, win.x);
+        EXPECT_EQ(1, std::ranges::count(thread.message_queue, WM_ENTERSIZEMOVE, &msg::message));
+        EXPECT_EQ(1, std::ranges::count(thread.message_queue, WM_EXITSIZEMOVE, &msg::message));
+    }
+
     TEST_F(WindowCreationStyleTest, AnOverlappedWindowGetsACaptionAndClipsSiblings)
     {
         EXPECT_EQ(static_cast<DWORD>(WS_CAPTION | WS_CLIPSIBLINGS), this->style_after_creation(WS_OVERLAPPED));

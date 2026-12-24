@@ -2775,6 +2775,26 @@ namespace sogen
         return resolved;
     }
 
+    void windows_emulator::update_caption_move(const window& moving, const POINT cursor, const bool cancel)
+    {
+        const auto move = *this->process.moving_window;
+        const auto x = cancel ? move.start.x : move.start.x + cursor.x - move.anchor.x;
+        const auto y = cancel ? move.start.y : move.start.y + cursor.y - move.anchor.y;
+        if (cancel && move.maximized && !(moving.style & WS_MAXIMIZE))
+        {
+            this->resize_window_from_host(moving.handle, true, moving.client_width(), moving.client_height());
+        }
+        if (moving.x != x || moving.y != y)
+        {
+            if (!cancel && (moving.style & WS_MAXIMIZE) != 0)
+            {
+                this->resize_window_from_host(moving.handle, false, moving.client_width(), moving.client_height());
+            }
+            this->move_window_from_host(moving.handle, x, y);
+            this->ui().set_window_rect(moving.handle, {x, y, x + moving.width, y + moving.height});
+        }
+    }
+
     void windows_emulator::change_mouse_capture(const hwnd window)
     {
         const auto previous = this->process.mouse_capture_window;
@@ -3001,22 +3021,7 @@ namespace sogen
             const bool release = event.message == WM_LBUTTONUP;
             if (moving && (event.message == WM_MOUSEMOVE || release || cancel))
             {
-                const auto move = *this->process.moving_window;
-                const auto x = cancel ? move.start.x : move.start.x + this->process.cursor_x - move.anchor.x;
-                const auto y = cancel ? move.start.y : move.start.y + this->process.cursor_y - move.anchor.y;
-                if (cancel && move.maximized && !(moving->style & WS_MAXIMIZE))
-                {
-                    this->resize_window_from_host(captured, true, moving->client_width(), moving->client_height());
-                }
-                if (moving->x != x || moving->y != y)
-                {
-                    if (!cancel && (moving->style & WS_MAXIMIZE) != 0)
-                    {
-                        this->resize_window_from_host(captured, false, moving->client_width(), moving->client_height());
-                    }
-                    this->move_window_from_host(captured, x, y);
-                    this->ui().set_window_rect(captured, {x, y, x + moving->width, y + moving->height});
-                }
+                this->update_caption_move(*moving, {this->process.cursor_x, this->process.cursor_y}, cancel);
                 if (release || cancel)
                 {
                     this->change_mouse_capture(0);
