@@ -1097,6 +1097,70 @@ namespace sogen
         }
     }
 
+    namespace
+    {
+        void composite_frame(gdi_bitmap_surface& target, const gdi_bitmap_surface& frame, const POINT origin, gdi::clip_region visible)
+        {
+            visible.intersect(
+                {.left = origin.x,
+                 .top = origin.y,
+                 .right = static_cast<LONG>(std::min<int64_t>(target.width, static_cast<int64_t>(origin.x) + frame.width)),
+                 .bottom = static_cast<LONG>(std::min<int64_t>(target.height, static_cast<int64_t>(origin.y) + frame.height))});
+            for (const auto& rect : visible.rects())
+            {
+                const auto copy_bytes = static_cast<size_t>(rect.right - rect.left) * sizeof(uint32_t);
+                for (auto y = rect.top; y < rect.bottom; ++y)
+                {
+                    const auto src = static_cast<size_t>(y - origin.y) * frame.width + static_cast<size_t>(rect.left - origin.x);
+                    const auto dst = static_cast<size_t>(y) * target.width + static_cast<size_t>(rect.left);
+                    std::memcpy(target.pixels.data() + dst, frame.pixels.data() + src, copy_bytes);
+                }
+            }
+        }
+
+        void composite_descendants(windows_emulator& emu, const window& parent, const POINT parent_origin, gdi_bitmap_surface& target)
+        {
+            struct child_layer
+            {
+                size_t depth;
+                POINT origin;
+                const window* child;
+                const gdi_bitmap_surface* frame;
+            };
+
+            const auto& proc = emu.process;
+            std::vector<child_layer> layers;
+            for (const auto& [handle, frame] : proc.gdi_window_surfaces)
+            {
+                const auto* child = proc.windows.get(handle);
+                if (!child || child == &parent || &frame == &target)
+                {
+                    continue;
+                }
+                auto origin = parent_origin;
+                auto* ancestor = child;
+                for (size_t depth = 1; ancestor && depth < proc.windows.size() && !proc.is_surface_root(*ancestor); ++depth)
+                {
+                    origin.x += ancestor->client_x();
+                    origin.y += ancestor->client_y();
+                    ancestor = proc.windows.get(ancestor->parent_handle);
+                    if (ancestor == &parent)
+                    {
+                        layers.push_back({depth, origin, child, &frame});
+                        break;
+                    }
+                }
+            }
+
+            std::ranges::sort(layers, {}, &child_layer::depth);
+            for (const auto& layer : layers)
+            {
+                composite_frame(target, *layer.frame, layer.origin,
+                                gdi::window_clip(emu, *layer.child, layer.origin, gdi::window_clip_mode::child_present));
+            }
+        }
+    }
+
     NTSTATUS dxgk_state::execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
                                          const std::optional<RECT>& source)
     {
@@ -1162,18 +1226,11 @@ namespace sogen
         else
         {
             gdi::resize_window_surface(win_emu, *root, surface);
-
-            for (const auto& rect : visible.rects())
-            {
-                const auto copy_bytes = static_cast<size_t>(rect.right - rect.left) * sizeof(uint32_t);
-                for (auto y = rect.top; y < rect.bottom; ++y)
-                {
-                    const auto src = static_cast<size_t>(y - origin.y) * frame.width + static_cast<size_t>(rect.left - origin.x);
-                    const auto dst = static_cast<size_t>(y) * surface.width + static_cast<size_t>(rect.left);
-                    std::memcpy(surface.pixels.data() + dst, frame.pixels.data() + src, copy_bytes);
-                }
-            }
+            auto& child_frame = proc.gdi_window_surfaces[static_cast<uint32_t>(win->handle)];
+            child_frame = std::move(frame);
+            composite_frame(surface, child_frame, origin, std::move(visible));
         }
+        composite_descendants(win_emu, *win, origin, surface);
 
         std::function<void()> completion;
         if (present.present_limit_semaphore)
