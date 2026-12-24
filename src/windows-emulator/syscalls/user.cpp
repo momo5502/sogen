@@ -3739,6 +3739,18 @@ namespace sogen
             return TRUE;
         }
 
+        void notify_nonclient_rendering(const syscall_context& c, const window& win)
+        {
+            if (auto* thread = c.proc.find_thread_by_id(win.thread_id))
+            {
+                sogen::msg notification{};
+                notification.window = win.handle;
+                notification.message = WM_DWMNCRENDERINGCHANGED;
+                notification.wParam = win.nonclient_rendering_enabled() ? TRUE : FALSE;
+                thread->post_message(c.win_emu, notification);
+            }
+        }
+
         BOOL handle_NtUserGetWindowCompositionAttribute(const syscall_context& c, const hwnd window,
                                                         const emulator_object<USER_WINDOWCOMPOSITIONATTRIBDATA> attribute_data)
         {
@@ -3758,8 +3770,9 @@ namespace sogen
             }
 
             const auto* win = c.proc.windows.get(window);
-            if (!win)
+            if (!win || !c.proc.is_surface_root(*win))
             {
+                set_guest_last_error(c, 6); // ERROR_INVALID_HANDLE
                 return FALSE;
             }
 
@@ -3768,12 +3781,12 @@ namespace sogen
             case WCA_NCRENDERING_ENABLED: {
                 if (cb_data < sizeof(uint32_t))
                 {
+                    set_guest_last_error(c, 122); // ERROR_INSUFFICIENT_BUFFER
                     return FALSE;
                 }
 
-                constexpr BOOL value = TRUE;
-                c.emu.write_memory(pv_data, &value, sizeof(value));
-                return TRUE;
+                const BOOL value = win->nonclient_rendering_enabled() ? TRUE : FALSE;
+                return c.emu.try_write_memory(pv_data, &value, sizeof(value)) ? TRUE : FALSE;
             }
             case WCA_CLOAKED: {
                 if (cb_data < sizeof(uint32_t))
@@ -3821,21 +3834,39 @@ namespace sogen
                 return FALSE;
             }
 
-            const auto* win = c.proc.windows.get(window);
-            if (!win)
+            auto* win = c.proc.windows.get(window);
+            if (!win || !c.proc.is_surface_root(*win))
             {
+                set_guest_last_error(c, 6); // ERROR_INVALID_HANDLE
                 return FALSE;
             }
 
-            if (attrib == WCA_NCRENDERING_ENABLED || attrib == WCA_NCRENDERING_POLICY)
+            if (attrib == WCA_NCRENDERING_ENABLED)
             {
-                // We don't track DWM state right now, so let's at least report the current hard-coded value.
-                sogen::msg queued_message{};
-                queued_message.window = window;
-                queued_message.message = WM_DWMNCRENDERINGCHANGED;
-                queued_message.wParam = 1;
-                queued_message.lParam = 0;
-                c.vcpu.active_thread->post_message(c.win_emu, queued_message);
+                set_guest_last_error(c, 87); // ERROR_INVALID_PARAMETER
+                return FALSE;
+            }
+            if (attrib == WCA_NCRENDERING_POLICY)
+            {
+                nonclient_rendering_policy policy{};
+                if (cb_data < sizeof(policy))
+                {
+                    set_guest_last_error(c, 122); // ERROR_INSUFFICIENT_BUFFER
+                    return FALSE;
+                }
+                if (!c.emu.try_read_memory(pv_data, &policy, sizeof(policy)))
+                {
+                    return FALSE;
+                }
+
+                const bool was_enabled = win->nonclient_rendering_enabled();
+                win->nonclient_policy = policy;
+                const bool enabled = win->nonclient_rendering_enabled();
+                if (enabled != was_enabled)
+                {
+                    c.win_emu.ui().set_window_nonclient_rendering(window, enabled);
+                    notify_nonclient_rendering(c, *win);
+                }
             }
 
             return TRUE;
@@ -5619,6 +5650,7 @@ namespace sogen
                     .visible = (style & WS_VISIBLE) != 0,
                     .enabled = (style & WS_DISABLED) == 0,
                     .top_level = !hosted_child,
+                    .nonclient_rendering = win.nonclient_rendering_enabled(),
                 });
 
                 if (has_child_parent)
@@ -5628,14 +5660,9 @@ namespace sogen
                         invalidate_window(c, win);
                     }
                 }
-                else
+                else if (win.nonclient_rendering_enabled())
                 {
-                    sogen::msg queued_message{};
-                    queued_message.window = handle.bits;
-                    queued_message.message = WM_DWMNCRENDERINGCHANGED;
-                    queued_message.wParam = 1;
-                    queued_message.lParam = 0;
-                    c.vcpu.active_thread->post_message(c.win_emu, queued_message);
+                    notify_nonclient_rendering(c, win);
                 }
             }
 

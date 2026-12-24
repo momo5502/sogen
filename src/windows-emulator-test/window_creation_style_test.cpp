@@ -11,6 +11,10 @@ namespace sogen::syscalls
                                      emulator_object<LARGE_STRING> cls_version, emulator_object<LARGE_STRING> window_name, DWORD style,
                                      int x, int y, int width, int height, hwnd parent, hmenu menu, hinstance instance, pointer l_param,
                                      DWORD flags, pointer acbi_buffer);
+    BOOL handle_NtUserSetWindowCompositionAttribute(const syscall_context& c, hwnd window,
+                                                    emulator_object<USER_WINDOWCOMPOSITIONATTRIBDATA> attribute_data);
+    BOOL handle_NtUserGetWindowCompositionAttribute(const syscall_context& c, hwnd window,
+                                                    emulator_object<USER_WINDOWCOMPOSITIONATTRIBDATA> attribute_data);
 }
 
 namespace sogen::test
@@ -105,5 +109,49 @@ namespace sogen::test
     TEST_F(WindowCreationStyleTest, APopupWindowClipsSiblingsWithoutACaption)
     {
         EXPECT_EQ(static_cast<DWORD>(WS_POPUP | WS_CLIPSIBLINGS), this->style_after_creation(WS_POPUP));
+        for (const auto& message : this->emu.vcpu(0).active_thread->message_queue)
+        {
+            EXPECT_NE(WM_DWMNCRENDERINGCHANGED, message.message);
+        }
+    }
+
+    TEST_F(WindowCreationStyleTest, NonclientPolicyOverridesTheFrameWithoutChangingTheStyle)
+    {
+        const emulator_object<USER_WINDOWCOMPOSITIONATTRIBDATA> data{this->emu.memory, this->storage + 0x300};
+        const auto value = this->storage + 0x400;
+        auto& thread = *this->emu.vcpu(0).active_thread;
+        for (const DWORD style : {WS_POPUP | WS_CAPTION, WS_POPUP | WS_THICKFRAME, WS_POPUP})
+        {
+            auto [handle, win] = this->emu.process.windows.create(this->emu.memory);
+            win.handle = handle.bits;
+            win.parent_handle = this->emu.process.default_desktop_window_handle.bits;
+            win.thread_id = thread.id;
+            win.style = style;
+            const auto rendering = [&] {
+                data.write({.Attrib = WCA_NCRENDERING_ENABLED, .pvData = value, .cbData = sizeof(BOOL)});
+                EXPECT_TRUE(syscalls::handle_NtUserGetWindowCompositionAttribute(this->context(), win.handle, data));
+                return this->emu.memory.read_memory<BOOL>(value);
+            };
+            const auto set_policy = [&](const uint32_t policy, const uint32_t size = sizeof(uint32_t)) {
+                this->emu.memory.write_memory(value, policy);
+                data.write({.Attrib = WCA_NCRENDERING_POLICY, .pvData = value, .cbData = size});
+                return syscalls::handle_NtUserSetWindowCompositionAttribute(this->context(), win.handle, data);
+            };
+
+            const BOOL from_style = style != WS_POPUP ? TRUE : FALSE;
+            EXPECT_EQ(from_style, rendering());
+            EXPECT_FALSE(set_policy(1, 2));
+            EXPECT_EQ(from_style, rendering());
+            ASSERT_TRUE(set_policy(2));
+            EXPECT_EQ(TRUE, rendering());
+            ASSERT_TRUE(set_policy(1));
+            EXPECT_EQ(FALSE, rendering());
+            ASSERT_FALSE(thread.message_queue.empty());
+            EXPECT_EQ(WM_DWMNCRENDERINGCHANGED, thread.message_queue.back().message);
+            EXPECT_EQ(0u, thread.message_queue.back().wParam);
+            ASSERT_TRUE(set_policy(0));
+            EXPECT_EQ(from_style, rendering());
+            EXPECT_EQ(style, win.style);
+        }
     }
 }

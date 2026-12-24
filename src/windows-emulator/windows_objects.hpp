@@ -508,6 +508,13 @@ namespace sogen
         return class_name;
     }
 
+    enum class nonclient_rendering_policy : uint32_t
+    {
+        use_window_style = 0,
+        disabled = 1,
+        enabled = 2,
+    };
+
     struct window : user_object<USER_WINDOW>
     {
         uint32_t thread_id{};
@@ -523,6 +530,7 @@ namespace sogen
         int32_t y{};
         uint32_t ex_style{};
         uint32_t style{};
+        nonclient_rendering_policy nonclient_policy{};
         bool restore_to_maximized{};
         uint32_t context_help_id{};
         RECT update_rect{};
@@ -549,6 +557,15 @@ namespace sogen
         bool is_dialog() const
         {
             return this->class_name == builtin_dialog_class_name;
+        }
+
+        bool nonclient_rendering_enabled() const
+        {
+            if (this->nonclient_policy == nonclient_rendering_policy::use_window_style)
+            {
+                return (this->style & WS_CAPTION) == WS_CAPTION || (this->style & WS_THICKFRAME) != 0;
+            }
+            return this->nonclient_policy == nonclient_rendering_policy::enabled;
         }
 
         RECT nonclient_insets() const
@@ -660,6 +677,7 @@ namespace sogen
             buffer.write(this->y);
             buffer.write(this->ex_style);
             buffer.write(this->style);
+            buffer.write(this->nonclient_policy);
             buffer.write(this->restore_to_maximized);
             buffer.write(this->context_help_id);
             buffer.write(this->update_rect);
@@ -694,6 +712,7 @@ namespace sogen
             buffer.read(this->y);
             buffer.read(this->ex_style);
             buffer.read(this->style);
+            buffer.read(this->nonclient_policy);
             buffer.read(this->restore_to_maximized);
             buffer.read(this->context_help_id);
             buffer.read(this->update_rect);

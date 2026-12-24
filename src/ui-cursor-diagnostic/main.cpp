@@ -176,6 +176,8 @@ namespace
         require(SDL_GetRenderer(window) == nullptr, "A hidden window that was never drawn into has a renderer");
         ui.set_window_visible(window_id, true, false);
         require(SDL_GetRenderer(window) != nullptr, "A window got no renderer when it was shown");
+        ui.set_window_nonclient_rendering(window_id, true);
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) != 0, "A captionless popup acquired a host title bar");
         ui.destroy_window(window_id);
 
         ui.create_window(hidden);
@@ -189,6 +191,17 @@ namespace
         shown.visible = true;
         ui.create_window(shown);
         require(SDL_GetRenderer(host_window()) != nullptr, "A window created shown has no renderer");
+        ui.destroy_window(window_id);
+
+        shown.style = WS_CAPTION | WS_THICKFRAME | WS_VISIBLE;
+        ui.create_window(shown);
+        window = host_window();
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) == 0, "A standard window lost its host title bar");
+        ui.set_window_nonclient_rendering(window_id, false);
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) != 0, "A guest-drawn frame retained a host title bar");
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_RESIZABLE) != 0, "A guest-drawn frame lost its sizing border");
+        ui.set_window_nonclient_rendering(window_id, true);
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) == 0, "The host title bar was not restored");
         ui.destroy_window(window_id);
 
         std::cout << "Window renderer checks passed\n";

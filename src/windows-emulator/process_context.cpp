@@ -1668,6 +1668,7 @@ namespace sogen
                 .visible = (win.style & WS_VISIBLE) != 0,
                 .enabled = (win.style & WS_DISABLED) == 0,
                 .top_level = !child,
+                .nonclient_rendering = win.nonclient_rendering_enabled(),
             });
             created.insert(win.handle);
         };

@@ -1386,9 +1386,7 @@ namespace sogen
                 {
                     flags &= ~SDL_WINDOW_HIDDEN;
                 }
-                // A window without a full caption (e.g. a WS_POPUP splash screen) has no title bar and no
-                // minimize/maximize/close controls; mirror that on the host window.
-                if ((desc.style & WS_CAPTION) != WS_CAPTION)
+                if (!desc.nonclient_rendering || (desc.style & WS_CAPTION) != WS_CAPTION)
                 {
                     flags |= SDL_WINDOW_BORDERLESS;
                 }
@@ -1409,8 +1407,7 @@ namespace sogen
 
             // A guest window at the top of its screen would put the host title bar above the display, where it cannot be
             // grabbed. The frame of a host window with a title bar is kept inside the display's usable area, a little below
-            // its top edge. A borderless one (a guest window without a full WS_CAPTION) has no title bar to keep reachable
-            // and stays where the guest put it.
+            // its top edge. A borderless window stays where the guest put it.
             static void set_host_window_position(SDL_Window* window, int x, int y)
             {
                 constexpr int top_margin = 20;
@@ -1597,6 +1594,23 @@ namespace sogen
                     {
                         state->desc.enabled = enabled;
                         this->redraw_related(window);
+                    }
+                });
+            }
+
+            void set_window_nonclient_rendering(const hwnd window, const bool enabled) override
+            {
+                this->queue_or_run([this, window, enabled] {
+                    auto* state = this->resolve_window(window);
+                    if (!state)
+                    {
+                        return;
+                    }
+
+                    state->desc.nonclient_rendering = enabled;
+                    if (state->window && !state->popup && (state->desc.style & WS_CAPTION) == WS_CAPTION)
+                    {
+                        place_host_window(state->window, state->placed_position, [&] { SDL_SetWindowBordered(state->window, enabled); });
                     }
                 });
             }
