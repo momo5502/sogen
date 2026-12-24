@@ -4131,10 +4131,15 @@ namespace sogen
             const auto dc_value = static_cast<uint32_t>(dc);
             auto& stack = c.proc.gdi_dc_save_states[dc_value];
 
-            gdi_dc_state snapshot{};
+            gdi_dc_save_state snapshot{};
             if (const auto it = c.proc.gdi_dc_states.find(dc_value); it != c.proc.gdi_dc_states.end())
             {
-                snapshot = it->second;
+                snapshot.dc_state = it->second;
+                if (const auto dc_attr = find_mapping_dc_attr(c, dc))
+                {
+                    snapshot.dc_attr.resize(k_gdi_dc_attr_size);
+                    c.emu.try_read_memory(*dc_attr, snapshot.dc_attr.data(), snapshot.dc_attr.size());
+                }
             }
 
             stack.push_back(snapshot);
@@ -4173,16 +4178,24 @@ namespace sogen
                 target_index = static_cast<size_t>(saved_dc) - 1;
             }
 
-            if (!select_dc_font(c, dc, stack[target_index].selected_font))
+            const auto& target = stack[target_index];
+
+            if (!select_dc_font(c, dc, target.dc_state.selected_font))
             {
                 return FALSE;
             }
             auto& state = c.proc.gdi_dc_states[dc_value];
             const auto application_bounds = state.application_bounds;
             const auto window_manager_bounds = state.window_manager_bounds;
-            state = stack[target_index];
+            state = target.dc_state;
             state.application_bounds = application_bounds;
             state.window_manager_bounds = window_manager_bounds;
+
+            if (const auto dc_attr = find_mapping_dc_attr(c, dc))
+            {
+                c.emu.try_write_memory(*dc_attr, target.dc_attr.data(), target.dc_attr.size());
+            }
+
             stack.resize(target_index);
             return TRUE;
         }
@@ -4525,6 +4538,62 @@ namespace sogen
             return handle_value;
         }
 
+        namespace
+        {
+            uint16_t get_dib_output_bit_count(const uint16_t requested, const uint32_t bitmap_bit_count)
+            {
+                switch (requested != 0 ? requested : bitmap_bit_count)
+                {
+                case 16:
+                    return 16;
+                case 24:
+                    return 24;
+                case 32:
+                    return 32;
+                default:
+                    return bitmap_bit_count == 1 ? 1 : 32;
+                }
+            }
+
+            void encode_dib_row(const std::span<const uint32_t> source, const uint16_t bit_count, const std::span<uint8_t> row)
+            {
+                if (bit_count == 1)
+                {
+                    std::ranges::fill(row, uint8_t{0});
+                }
+
+                for (size_t x = 0; x < source.size(); ++x)
+                {
+                    const auto pixel = source[x];
+                    const auto blue = static_cast<uint8_t>(pixel);
+                    const auto green = static_cast<uint8_t>(pixel >> 8);
+                    const auto red = static_cast<uint8_t>(pixel >> 16);
+
+                    switch (bit_count)
+                    {
+                    case 1:
+                        if ((pixel & 0x00FFFFFFu) != 0)
+                        {
+                            row[x / 8] |= static_cast<uint8_t>(0x80u >> (x & 7));
+                        }
+                        break;
+                    case 16: {
+                        const auto rgb555 = static_cast<uint16_t>(((red >> 3) << 10) | ((green >> 3) << 5) | (blue >> 3));
+                        memcpy(&row[x * 2], &rgb555, sizeof(rgb555));
+                        break;
+                    }
+                    case 24:
+                        row[x * 3] = blue;
+                        row[(x * 3) + 1] = green;
+                        row[(x * 3) + 2] = red;
+                        break;
+                    default:
+                        break;
+                    }
+                }
+            }
+        }
+
         int handle_NtGdiGetDIBitsInternal(const syscall_context& c, const hdc /*dc*/, const handle bitmap, const uint32_t start_scan,
                                           const uint32_t scan_lines, const emulator_pointer bits, const emulator_pointer info,
                                           const uint32_t /*usage*/, const uint32_t max_bits, const uint32_t /*max_info*/)
@@ -4549,10 +4618,13 @@ namespace sogen
             }
             const bool top_down = requested_height < 0;
 
+            uint16_t requested_bit_count = 0;
+            c.emu.read_memory(info + 14, &requested_bit_count, sizeof(requested_bit_count));
+
             const auto bi_width = static_cast<int32_t>(surface.width);
             const auto bi_height = top_down ? -static_cast<int32_t>(surface.height) : static_cast<int32_t>(surface.height);
             const uint16_t planes = 1;
-            const uint16_t bit_count = surface.guest_bpp == 1 ? 1 : 32;
+            const uint16_t bit_count = get_dib_output_bit_count(requested_bit_count, surface.guest_bpp);
             const uint32_t compression = 0; // BI_RGB
             const auto stride = dib_stride(surface.width, bit_count);
             const auto size_image = static_cast<uint32_t>(stride * surface.height);
@@ -4569,6 +4641,7 @@ namespace sogen
                 return bi_height;
             }
 
+            std::vector<uint8_t> packed_row(bit_count == 32 ? 0 : stride);
             uint32_t copied = 0;
             for (uint32_t row = 0; row < scan_lines; ++row)
             {
@@ -4583,22 +4656,15 @@ namespace sogen
                     break;
                 }
                 const uint32_t src_y = top_down ? dib_row : surface.height - 1 - dib_row;
-                const auto* source = surface.pixels.data() + static_cast<size_t>(src_y) * surface.width;
-                if (bit_count == 1)
+                const std::span source{surface.pixels.data() + (static_cast<size_t>(src_y) * surface.width), surface.width};
+                if (bit_count == 32)
                 {
-                    std::vector<uint8_t> packed_row(stride);
-                    for (uint32_t x = 0; x < surface.width; ++x)
-                    {
-                        if ((source[x] & 0x00FFFFFFu) != 0)
-                        {
-                            packed_row[x / 8u] |= static_cast<uint8_t>(0x80u >> (x & 7u));
-                        }
-                    }
-                    c.emu.write_memory(bits + dst_offset, packed_row.data(), packed_row.size());
+                    c.emu.write_memory(bits + dst_offset, source.data(), stride);
                 }
                 else
                 {
-                    c.emu.write_memory(bits + dst_offset, source, stride);
+                    encode_dib_row(source, bit_count, packed_row);
+                    c.emu.write_memory(bits + dst_offset, packed_row.data(), packed_row.size());
                 }
                 ++copied;
             }

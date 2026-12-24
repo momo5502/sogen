@@ -3888,6 +3888,8 @@ namespace sogen::whp
             bool handle_execution_hook(whp_vcpu& vcpu, const uint64_t address)
             {
                 const auto page_base = align_down_to_page(address);
+                // The instruction the hooks run for, which starts on the page before the hooked one when it runs into it.
+                const auto instruction = vcpu.read_instruction_pointer();
                 std::vector<memory_execution_hook_callback> callbacks{};
 
                 {
@@ -3900,6 +3902,12 @@ namespace sogen::whp
                         return false;
                     }
 
+                    // Another vCPU's remap_page unmapped the page while this vCPU fetched the instruction it is stepping.
+                    if (const auto& step = vcpu.pending_execution_step_; step && step->rip == instruction && step->page_base == page_base)
+                    {
+                        return true;
+                    }
+
                     for (const auto& [_, hook] : this->memory_execution_hooks_)
                     {
                         if (hook.address && !hook.patched_breakpoint && hook.size != 0 &&
@@ -3910,8 +3918,6 @@ namespace sogen::whp
                     }
                 }
 
-                // The instruction the hooks run for, which starts on the page before the hooked one when it runs into it.
-                const auto instruction = vcpu.read_instruction_pointer();
                 for (const auto& callback : callbacks)
                 {
                     callback(vcpu, address);

@@ -122,6 +122,15 @@ namespace sogen::test
         EXPECT_EQ(this->emu->process.sid, owner);
     }
 
+    TEST_F(FileSecurityTest, FilesCarryNoMandatoryLabel)
+    {
+        ASSERT_EQ(STATUS_SUCCESS, this->query(256, LABEL_SECURITY_INFORMATION));
+        const auto descriptor = emulator_object<SECURITY_DESCRIPTOR_RELATIVE>{this->emu->memory, this->storage + 0x100}.read();
+        EXPECT_EQ(0, descriptor.Control & SE_SACL_PRESENT);
+        EXPECT_EQ(0u, descriptor.Sacl);
+        EXPECT_EQ(sizeof(descriptor), (emulator_object<ULONG>{this->emu->memory, this->storage}.read()));
+    }
+
     TEST_F(FileSecurityTest, ReportsGuestPrimaryGroupWithCorrectOffsets)
     {
         const auto& sid = this->emu->process.sid;
