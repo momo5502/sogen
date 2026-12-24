@@ -206,6 +206,24 @@ namespace sogen::test
         EXPECT_EQ(STATUS_PENDING, information.read().ExitStatus);
     }
 
+    TEST_F(InformationClassTest, ProcessProtectionWritesOnlyOneByteAndAcceptsLargerBuffers)
+    {
+        const auto address = this->data().address;
+        this->emu->memory.write_memory(address, untouched64);
+        EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, this->query_process(CURRENT_PROCESS, ProcessProtectionInformation, {address, 0}));
+        EXPECT_EQ(untouched, this->returned_length());
+        EXPECT_EQ(untouched64, this->emu->memory.read_memory<uint64_t>(address));
+        for (const auto length : {1u, 2u, 4u, 8u})
+        {
+            this->emu->memory.write_memory(address, untouched64);
+            ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessProtectionInformation, {address, length}));
+            EXPECT_EQ(1u, this->returned_length());
+            EXPECT_EQ(untouched64 & ~0xFFull, this->emu->memory.read_memory<uint64_t>(address));
+        }
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, this->query_process(CURRENT_PROCESS, ProcessProtectionInformation, {0, 1}));
+        EXPECT_EQ(untouched, this->returned_length());
+    }
+
     TEST_F(InformationClassTest, QueryProcessFixedSizeClassesFollowWindowsLengthAndHandleRules)
     {
         const auto read_only_buffer = this->emu->memory.allocate_memory(0x1000, memory_permission::read);
