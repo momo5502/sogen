@@ -30,8 +30,9 @@ namespace sogen::test
             {
             }
 
-            void present_surface(const hwnd /*window*/, const ui_present_request& request) override
+            void present_surface(const hwnd window, const ui_present_request& request) override
             {
+                this->last_present_window = window;
                 this->presentations.push_back(request);
             }
 
@@ -44,6 +45,7 @@ namespace sogen::test
                 request.completion();
             }
 
+            hwnd last_present_window{};
             std::deque<ui_present_request> presentations{};
         };
 
@@ -359,6 +361,162 @@ namespace sogen::test
         uint32_t retired{};
         EXPECT_FALSE(win_emu.memory.try_read_memory(backing, &retired, sizeof(retired)));
         EXPECT_TRUE(proc.gdi_window_surfaces.empty());
+    }
+
+    TEST(DxgkSubmissionTest, RedirectedFlipCompositesChildPixelsIntoParentSurface)
+    {
+        auto ui = std::make_unique<delayed_present_ui>();
+        auto* const present_ui = ui.get();
+        auto win_emu = make_emulator(std::move(ui));
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, device, false);
+        const auto allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 2, .height = 1, .pitch = 8});
+        ASSERT_NE(0u, allocation);
+        const auto backing = dxgk.get_allocation(allocation)->backing_memory;
+
+        proc.user_handles.setup(false);
+        const auto [parent_handle, parent] = proc.windows.create(win_emu.memory);
+        parent.handle = static_cast<hwnd>(parent_handle.bits);
+        parent.style = WS_VISIBLE;
+        parent.host_surface_window = true;
+        parent.width = 4;
+        parent.height = 3;
+        auto& parent_surface = proc.gdi_window_surfaces[static_cast<uint32_t>(parent_handle.bits)];
+        parent_surface.width = 4;
+        parent_surface.height = 3;
+        constexpr uint32_t background = 0xFFABCDEF;
+        parent_surface.pixels.assign(12, background);
+
+        const auto [child_handle, child] = proc.windows.create(win_emu.memory);
+        child.handle = static_cast<hwnd>(child_handle.bits);
+        child.parent_handle = static_cast<hwnd>(parent_handle.bits);
+        child.style = WS_CHILD | WS_VISIBLE;
+        child.host_surface_window = true;
+        child.x = 1;
+        child.y = 1;
+        child.width = 2;
+        child.height = 1;
+        ASSERT_FALSE(proc.is_surface_root(child));
+
+        constexpr std::array<uint32_t, 2> pixels{0xFF123456, 0xFF654321};
+        win_emu.memory.write_memory(backing, pixels);
+        constexpr uint32_t present_count_valid = 0x1000;
+        const dxgk_state::present_request request{
+            .window_handle = child_handle.bits,
+            .source_handle = allocation,
+            .flags = d3dkmt_present_redirected_flip | present_count_valid,
+        };
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        ASSERT_EQ(1u, present_ui->presentations.size());
+        EXPECT_EQ(static_cast<hwnd>(parent_handle.bits), present_ui->last_present_window);
+        EXPECT_EQ(4, present_ui->presentations.front().surface.width);
+        EXPECT_EQ(3, present_ui->presentations.front().surface.height);
+        const auto surface = proc.gdi_window_surfaces.find(static_cast<uint32_t>(parent_handle.bits));
+        ASSERT_NE(proc.gdi_window_surfaces.end(), surface);
+        EXPECT_EQ(4u, surface->second.width);
+        EXPECT_EQ(3u, surface->second.height);
+        ASSERT_EQ(12u, surface->second.pixels.size());
+        for (size_t index = 0; index < 12; ++index)
+        {
+            const auto expected = index == 5 ? pixels[0] : index == 6 ? pixels[1] : background;
+            EXPECT_EQ(expected, surface->second.pixels[index]) << index;
+        }
+        EXPECT_FALSE(proc.gdi_window_surfaces.contains(static_cast<uint32_t>(child_handle.bits)));
+
+        child.x = -1;
+        child.y = 2;
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        ASSERT_EQ(2u, present_ui->presentations.size());
+        EXPECT_EQ(pixels[1], surface->second.pixels[8]);
+        EXPECT_EQ(background, surface->second.pixels[9]);
+    }
+
+    TEST(DxgkSubmissionTest, RedirectedFlipClipsNestedChildToVisibleAncestorsAndFrontSiblings)
+    {
+        auto ui = std::make_unique<delayed_present_ui>();
+        auto* const present_ui = ui.get();
+        auto win_emu = make_emulator(std::move(ui));
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, device, false);
+        const auto allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 6, .height = 1, .pitch = 24});
+        ASSERT_NE(0u, allocation);
+        constexpr std::array<uint32_t, 6> pixels{1, 2, 3, 4, 5, 6};
+        win_emu.memory.write_memory(dxgk.get_allocation(allocation)->backing_memory, pixels);
+
+        proc.user_handles.setup(false);
+        const auto add_window = [&](window* parent, const RECT rect) -> window& {
+            const auto [handle, win] = proc.windows.create(win_emu.memory);
+            win.handle = static_cast<hwnd>(handle.bits);
+            win.style = WS_VISIBLE;
+            win.host_surface_window = true;
+            win.x = rect.left;
+            win.y = rect.top;
+            win.width = rect.right - rect.left;
+            win.height = rect.bottom - rect.top;
+            win.guest.access([&](USER_WINDOW& guest) {
+                guest.hWnd = handle.bits;
+                if (parent)
+                {
+                    win.parent_handle = parent->handle;
+                    win.style |= WS_CHILD;
+                    parent->guest.access([&](USER_WINDOW& parent_guest) {
+                        guest.spwndNext = parent_guest.spwndChild;
+                        parent_guest.spwndChild = win.guest.value();
+                    });
+                }
+            });
+            return win;
+        };
+        auto& root = add_window(nullptr, {0, 0, 8, 3});
+        auto& parent = add_window(&root, {2, 1, 6, 2});
+        add_window(&parent, {0, 0, 4, 1});
+        auto& child = add_window(&parent, {-1, 0, 5, 1});
+        add_window(&parent, {1, 0, 2, 1});
+        add_window(&root, {4, 1, 5, 2});
+        auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(root.handle)];
+        surface.width = 8;
+        surface.height = 3;
+        constexpr uint32_t background = 0xFFABCDEF;
+        surface.pixels.assign(24, background);
+
+        semaphore limit{};
+        limit.max_count = 3;
+        const auto semaphore_handle = proc.semaphores.store(std::move(limit));
+        const auto composition = proc.composition_surfaces.store(composition_surface{});
+        auto& binding = proc.composition_surfaces.get(composition)->binding;
+        binding.window = child.handle;
+        binding.present_limit_semaphore = proc.retain_object(proc.reference_of(semaphore_handle)).value();
+        const dxgk_state::present_request request{
+            .window_handle = child.handle,
+            .source_handle = allocation,
+            .flags = d3dkmt_present_redirected_flip,
+        };
+
+        const auto original = surface.pixels;
+        for (auto* hidden : {&child, &parent, &root})
+        {
+            hidden->style &= ~WS_VISIBLE;
+            ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request, composition));
+            EXPECT_TRUE(present_ui->presentations.empty());
+            EXPECT_EQ(original, surface.pixels);
+            hidden->style |= WS_VISIBLE;
+        }
+        EXPECT_EQ(3u, proc.semaphores.get(semaphore_handle)->current_count);
+        proc.release_object(binding.present_limit_semaphore);
+
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        ASSERT_EQ(1u, present_ui->presentations.size());
+        EXPECT_EQ(root.handle, present_ui->last_present_window);
+        auto expected = original;
+        expected[10] = pixels[1];
+        expected[13] = pixels[4];
+        EXPECT_EQ(expected, surface.pixels);
     }
 
     TEST(DxgkSubmissionTest, FlipModelPresentReleasesBoundSemaphoreForSeparatePresentAllocation)
