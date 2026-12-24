@@ -107,6 +107,11 @@ namespace sogen
         uint32_t guest_bpp{32};
         bool guest_top_down{};
         bool guest_owns_memory{};
+        bool is_dib_section{};
+        EMU_BITMAPINFOHEADER dib_header{};
+        std::array<uint32_t, 3> dib_bitfields{};
+        uint64_t dib_section{};
+        uint32_t dib_offset{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -118,6 +123,11 @@ namespace sogen
             buffer.write(this->guest_bpp);
             buffer.write(this->guest_top_down);
             buffer.write(this->guest_owns_memory);
+            buffer.write(this->is_dib_section);
+            buffer.write(this->dib_header);
+            buffer.write(this->dib_bitfields);
+            buffer.write(this->dib_section);
+            buffer.write(this->dib_offset);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -130,6 +140,11 @@ namespace sogen
             buffer.read(this->guest_bpp);
             buffer.read(this->guest_top_down);
             buffer.read(this->guest_owns_memory);
+            buffer.read(this->is_dib_section);
+            buffer.read(this->dib_header);
+            buffer.read(this->dib_bitfields);
+            buffer.read(this->dib_section);
+            buffer.read(this->dib_offset);
         }
     };
 
