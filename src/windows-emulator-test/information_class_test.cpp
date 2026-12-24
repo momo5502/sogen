@@ -198,6 +198,35 @@ namespace sogen::test
         this->emu->mod_manager.executable = nullptr;
     }
 
+    TEST(ProcessSessionInformationTest, DesktopProcessSharesTheInteractiveLogonSession)
+    {
+        auto emu = create_sample_emulator();
+        emu.setup_process_if_necessary();
+        const syscall_context c{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+        constexpr uint32_t size = 0x10000;
+        const auto buffer = emu.memory.allocate_memory(size, memory_permission::read_write);
+        const emulator_object<uint32_t> length{emu.memory, buffer + size - sizeof(uint32_t)};
+        const emulator_object<ULONG> token_length{emu.memory, length.value()};
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQueryInformationToken(c, CURRENT_PROCESS_TOKEN, TokenSessionId, buffer, sizeof(ULONG), token_length));
+        const auto session = emu.memory.read_memory<ULONG>(buffer);
+        ASSERT_NE(0u, session);
+        EXPECT_EQ(session, emu.process.peb64.read().SessionId);
+        if (emu.process.peb32)
+        {
+            EXPECT_EQ(session, emu.process.peb32->read().SessionId);
+        }
+
+        emu.process.peb64.access([](PEB64& peb) { peb.SessionId = 0; });
+        emu.memory.write_memory(buffer, ULONG{0});
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQueryInformationProcess(c, CURRENT_PROCESS, ProcessSessionInformation, buffer, sizeof(ULONG), length));
+        EXPECT_EQ(session, emu.memory.read_memory<ULONG>(buffer));
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtQuerySystemInformation(c, SystemProcessInformation, buffer, size - sizeof(uint32_t), length));
+        EXPECT_EQ(session, emu.memory.read_memory<SYSTEM_PROCESS_INFORMATION<EmulatorTraits<Emu64>>>(buffer).SessionId);
+    }
+
     TEST_F(InformationClassTest, TheQueryingProcessIsStillActive)
     {
         ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessBasicInformation,

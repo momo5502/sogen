@@ -2,6 +2,7 @@
 #include "../emulator_utils.hpp"
 #include "../syscall_utils.hpp"
 #include "../smbios.hpp"
+#include "../token.hpp"
 
 namespace sogen
 {
@@ -951,7 +952,7 @@ namespace sogen
             proc.UniqueProcessId = process_id;
             proc.InheritedFromUniqueProcessId = c.proc.parent_process_id;
             proc.HandleCount = 0;
-            proc.SessionId = 0;
+            proc.SessionId = token_session_id;
 
             const auto image_name_buffer = system_information + sizeof(proc) + thread_information_length;
             proc.ImageName.Length = static_cast<USHORT>(image_name_length);

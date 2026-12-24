@@ -328,7 +328,7 @@ namespace sogen
 
     std::unique_ptr<port> create_port(const std::u16string_view port)
     {
-        if (port == u"\\Windows\\ApiPort")
+        if (port == u"\\Windows\\ApiPort" || port == u"\\Sessions\\1\\Windows\\ApiPort")
         {
             return create_api_port();
         }
@@ -373,12 +373,12 @@ namespace sogen
             return std::make_unique<noop_port>();
         }
 
-        if (port == u"\\BaseNamedObjects\\CoreMessagingRegistrar")
+        if (port == u"\\BaseNamedObjects\\CoreMessagingRegistrar" || port == u"\\Sessions\\1\\BaseNamedObjects\\CoreMessagingRegistrar")
         {
             return create_core_messaging_registrar_port();
         }
 
-        if (port.starts_with(u"\\BaseNamedObjects\\[CoreUI]-"))
+        if (port.starts_with(u"\\BaseNamedObjects\\[CoreUI]-") || port.starts_with(u"\\Sessions\\1\\BaseNamedObjects\\[CoreUI]-"))
         {
             return std::make_unique<core_ui_port>();
         }
