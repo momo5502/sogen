@@ -351,6 +351,24 @@ namespace sogen::test
         EXPECT_EQ(0x2000u, raster & 0x2000u);
     }
 
+    TEST_F(GdiSetDIBitsTest, GradientInputLimitAccountsForBothVerticesAndMeshIndices)
+    {
+        constexpr ULONG count = 0x10001;
+        const auto vertices = this->emu.memory.allocate_memory(0x101000, memory_permission::read_write);
+        this->emu.memory.write_memory(vertices, std::array<uint32_t, 4>{0, 0, 0xff00, 0});
+        this->emu.memory.write_memory(vertices + (count - 1) * 16, std::array<uint32_t, 4>{1, 1, 0xff00, 0});
+        this->emu.memory.write_memory(this->bits, std::array<uint32_t, 2>{0, count - 1});
+        const auto draw = [&](const ULONG points, const ULONG rectangles) {
+            return syscalls::handle_NtGdiGradientFill(this->context(), this->dc, vertices, points, this->bits, rectangles, 0);
+        };
+        ASSERT_TRUE(draw(count, 1));
+        EXPECT_EQ(0x0000ffu, syscalls::handle_NtGdiGetPixel(this->context(), this->dc, 0, 0));
+        EXPECT_FALSE(draw(0x271001, 1));
+        EXPECT_EQ(87u, this->emu.vcpu(0).active_thread->teb64->read().LastErrorValue);
+        EXPECT_FALSE(draw(0x271000, 1));
+        EXPECT_EQ(8u, this->emu.vcpu(0).active_thread->teb64->read().LastErrorValue);
+    }
+
     TEST_F(GdiSetDIBitsTest, GradientMeshesWriteOnlyCoveredPixelsToPitchedMemory)
     {
         const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create{this->emu.memory, this->info + 0x200};
@@ -386,6 +404,11 @@ namespace sogen::test
         EXPECT_EQ(0x7f3f3fu, pixel(1, 1));
         EXPECT_EQ(0x3f00bfu, pixel(0, 3));
         EXPECT_EQ(0x77777777u, pixel(1, 3));
+        this->set_origins(target, {4, 6}, {5, 7});
+        ASSERT_TRUE(draw(2, {0, 3, 2}));
+        EXPECT_EQ(0x77777777u, pixel(0, 1));
+        EXPECT_EQ(0x77777777u, pixel(1, 0));
+        EXPECT_EQ(0x7f3f3fu, pixel(2, 2));
         EXPECT_FALSE(draw(2, {0, 2, 9}));
         EXPECT_EQ(0x77777777u, pixel(0, 0));
     }

@@ -7032,9 +7032,10 @@ namespace sogen
             constexpr ULONG horizontal = 0;
             constexpr ULONG vertical = 1;
             constexpr ULONG triangle = 2;
-            if (!dc || !vertices || !mesh || mode > triangle || !vertex_count || !mesh_count || vertex_count > 0x10000 ||
-                mesh_count > 0x10000)
+            constexpr uint32_t max_vertices = 0x271000;
+            if (!dc || !vertices || !mesh || mode > triangle || !vertex_count || !mesh_count || vertex_count > max_vertices)
             {
+                set_guest_last_error(c, k_error_invalid_parameter);
                 return FALSE;
             }
 
@@ -7046,12 +7047,23 @@ namespace sogen
 
             static_assert(sizeof(vertex) == 16);
             const size_t stride = mode == triangle ? 3 : 2;
+            constexpr size_t max_bytes = max_vertices * sizeof(vertex);
+            if (mesh_count > (max_bytes - vertex_count * sizeof(vertex)) / (stride * sizeof(uint32_t)))
+            {
+                constexpr DWORD k_error_not_enough_memory = 8;
+                set_guest_last_error(c, k_error_not_enough_memory);
+                return FALSE;
+            }
             std::vector<vertex> points(vertex_count);
             std::vector<uint32_t> indices(mesh_count * stride);
             if (!c.emu.try_read_memory(vertices, points.data(), points.size() * sizeof(vertex)) ||
-                !c.emu.try_read_memory(mesh, indices.data(), indices.size() * sizeof(uint32_t)) ||
-                std::ranges::any_of(indices, [&](const auto index) { return index >= vertex_count; }))
+                !c.emu.try_read_memory(mesh, indices.data(), indices.size() * sizeof(uint32_t)))
             {
+                return FALSE;
+            }
+            if (std::ranges::any_of(indices, [&](const auto index) { return index >= vertex_count; }))
+            {
+                set_guest_last_error(c, k_error_invalid_parameter);
                 return FALSE;
             }
 
@@ -7065,6 +7077,8 @@ namespace sogen
                 return FALSE;
             }
 
+            const auto origin = drawing_origin(c, drawing_dc_attr(c, dc));
+            const auto shift = origin.shifted({.x = ox, .y = oy});
             for (size_t i = 0; i < indices.size(); i += stride)
             {
                 const auto& a = points[indices[i]];
@@ -7074,7 +7088,7 @@ namespace sogen
                 const int64_t right = std::max({a.x, b.x, d.x});
                 const int64_t top = std::min({a.y, b.y, d.y});
                 const int64_t bottom = std::max({a.y, b.y, d.y});
-                const auto area = clamped_to_surface(*surface, left + ox, top + oy, right + ox, bottom + oy);
+                const auto area = clamped_to_surface(*surface, left + shift.x, top + shift.y, right + shift.x, bottom + shift.y);
                 if (area.left >= area.right || area.top >= area.bottom)
                 {
                     continue;
@@ -7089,7 +7103,7 @@ namespace sogen
                 {
                     continue;
                 }
-                accumulate_drawing_bounds(c, dc, left, top, right, bottom);
+                accumulate_drawing_bounds(c, dc, left + origin.x, top + origin.y, right + origin.x, bottom + origin.y);
                 const auto pixel = [&](const double u, const double v) {
                     const auto channel = [&](uint16_t vertex::* member) {
                         const auto value = a.*member + u * (b.*member - a.*member) + v * (d.*member - a.*member);
@@ -7100,7 +7114,7 @@ namespace sogen
                 };
                 bool stored = true;
                 visible.for_each_span(area, [&](LONG begin, LONG end, const LONG y) {
-                    const double row = static_cast<double>(y) - oy;
+                    const double row = static_cast<double>(y) - static_cast<double>(shift.y);
                     if (mode == triangle)
                     {
                         std::array<double, 2> crossings{};
@@ -7116,8 +7130,10 @@ namespace sogen
                         edge(b, d);
                         edge(d, a);
                         const auto [first, last] = std::minmax(crossings[0], crossings[1]);
-                        begin = static_cast<LONG>(std::clamp(std::ceil(first) + ox, static_cast<double>(begin), static_cast<double>(end)));
-                        end = static_cast<LONG>(std::clamp(std::ceil(last) + ox, static_cast<double>(begin), static_cast<double>(end)));
+                        begin = static_cast<LONG>(std::clamp(std::ceil(first) + static_cast<double>(shift.x), static_cast<double>(begin),
+                                                             static_cast<double>(end)));
+                        end = static_cast<LONG>(std::clamp(std::ceil(last) + static_cast<double>(shift.x), static_cast<double>(begin),
+                                                           static_cast<double>(end)));
                     }
                     auto* pixels = surface_row(*surface, y);
                     if (mode == vertical)
@@ -7128,7 +7144,7 @@ namespace sogen
                     {
                         for (auto x = begin; x < end; ++x)
                         {
-                            const auto px = static_cast<double>(x) - ox - a.x;
+                            const auto px = static_cast<double>(x) - static_cast<double>(shift.x) - a.x;
                             const auto py = row - a.y;
                             pixels[x] = mode == horizontal ? pixel(px / bx, 0)
                                                            : pixel((px * dy - py * dx) / determinant, (bx * py - by * px) / determinant);
