@@ -8315,6 +8315,8 @@ namespace sogen
                     std::array<std::byte, 0x10> context;
                     uint64_t present_limit_semaphore_id;
                     uint32_t flip_interval;
+                    std::array<std::byte, 0x54> flip_properties;
+                    handle sync_object;
                 };
 
                 struct present_with_flip_token
@@ -8326,12 +8328,14 @@ namespace sogen
                 };
 
                 static_assert(offsetof(flip_token_prefix, present_limit_semaphore_id) == 0x30);
+                static_assert(offsetof(flip_token_prefix, sync_object) == 0x90);
                 static_assert(offsetof(present_with_flip_token, token) == 0x168);
 
                 struct flip_present_info
                 {
                     handle composition_surface{};
                     std::optional<bool> vsync{};
+                    dxgk_state::fence_point flip_fence{};
                 };
 
                 if ((flags & d3dkmt_present_redirected_flip) == 0)
@@ -8347,12 +8351,14 @@ namespace sogen
                     return flip_present_info{};
                 }
 
+                const auto* shared = c.proc.dxgk_shared_objects.get(token->sync_object);
                 return flip_present_info{
                     .composition_surface =
                         token->binding_id == dxgk_state::composition_surface_binding_id && token->present_limit_semaphore_id != 0
                             ? make_handle(token->logical_surface)
                             : handle{},
                     .vsync = token->flip_interval != 0,
+                    .flip_fence = {.handle = shared ? shared->monitored_fence : 0, .value = token->fence_value},
                 };
             };
 
@@ -8366,7 +8372,8 @@ namespace sogen
                                                       .source_left = present->SrcRect.left,
                                                       .source_top = present->SrcRect.top,
                                                       .source_right = present->SrcRect.right,
-                                                      .source_bottom = present->SrcRect.bottom};
+                                                      .source_bottom = present->SrcRect.bottom,
+                                                      .flip_fence = flip.flip_fence};
             const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request, flip.composition_surface);
             if (status != STATUS_SUCCESS)
             {
@@ -9330,9 +9337,24 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu()
+        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU> wait_desc)
         {
-            return STATUS_SUCCESS;
+            if (!wait_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            const auto wait = wait_desc.try_read();
+            if (!wait)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            auto points = read_dxgk_fence_points(c, wait->ObjectCount, wait->ObjectHandleArray, wait->Value.MonitoredFenceValueArray);
+            if (!points)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            return c.proc.dxgk.wait_from_gpu(wait->hContext, std::move(*points));
         }
 
         NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(

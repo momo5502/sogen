@@ -794,6 +794,23 @@ namespace sogen
     static_assert(offsetof(EMU_D3DKMT_PRESENT, Flags) == 0x58);
     static_assert(offsetof(EMU_D3DKMT_PRESENT, BroadcastContextCount) == 0x5C);
 
+    struct EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU
+    {
+        UINT32 hContext;
+        UINT32 ObjectCount;
+        UINT64 ObjectHandleArray;
+
+        union
+        {
+            UINT64 MonitoredFenceValueArray;
+            UINT64 FenceValue;
+            UINT64 Reserved[8];
+        } Value;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU) == 0x50);
+    static_assert(offsetof(EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU, Value) == 0x10);
+
     struct EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU
     {
         UINT32 hDevice;

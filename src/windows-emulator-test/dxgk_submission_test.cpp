@@ -9,6 +9,7 @@ namespace sogen::syscalls
     NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters2(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS2> enum_adapters);
+    NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
     NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
                                              uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
 }
@@ -213,6 +214,37 @@ namespace sogen::test
         EXPECT_FALSE(proc.events.get(notification)->is_signaled());
     }
 
+    TEST(DxgkSubmissionTest, CrossDeviceWaitHoldsTheConsumerUntilEverySharedFenceIsReady)
+    {
+        auto win_emu = make_emulator();
+        auto& dxgk = win_emu.process.dxgk;
+        const auto producer_device = dxgk.create_device();
+        const auto consumer_device = dxgk.create_device();
+        const auto consumer = dxgk.create_context(win_emu.memory, consumer_device, false);
+        const auto producer = dxgk.create_context(win_emu.memory, producer_device, false);
+        uint64_t cpu{}, gpu{};
+        const auto source = dxgk.create_monitored_fence(win_emu.memory, producer_device, 0, cpu, gpu);
+        const auto shared = dxgk.open_shared_monitored_fence(source, consumer_device, cpu, gpu);
+        const auto local = dxgk.create_monitored_fence(win_emu.memory, consumer_device, 0, cpu, gpu);
+        const auto start = win_emu.process.events.store(event{});
+        const auto finish = win_emu.process.events.store(event{});
+
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_gpu(consumer, {{shared, 2}, {local, 1}}));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.submit(win_emu.process, std::array{consumer}, dxgk_state::submission_events{start, finish}));
+        ASSERT_TRUE(dxgk.destroy_monitored_fence(win_emu, shared));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(win_emu, std::array{producer}, {{source, 1}}, {}, false, false));
+        dxgk.advance(win_emu);
+        EXPECT_FALSE(win_emu.process.events.get(start)->is_signaled());
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_cpu(win_emu, {{local, 1}}, false));
+        dxgk.advance(win_emu);
+        EXPECT_FALSE(win_emu.process.events.get(start)->is_signaled());
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(win_emu, std::array{producer}, {{source, 2}}, {}, false, false));
+        dxgk.advance(win_emu);
+        EXPECT_TRUE(win_emu.process.events.get(start)->is_signaled());
+        win_emu.signal_event(*win_emu.process.events.get(finish));
+        dxgk.advance(win_emu);
+    }
+
     TEST(DxgkSubmissionTest, RedirectedFlipCopiesPixelsAfterWarpCompletion)
     {
         auto win_emu = make_emulator();
@@ -359,6 +391,92 @@ namespace sogen::test
         uint32_t retired{};
         EXPECT_FALSE(win_emu.memory.try_read_memory(backing, &retired, sizeof(retired)));
         EXPECT_TRUE(proc.gdi_window_surfaces.empty());
+    }
+
+    TEST(DxgkSubmissionTest, FlipTokenSignalsSharedFenceOnlyAfterPresentationCompletes)
+    {
+        auto backend = std::make_unique<delayed_present_ui>();
+        auto* const ui = backend.get();
+        auto win_emu = make_emulator(std::move(backend));
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, device, false);
+        proc.user_handles.setup(false);
+        const auto [window_handle, win] = proc.windows.create(win_emu.memory);
+        win.handle = window_handle.bits;
+        win.host_surface_window = true;
+        const auto source =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 1, .height = 1, .pitch = 4});
+        uint64_t cpu{}, gpu{};
+        const auto fence = dxgk.create_monitored_fence(win_emu.memory, device, 0, cpu, gpu);
+        dxgk_shared_object shared{};
+        shared.monitored_fence = fence;
+        const auto sync = proc.dxgk_shared_objects.store(std::move(shared));
+        const syscall_context syscall{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = proc};
+        const auto address = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        const emulator_object<EMU_D3DKMT_PRESENT> present{syscall.emu, address};
+        present.write({.hContext = context, .hWindow = window_handle.bits, .hSource = source, .Flags = d3dkmt_present_redirected_flip});
+        constexpr uint64_t value = 0x100000002;
+        syscall.emu.write_memory<uint32_t>(address + 0x168, 2);
+        syscall.emu.write_memory(address + 0x178, value);
+        syscall.emu.write_memory(address + 0x1F8, sync);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIPresent(syscall, present));
+        ASSERT_TRUE(proc.dxgk_shared_objects.erase(sync));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_gpu(context, {{fence, value}}));
+        const auto ready = proc.events.store(event{});
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(win_emu, std::array{context}, {}, ready, false, false));
+        dxgk.advance(win_emu);
+        EXPECT_FALSE(proc.events.get(ready)->is_signaled());
+        EXPECT_EQ(0u, win_emu.memory.read_memory<uint64_t>(cpu));
+        ui->complete_present();
+        win_emu.synchronize([&] { win_emu.apply_pending_guest_completions(); });
+        dxgk.advance(win_emu);
+        EXPECT_EQ(value, win_emu.memory.read_memory<uint64_t>(cpu));
+        EXPECT_TRUE(proc.events.get(ready)->is_signaled());
+    }
+
+    TEST(DxgkSubmissionTest, DroppedAndDiscardedPresentsUnblockSharedFenceWaiters)
+    {
+        auto backend = std::make_unique<delayed_present_ui>();
+        auto* const ui = backend.get();
+        auto win_emu = make_emulator(std::move(backend));
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto device = dxgk.create_device();
+        const auto observer = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, device, false);
+        proc.user_handles.setup(false);
+        auto [window_handle, win] = proc.windows.create(win_emu.memory);
+        win.handle = window_handle.bits;
+        win.host_surface_window = false;
+        const auto source =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 1, .height = 1, .pitch = 4});
+        uint64_t cpu{}, gpu{}, blocked_cpu{};
+        const auto fence = dxgk.create_monitored_fence(win_emu.memory, device, 0, cpu, gpu);
+        const auto shared = dxgk.open_shared_monitored_fence(fence, observer, cpu, gpu);
+        ASSERT_NE(0u, shared);
+        dxgk_state::present_request request{.window_handle = window_handle.bits,
+                                            .source_handle = source,
+                                            .flags = d3dkmt_present_redirected_flip,
+                                            .flip_fence = {fence, 1}};
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        EXPECT_EQ(1u, win_emu.memory.read_memory<uint64_t>(cpu));
+
+        win.host_surface_window = true;
+        const auto blocked = dxgk.create_monitored_fence(win_emu.memory, device, 0, blocked_cpu, gpu);
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_gpu(context, {{blocked, 1}}));
+        request.flip_fence.value = 2;
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        dxgk.advance(win_emu);
+        EXPECT_EQ(1u, win_emu.memory.read_memory<uint64_t>(cpu));
+        ASSERT_TRUE(dxgk.destroy_device(win_emu, device));
+        EXPECT_TRUE(ui->presentations.empty());
+        EXPECT_EQ(2u, win_emu.memory.read_memory<uint64_t>(cpu));
+        ASSERT_TRUE(dxgk.destroy_monitored_fence(win_emu, shared));
+        uint64_t value{};
+        EXPECT_FALSE(win_emu.memory.try_read_memory(cpu, &value, sizeof(value)));
+        EXPECT_FALSE(win_emu.memory.try_read_memory(blocked_cpu, &value, sizeof(value)));
     }
 
     TEST(DxgkSubmissionTest, FlipModelPresentReleasesBoundSemaphoreForSeparatePresentAllocation)
