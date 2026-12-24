@@ -1868,13 +1868,9 @@ namespace sogen
                 const int sy = y0 < y1 ? 1 : -1;
                 int err = dx + dy;
 
-                for (;;)
+                while (x0 != x1 || y0 != y1)
                 {
                     set_clipped_pixel(surface, visible, x0, y0, color);
-                    if (x0 == x1 && y0 == y1)
-                    {
-                        break;
-                    }
 
                     const int e2 = err * 2;
                     if (e2 >= dy)
