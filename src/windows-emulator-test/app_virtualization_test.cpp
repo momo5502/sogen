@@ -8,9 +8,106 @@ namespace sogen::test
 {
     namespace
     {
+        class ClickToRunTest : public RpcProtocolTest
+        {
+          protected:
+            ClickToRunTest()
+            {
+                this->load_registry = true;
+            }
+        };
+
         class AppVirtualizationTest : public RpcProtocolTest
         {
         };
+    }
+
+    TEST_F(AppVirtualizationTest, ManagementProbeReportsListeningButUnknownInterfacesAreRejected)
+    {
+        constexpr std::array<uint8_t, 16> management = {0x80, 0xbd, 0xa8, 0xaf, 0x8a, 0x7d, 0xc9, 0x11,
+                                                        0xbe, 0xf4, 0x08, 0x00, 0x2b, 0x10, 0x29, 0x89};
+        constexpr std::u16string_view service = u"\\RPC Control\\C2RClientAPI_Server_System16";
+        this->bind(service, management, 4);
+        const auto reply = this->call(2, {});
+        ASSERT_EQ(STATUS_SUCCESS, reply.status);
+        ASSERT_TRUE(reply.payload);
+        EXPECT_EQ(0u, read<uint32_t>(*reply.payload, 24));
+        EXPECT_EQ(1u, read<uint32_t>(*reply.payload, 28));
+        this->bind(service, {0x42}, 4);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, this->call(0, {}).status);
+    }
+
+    TEST_F(ClickToRunTest, ProductSettingUsesOnlyGuestConfigurationAndNdr32Bounds)
+    {
+        constexpr std::array<uint8_t, 16> c2r_interface{0x0e, 0x3a, 0x9d, 0x46, 0x64, 0xe1, 0x2e, 0x42,
+                                                        0xa6, 0x62, 0x9c, 0xbe, 0x06, 0x21, 0x40, 0x7e};
+        constexpr std::u16string_view service = u"\\RPC Control\\C2RClientAPI_Server_System16";
+        this->bind(service, c2r_interface, utils::aligned_binary_writer::pointer_size_32);
+
+        struct setting_request
+        {
+            std::u16string_view name = u"ProductReleaseId";
+            uint32_t kind = 2;
+            uint32_t office_major_version = 16;
+            uint32_t buffer_max = 260;
+            bool terminate_name = true;
+            bool terminate_buffer = true;
+            size_t truncate{};
+        };
+
+        const auto query = [&](uint32_t cch, const setting_request& input = {}) {
+            std::vector<uint8_t> ndr;
+            utils::aligned_binary_writer writer(ndr, utils::aligned_binary_writer::pointer_size_32);
+            writer.write(input.kind);
+            writer.write_ndr_u16string(input.name);
+            if (!input.terminate_name)
+            {
+                writer.write_at(writer.offset() - sizeof(char16_t), u'X');
+            }
+            writer.write(input.buffer_max);
+            writer.write(uint32_t{0});
+            writer.write(uint32_t{1});
+            writer.write(input.terminate_buffer ? u'\0' : u'X');
+            writer.write(cch);
+            writer.write(input.office_major_version);
+            return this->call(31, std::span{ndr}.first(ndr.size() - input.truncate));
+        };
+        const auto expect_product = [&](const lpc_request_result& reply, std::u16string_view expected, uint32_t cch, uint32_t hresult) {
+            ASSERT_EQ(STATUS_SUCCESS, reply.status);
+            ASSERT_TRUE(reply.payload);
+            const auto& data = *reply.payload;
+            EXPECT_EQ(cch, read<uint32_t>(data, 24));
+            EXPECT_EQ(0u, read<uint32_t>(data, 28));
+            ASSERT_EQ(expected.size() + 1, read<uint32_t>(data, 32));
+            const auto terminator = 36 + expected.size() * sizeof(char16_t);
+            const auto result = align_up(terminator + sizeof(char16_t), sizeof(uint32_t));
+            ASSERT_EQ(result + sizeof(uint32_t), data.size());
+            EXPECT_EQ(0, std::memcmp(data.data() + 36, expected.data(), expected.size() * sizeof(char16_t)));
+            EXPECT_EQ(u'\0', read<char16_t>(data, terminator));
+            EXPECT_EQ(hresult, read<uint32_t>(data, result));
+        };
+
+        constexpr std::u16string_view installed = u"SampleProduct";
+        const auto key = this->emu->registry.create_key(u"\\Registry\\Machine\\SOFTWARE\\Microsoft\\Office\\ClickToRun\\Configuration");
+        ASSERT_TRUE(key);
+        this->emu->registry.set_value(*key, "ProductReleaseIds", REG_SZ, std::as_bytes(std::span{installed.data(), installed.size() + 1}));
+        constexpr auto length = static_cast<uint32_t>(installed.size());
+        expect_product(query(length + 1, {.name = u"productreleaseid", .buffer_max = length + 1}), installed, length + 1, 0);
+        expect_product(query(length, {.buffer_max = length}), u"", length, 0x8007007Au);
+        expect_product(query(0), u"", 260, 0x8007007Au);
+        expect_product(query(260), installed, 260, 0);
+        ASSERT_TRUE(this->emu->registry.delete_value(*key, "ProductReleaseIds"));
+        expect_product(query(260), u"", 260, 0);
+
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, query(260, {.name = u"SharedComputerLicensing"}).status);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, query(260, {.kind = 1}).status);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, query(260, {.office_major_version = 15}).status);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, query(260, {.buffer_max = 259}).status);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, query(260, {.terminate_name = false}).status);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, query(260, {.terminate_buffer = false}).status);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, query(260, {.truncate = 1}).status);
+        this->bind(service, c2r_interface, utils::aligned_binary_writer::pointer_size_64);
+        EXPECT_EQ(STATUS_NOT_SUPPORTED, query(260).status);
     }
 
     TEST_F(AppVirtualizationTest, AppVNotificationRegistersOnlyTheCurrentGuestProcess)
