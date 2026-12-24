@@ -310,6 +310,31 @@ namespace sogen::test
         EXPECT_EQ(mm.allocate_host_memory(size, above_highest, memory_permission::read_write, highest), 0u);
     }
 
+    TEST(HostAllocationTest, FailedPlaceholderReplacementPreservesTheSplitEntry)
+    {
+        fake_host_memory host{};
+        host.maps_only_at_source = true;
+        memory_manager mm{host};
+
+        const uint64_t base = mm.allocate_memory(0x20000, memory_permission::read_write, true, 0, memory_region_kind::placeholder);
+        ASSERT_NE(base, 0u);
+        ASSERT_EQ(mm.get_region_kind(base), memory_region_kind::placeholder);
+
+        constexpr uint64_t piece = 0x1000;
+        ASSERT_TRUE(mm.split_placeholder(base, piece));
+        const uint64_t tail = base + piece;
+        const auto tail_length = mm.get_region_info(tail).allocation_length;
+        ASSERT_EQ(mm.get_region_kind(tail), memory_region_kind::placeholder);
+
+        void* const unmappable = reinterpret_cast<void*>(tail + 0x40000000ull);
+        EXPECT_FALSE(mm.replace_placeholder_with_host_memory(tail, tail_length, unmappable, memory_permission::read_write));
+        EXPECT_EQ(mm.get_region_kind(tail), memory_region_kind::placeholder);
+        EXPECT_EQ(mm.get_region_info(tail).allocation_length, tail_length);
+
+        EXPECT_TRUE(mm.replace_placeholder_with_host_memory(base, piece, reinterpret_cast<void*>(base), memory_permission::read_write));
+        EXPECT_NE(mm.get_region_kind(base), memory_region_kind::placeholder);
+    }
+
     TEST(HostAllocationTest, PlacedHostMemoryNeedsBackendPlacement)
     {
         fake_host_memory host{};
