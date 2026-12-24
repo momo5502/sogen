@@ -10300,9 +10300,15 @@ namespace sogen
             return 500;
         }
 
-        uint32_t handle_NtUserGetCaretBlinkTime()
+        uint32_t handle_NtUserGetCaretBlinkTime(const syscall_context& c)
         {
-            return 530;
+            return c.proc.accessibility.caret_blink_time;
+        }
+
+        BOOL handle_NtUserSetCaretBlinkTime(const syscall_context& c, const uint32_t milliseconds)
+        {
+            c.proc.accessibility.caret_blink_time = milliseconds;
+            return TRUE;
         }
 
         BOOL handle_NtUserFlashWindowEx()
