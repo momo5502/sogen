@@ -5,6 +5,7 @@
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state);
+    hdc handle_NtUserGetDC(const syscall_context& c, hwnd window);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
     NTSTATUS handle_NtGdiDdDDIDestroyDevice(const syscall_context& c, emulator_object<uint32_t> device_desc);
     NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query);
@@ -366,7 +367,8 @@ namespace sogen::test
 
     TEST(DxgkSubmissionTest, ChildPresentPreservesSmallerRootFrameAndFillsExposedClient)
     {
-        auto win_emu = make_emulator();
+        auto win_emu = create_sample_emulator();
+        win_emu.setup_process_if_necessary();
         auto& proc = win_emu.process;
         auto& dxgk = proc.dxgk;
         const auto device = dxgk.create_device();
@@ -376,7 +378,6 @@ namespace sogen::test
         ASSERT_NE(0u, allocation);
         const auto backing = dxgk.get_allocation(allocation)->backing_memory;
 
-        proc.user_handles.setup(false);
         const auto [root_handle, root] = proc.windows.create(win_emu.memory);
         root.handle = static_cast<hwnd>(root_handle.bits);
         root.style = WS_VISIBLE;
@@ -407,9 +408,9 @@ namespace sogen::test
         win_emu.memory.write_memory(backing, std::array<uint32_t, 4>{0xFF123456, 0xFF123456, 0xFF123456, 0xFF123456});
         ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
 
-        constexpr uint32_t dc = 1;
-        proc.gdi_dc_states[dc].target_window = root.handle;
         const syscall_context syscall{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = proc};
+        const auto dc = syscalls::handle_NtUserGetDC(syscall, root.handle);
+        ASSERT_NE(0u, dc);
         EXPECT_EQ(0x000000FFu, syscalls::handle_NtGdiGetPixel(syscall, dc, 0, 0));
         EXPECT_EQ(0x0000FF00u, syscalls::handle_NtGdiGetPixel(syscall, dc, 1, 0));
         EXPECT_EQ(0x00FF0000u, syscalls::handle_NtGdiGetPixel(syscall, dc, 0, 1));
