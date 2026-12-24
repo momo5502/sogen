@@ -26,6 +26,19 @@ namespace sogen
             return !root_stat || is_directory(*root_stat);
         }
 
+        // Folders above a mount have no file of their own, so their stable file ID comes from their path.
+        uint64_t folder_file_id(const windows_path& folder)
+        {
+            uint64_t hash = 0xcbf29ce484222325;
+            for (const auto c : folder.u16string())
+            {
+                hash ^= c;
+                hash *= 0x100000001b3;
+            }
+
+            return hash;
+        }
+
         NTSTATUS copy_file(i_file& source, i_file& destination)
         {
             std::vector<std::byte> buffer(0x10000);
@@ -245,6 +258,7 @@ namespace sogen
                 folder = folder.parent();
             }
 
+            folder_stat->st_ino = folder_file_id(folder);
             folders.try_emplace(folder.leaf(), *folder_stat);
         }
 
