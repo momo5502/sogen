@@ -226,6 +226,20 @@ namespace sogen::test
         return create_sample_emulator(std::move(settings), config);
     }
 
+    inline std::unique_ptr<windows_emulator> create_section_test_emulator()
+    {
+        emulator_interfaces interfaces{};
+        interfaces.audio = std::make_unique<null_audio_backend>();
+        interfaces.console = std::make_unique<null_console_backend>();
+        interfaces.ui = std::make_unique<null_ui_backend>();
+        auto machine = create_x86_64_emulator_from_environment();
+        const emulator_settings settings{.disable_logging = true,
+                                         .intercept_kusd = !machine->guest_sees_host_shared_data(),
+                                         .emulation_root = get_emulator_root(),
+                                         .load_registry = false};
+        return std::make_unique<windows_emulator>(std::move(machine), settings, emulator_callbacks{}, std::move(interfaces));
+    }
+
     inline windows_emulator create_empty_emulator(emulator_interfaces interfaces = {})
     {
         emulator_settings settings{

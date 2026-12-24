@@ -102,7 +102,7 @@ namespace sogen
             }
         }
 
-        const auto move_view = [&](const moving_view& view, uint8_t* host_memory) {
+        const auto move_view = [&](const moving_view& view, const utils::shared_host_buffer& host_memory) {
             if (memory.get_region_kind(view.address) != memory_region_kind::free && !memory.release_memory(view.address, 0))
             {
                 throw std::runtime_error("Cannot release a section view to move it");
@@ -116,7 +116,7 @@ namespace sogen
         {
             for (; current < moving.size(); ++current)
             {
-                move_view(moving[current], larger.data());
+                move_view(moving[current], larger);
             }
         }
         catch (...)
@@ -125,7 +125,7 @@ namespace sogen
             const auto move_back = [&]() noexcept {
                 for (size_t i = 0; i <= current; ++i)
                 {
-                    move_view(moving[i], stored.memory.data());
+                    move_view(moving[i], stored.memory);
                 }
             };
             move_back();
@@ -193,7 +193,7 @@ namespace sogen
             return 0;
         }
 
-        auto* const host_pointer = entry->second.memory.data() + offset;
+        const host_memory_view source{entry->second.memory, static_cast<size_t>(offset)};
         uint64_t address = requested_address;
         if (address != 0 && (address < MIN_ALLOCATION_ADDRESS || address >= MAX_ALLOCATION_END_EXCL ||
                              size > MAX_ALLOCATION_END_EXCL - address || address + size - 1 > highest_address))
@@ -206,10 +206,10 @@ namespace sogen
         const auto replaces_placeholder = address != 0 && memory.get_region_kind(address) == memory_region_kind::placeholder;
         if (address == 0)
         {
-            address = memory.allocate_host_memory(size, host_pointer, permissions, highest_address);
+            address = memory.allocate_host_memory(size, source, permissions, highest_address);
         }
-        else if (replaces_placeholder ? !memory.replace_placeholder_with_host_memory(address, size, host_pointer, permissions)
-                                      : !memory.allocate_host_memory_at(address, size, host_pointer, permissions))
+        else if (replaces_placeholder ? !memory.replace_placeholder_with_host_memory(address, size, source, permissions)
+                                      : !memory.allocate_host_memory_at(address, size, source, permissions))
         {
             address = 0;
         }
@@ -260,11 +260,12 @@ namespace sogen
         return address - entry->first < entry->second.size ? entry : this->views_.end();
     }
 
-    void section_view_manager::alias_view(memory_manager& memory, const uint64_t address, const view& mapped, uint8_t* host_memory,
-                                          const std::u16string& file_name,
+    void section_view_manager::alias_view(memory_manager& memory, const uint64_t address, const view& mapped,
+                                          const utils::shared_host_buffer& host_memory, const std::u16string& file_name,
                                           const std::span<const basic_memory_region<nt_memory_permission>> protections)
     {
-        if (!memory.allocate_host_memory_at(address, static_cast<size_t>(mapped.size), host_memory + mapped.offset, mapped.permissions))
+        if (!memory.allocate_host_memory_at(address, static_cast<size_t>(mapped.size), {host_memory, static_cast<size_t>(mapped.offset)},
+                                            mapped.permissions))
         {
             throw std::runtime_error("Cannot map a section view at its address");
         }
@@ -428,7 +429,7 @@ namespace sogen
         for (const auto& [address, mapped] : this->views_)
         {
             const auto& stored = this->storages_.at(mapped.storage_id);
-            alias_view(memory, address, mapped, stored.memory.data(), stored.file_name, this->restored_protections_[address]);
+            alias_view(memory, address, mapped, stored.memory, stored.file_name, this->restored_protections_[address]);
         }
 
         this->restored_protections_.clear();

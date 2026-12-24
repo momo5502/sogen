@@ -21,6 +21,11 @@ namespace sogen::utils
         static shared_host_buffer create_named(size_t size);
         static std::optional<shared_host_buffer> open_named(const std::string& name, size_t size);
 
+#ifdef _WIN32
+        bool map_alias(void* target, size_t offset, size_t size) const;
+        static void unmap_alias(void* target);
+#endif
+
         shared_host_buffer(const shared_host_buffer&) = delete;
         shared_host_buffer& operator=(const shared_host_buffer&) = delete;
 
