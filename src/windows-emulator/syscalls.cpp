@@ -1691,13 +1691,19 @@ namespace sogen
 
         NTSTATUS handle_NtTerminateJobObject(const syscall_context& c, const handle job_handle, const NTSTATUS exit_status)
         {
-            auto* job = c.proc.jobs.get(job_handle);
+            const auto* job = c.proc.jobs.get(job_handle);
             if (!job)
             {
                 return STATUS_INVALID_HANDLE;
             }
 
-            process_context::terminate_job_processes(c.win_emu, *job, static_cast<uint32_t>(exit_status));
+            if (auto* manager = c.win_emu.processes())
+            {
+                for (const auto& member : job->processes)
+                {
+                    (void)manager->terminate_process(managed_process{.value = member.process}, static_cast<uint32_t>(exit_status));
+                }
+            }
 
             if (job->contains_current_process)
             {
