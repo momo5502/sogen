@@ -27,6 +27,13 @@ namespace sogen
                 throw std::runtime_error(path.string() + " was saved " + std::string(saved_state) + ", but its mount is not writable now");
             }
         }
+
+        void set_file_times(struct compat_stat& destination, const struct compat_stat& source)
+        {
+            destination.st_atimespec = source.st_atimespec;
+            destination.st_mtimespec = source.st_mtimespec;
+            destination.st_ctimespec = source.st_ctimespec;
+        }
     }
 
     guest_file::guest_file(file_system& file_sys, const windows_path& path, std::u16string mode, std::unique_ptr<i_file> io)
@@ -177,7 +184,14 @@ namespace sogen
         }
         else
         {
-            buffer.write_optional(this->opened_stat_);
+            // The host changes a directory's times on its own, also when something only reads it.
+            auto saved_stat = this->opened_stat_;
+            if (saved_stat)
+            {
+                set_file_times(*saved_stat, {});
+            }
+
+            buffer.write_optional(saved_stat);
         }
     }
 
@@ -227,6 +241,13 @@ namespace sogen
         if (!buffer.read<bool>())
         {
             buffer.read_optional(this->opened_stat_);
+
+            const auto current_stat = this->file_sys_->stat(this->path_);
+            if (this->opened_stat_ && current_stat)
+            {
+                set_file_times(*this->opened_stat_, *current_stat);
+            }
+
             return;
         }
 
