@@ -4,6 +4,8 @@
 
 namespace sogen::syscalls
 {
+    NTSTATUS handle_NtQuerySecurityObject(const syscall_context& c, handle h, SECURITY_INFORMATION security_information,
+                                          emulator_pointer security_descriptor, ULONG length, emulator_object<ULONG> length_needed);
     NTSTATUS handle_NtQueryInformationToken(const syscall_context& c, handle token_handle, TOKEN_INFORMATION_CLASS information_class,
                                             uint64_t information, ULONG information_length, emulator_object<ULONG> return_length);
     NTSTATUS handle_NtAccessCheck(const syscall_context& c, uint64_t security_descriptor, handle requested_token,
@@ -680,6 +682,35 @@ namespace sogen::test
     {
         const auto expected = this->elevated() ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
         EXPECT_EQ(expected, this->check_access(CURRENT_PROCESS_TOKEN, administrators_sid, 1));
+    }
+
+    TEST_P(ElevatedTokenTest, ProcessThreadAndTokenReportGuestMandatoryLabels)
+    {
+        const auto address = this->storage + 0x100;
+        const emulator_object<ULONG> needed{this->emu->memory, this->storage};
+        for (const auto object : {CURRENT_PROCESS, CURRENT_THREAD, CURRENT_PROCESS_TOKEN})
+        {
+            EXPECT_EQ(STATUS_BUFFER_TOO_SMALL,
+                      syscalls::handle_NtQuerySecurityObject(this->context(), object, LABEL_SECURITY_INFORMATION, address, 47, needed));
+            ASSERT_EQ(48u, needed.read());
+            ASSERT_EQ(STATUS_SUCCESS,
+                      syscalls::handle_NtQuerySecurityObject(this->context(), object, LABEL_SECURITY_INFORMATION, address, 48, needed));
+            const auto sd = this->emu->memory.read_memory<SECURITY_DESCRIPTOR_RELATIVE>(address);
+            EXPECT_EQ(0x8810u, sd.Control);
+            ASSERT_EQ(20u, sd.Sacl);
+            const auto acl = this->emu->memory.read_memory<ACL>(address + sd.Sacl);
+            EXPECT_EQ(ACL_REVISION, acl.AclRevision);
+            EXPECT_EQ(28u, acl.AclSize);
+            EXPECT_EQ(1u, acl.AceCount);
+            const auto ace = this->emu->memory.read_memory<ACE_HEADER>(address + sd.Sacl + sizeof(ACL));
+            EXPECT_EQ(SYSTEM_MANDATORY_LABEL_ACE_TYPE, ace.AceType);
+            EXPECT_EQ(0u, ace.AceFlags);
+            EXPECT_EQ(20u, ace.AceSize);
+            EXPECT_EQ(object == CURRENT_PROCESS_TOKEN ? 1u : 3u, this->emu->memory.read_memory<ACCESS_MASK>(address + 32));
+            sid_bytes sid(12);
+            this->emu->memory.read_memory(address + 36, sid.data(), sid.size());
+            EXPECT_EQ(this->elevated() ? high_integrity_sid : medium_integrity_sid, sid);
+        }
     }
 
     TEST_P(ElevatedTokenTest, AnonymousImpersonationIsNeverElevated)
