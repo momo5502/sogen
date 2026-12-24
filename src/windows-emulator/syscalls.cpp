@@ -1055,6 +1055,7 @@ namespace sogen
         int32_t handle_NtGdiCombineRgn(const syscall_context& c, handle destination, handle first_source, handle second_source,
                                        int32_t mode);
         int32_t handle_NtGdiGetRandomRgn(const syscall_context& c, hdc dc, uint64_t region, LONG index);
+        int32_t handle_NtGdiGetRgnBox(const syscall_context& c, handle region, emulator_pointer output);
         uint32_t handle_NtGdiGetRegionData(const syscall_context& c, handle hrgn, ULONG buffer_size, emulator_pointer region_data);
         int32_t handle_NtGdiGetAppClipBox(const syscall_context& c, hdc dc, emulator_object<RECT> rect);
         int32_t handle_NtGdiExcludeClipRect(const syscall_context& c, hdc dc, LONG x_left, LONG y_top, LONG x_right, LONG y_bottom);
@@ -2090,6 +2091,7 @@ namespace sogen
         add_handler(NtGdiEqualRgn);
         add_handler(NtGdiCombineRgn);
         add_handler(NtGdiGetRandomRgn);
+        add_handler(NtGdiGetRgnBox);
         add_handler(NtGdiGetRegionData);
         add_handler(NtGdiGetAppClipBox);
         add_handler(NtGdiExcludeClipRect);

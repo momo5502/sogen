@@ -6197,6 +6197,22 @@ namespace sogen
             return (dc != 0 && region != 0) ? 1 : 0;
         }
 
+        int32_t handle_NtGdiGetRgnBox(const syscall_context& c, const handle region, const emulator_pointer output)
+        {
+            const auto rects = read_gdi_region(c, static_cast<uint32_t>(region.bits));
+            if (!rects)
+            {
+                return RGN_ERROR;
+            }
+
+            const auto bounds = region_bounds(*rects);
+            if (!c.emu.try_write_memory(output, &bounds, sizeof(bounds)))
+            {
+                return RGN_ERROR;
+            }
+            return static_cast<int32_t>(region_complexity(*rects));
+        }
+
         uint32_t handle_NtGdiGetRegionData(const syscall_context& c, const handle hrgn, const ULONG buffer_size,
                                            const emulator_pointer region_data)
         {
