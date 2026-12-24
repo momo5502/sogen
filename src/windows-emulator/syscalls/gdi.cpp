@@ -1837,14 +1837,9 @@ namespace sogen
                     }
                 };
 
-                for (;;)
+                while (x0 != x1 || y0 != y1)
                 {
                     set_clipped_pixel(surface, visible, x0, y0, color);
-                    if (x0 == x1 && y0 == y1)
-                    {
-                        flush_row();
-                        break;
-                    }
 
                     const int e2 = err * 2;
                     if (e2 <= dx)
@@ -1863,6 +1858,8 @@ namespace sogen
                         start_x = x0;
                     }
                 }
+
+                flush_row();
             }
 
             bool point_in_rect(const int x, const int y, const RECT* clip)
