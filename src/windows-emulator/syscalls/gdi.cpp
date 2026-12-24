@@ -8310,37 +8310,12 @@ namespace sogen
             }
 
             const auto read_flip_present_info = [&](const emulator_object<EMU_D3DKMT_PRESENT> desc, const uint32_t flags) {
-                struct flip_token_prefix
-                {
-                    uint32_t model;
-                    uint32_t token_size;
-                    uint64_t binding_id;
-                    uint64_t fence_value;
-                    uint64_t logical_surface;
-                    std::array<std::byte, 0x10> context;
-                    uint64_t present_limit_semaphore_id;
-                    uint32_t flip_interval;
-                    std::array<std::byte, 0x54> flip_properties;
-                    handle sync_object;
-                };
-
-                struct present_with_flip_token
-                {
-                    EMU_D3DKMT_PRESENT prefix;
-                    std::array<uint32_t, 64> broadcast_contexts;
-                    uint64_t present_limit_semaphore;
-                    flip_token_prefix token;
-                };
-
-                static_assert(offsetof(flip_token_prefix, present_limit_semaphore_id) == 0x30);
-                static_assert(offsetof(flip_token_prefix, sync_object) == 0x90);
-                static_assert(offsetof(present_with_flip_token, token) == 0x168);
-
                 struct flip_present_info
                 {
                     handle composition_surface{};
                     std::optional<bool> vsync{};
-                    dxgk_state::fence_point flip_fence{};
+                    uint64_t binding_id{};
+                    uint64_t fence_value{};
                 };
 
                 if ((flags & d3dkmt_present_redirected_flip) == 0)
@@ -8349,21 +8324,18 @@ namespace sogen
                 }
 
                 constexpr uint32_t flip_model = 2;
-                constexpr size_t token_offset = offsetof(present_with_flip_token, token);
-                const auto token = desc.field<flip_token_prefix>(token_offset).try_read();
-                if (!token || token->model != flip_model)
+                constexpr size_t token_offset = offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, PresentHistoryToken);
+                const auto token = desc.field<EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX>(token_offset).try_read();
+                if (!token || token->Model != flip_model)
                 {
                     return flip_present_info{};
                 }
 
-                const auto* shared = c.proc.dxgk_shared_objects.get(token->sync_object);
                 return flip_present_info{
-                    .composition_surface =
-                        token->binding_id == dxgk_state::composition_surface_binding_id && token->present_limit_semaphore_id != 0
-                            ? make_handle(token->logical_surface)
-                            : handle{},
-                    .vsync = token->flip_interval != 0,
-                    .flip_fence = {.handle = shared ? shared->monitored_fence : 0, .value = token->fence_value},
+                    .composition_surface = make_handle(static_cast<uint64_t>(token->Flip.hCompSurf)),
+                    .vsync = token->Flip.FlipInterval != 0,
+                    .binding_id = token->CompositionBindingId,
+                    .fence_value = token->Flip.FenceValue,
                 };
             };
 
@@ -8378,7 +8350,8 @@ namespace sogen
                                                       .source_top = present->SrcRect.top,
                                                       .source_right = present->SrcRect.right,
                                                       .source_bottom = present->SrcRect.bottom,
-                                                      .flip_fence = flip.flip_fence};
+                                                      .composition_binding_id = flip.binding_id,
+                                                      .flip_fence_value = flip.fence_value};
             const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request, flip.composition_surface);
             if (status != STATUS_SUCCESS)
             {

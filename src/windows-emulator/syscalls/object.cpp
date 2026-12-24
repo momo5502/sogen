@@ -85,6 +85,7 @@ namespace sogen
                 auto* surface = c.proc.composition_surfaces.get(h);
                 if (surface && surface->ref_count == 1)
                 {
+                    c.proc.dxgk.release_monitored_fence(c.win_emu.memory, surface->binding.flip_fence);
                     c.proc.release_object(surface->binding.present_limit_semaphore);
                     surface->binding = {};
                 }

@@ -356,20 +356,19 @@ namespace sogen
         }
 
         const auto* surface = proc.composition_surfaces.get(composition_surface);
-        const bool matching_surface = surface && allocation && surface->binding.window == request.window_handle;
+        const bool matching_surface = surface && allocation && surface->binding.id == request.composition_binding_id &&
+                                      surface->binding.window == request.window_handle;
 
         pending_present present{.request = request};
-        if (request.flip_fence.handle != 0)
-        {
-            if (!this->monitored_fences.find_queued(request.flip_fence.handle) && !this->is_monitored_fence(request.flip_fence.handle))
-            {
-                return STATUS_INVALID_HANDLE;
-            }
-            this->monitored_fences.retain(request.flip_fence.handle);
-        }
         if (matching_surface)
         {
             present.present_limit_semaphore = proc.retain_object(surface->binding.present_limit_semaphore).value_or(object_reference{});
+            // CFlipToken::SignalGpuFenceAndPresentLimitSemaphore retires the preceding fence value only above 1.
+            if (surface->binding.flip_fence != 0 && request.flip_fence_value > 1)
+            {
+                present.flip_fence = {.handle = surface->binding.flip_fence, .value = request.flip_fence_value - 1};
+                this->monitored_fences.retain(present.flip_fence.handle);
+            }
         }
 
         if (!source || context == this->contexts.end() || context->second.queue.empty())
@@ -667,7 +666,7 @@ namespace sogen
 
     bool dxgk_state::retain_monitored_fence(const uint32_t handle)
     {
-        if (!this->monitored_fences.find_open(handle))
+        if (!this->monitored_fences.find_open(handle) && !this->monitored_fences.find_queued(handle))
         {
             return false;
         }
@@ -939,12 +938,14 @@ namespace sogen
     {
         buffer.write(this->request);
         buffer.write(this->present_limit_semaphore);
+        buffer.write(this->flip_fence);
     }
 
     void dxgk_state::pending_present::deserialize(utils::buffer_deserializer& buffer)
     {
         buffer.read(this->request);
         buffer.read(this->present_limit_semaphore);
+        buffer.read(this->flip_fence);
     }
 
     void dxgk_state::queued_operation::serialize(utils::buffer_serializer& buffer) const
@@ -1138,8 +1139,7 @@ namespace sogen
     NTSTATUS dxgk_state::execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
                                          const std::optional<RECT>& source)
     {
-        const auto cleanup =
-            utils::finally([&] { complete_present(win_emu, present.present_limit_semaphore, present.request.flip_fence); });
+        const auto cleanup = utils::finally([&] { complete_present(win_emu, present.present_limit_semaphore, present.flip_fence); });
         if (!source)
         {
             return STATUS_SUCCESS;
@@ -1175,13 +1175,12 @@ namespace sogen
         surface = std::move(frame);
 
         std::function<void()> completion;
-        if (present.present_limit_semaphore || present.request.flip_fence.handle != 0)
+        if (present.present_limit_semaphore || present.flip_fence.handle != 0)
         {
-            completion =
-                win_emu.defer_guest_completion([&win_emu, semaphore = present.present_limit_semaphore, fence = present.request.flip_fence](
-                                                   process_context&) { complete_present(win_emu, semaphore, fence); });
+            completion = win_emu.defer_guest_completion([&win_emu, semaphore = present.present_limit_semaphore, fence = present.flip_fence](
+                                                            process_context&) { complete_present(win_emu, semaphore, fence); });
             present.present_limit_semaphore = {};
-            present.request.flip_fence = {};
+            present.flip_fence = {};
         }
 
         win_emu.ui().present_surface(win->handle, ui_present_request{
@@ -1276,7 +1275,7 @@ namespace sogen
             else if (auto* present = std::get_if<pending_present>(&operation.value))
             {
                 this->release_allocation(win_emu.memory, present->request.source_handle);
-                complete_present(win_emu, present->present_limit_semaphore, present->request.flip_fence);
+                complete_present(win_emu, present->present_limit_semaphore, present->flip_fence);
             }
             else if (const auto* wait = std::get_if<fence_wait>(&operation.value))
             {

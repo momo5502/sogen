@@ -71,7 +71,6 @@ namespace sogen
         static constexpr uint32_t discrete_adapter_handle = 0x40000000;
         static constexpr uint32_t shared_primary_handle = 0x7000;
         static constexpr uint32_t legacy_sync_object_handle = 0x40000380;
-        static constexpr uint64_t composition_surface_binding_id = 0;
         static constexpr LUID warp_adapter_luid = {.LowPart = 0x1000, .HighPart = 0};
         static constexpr LUID discrete_adapter_luid = {.LowPart = 0x1001, .HighPart = 0};
         static constexpr std::array adapters{
@@ -210,7 +209,8 @@ namespace sogen
             int32_t source_top{};
             int32_t source_right{};
             int32_t source_bottom{};
-            fence_point flip_fence{};
+            uint64_t composition_binding_id{};
+            uint64_t flip_fence_value{};
 
             void serialize(utils::buffer_serializer& buffer) const
             {
@@ -223,7 +223,8 @@ namespace sogen
                 buffer.write(this->source_top);
                 buffer.write(this->source_right);
                 buffer.write(this->source_bottom);
-                buffer.write(this->flip_fence);
+                buffer.write(this->composition_binding_id);
+                buffer.write(this->flip_fence_value);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
@@ -237,7 +238,8 @@ namespace sogen
                 buffer.read(this->source_top);
                 buffer.read(this->source_right);
                 buffer.read(this->source_bottom);
-                buffer.read(this->flip_fence);
+                buffer.read(this->composition_binding_id);
+                buffer.read(this->flip_fence_value);
             }
         };
 
@@ -386,6 +388,7 @@ namespace sogen
         {
             present_request request;
             object_reference present_limit_semaphore{};
+            fence_point flip_fence{};
 
             void serialize(utils::buffer_serializer& buffer) const;
             void deserialize(utils::buffer_deserializer& buffer);

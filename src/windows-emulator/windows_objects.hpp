@@ -198,24 +198,33 @@ namespace sogen
 
     struct composition_binding
     {
+        uint64_t id{};
         uint64_t window{};
         object_reference present_limit_semaphore{};
+        uint32_t flip_fence{};
     };
 
     struct composition_surface : ref_counted_object
     {
         composition_binding binding{};
+        uint64_t next_binding_id{};
 
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
+            buffer.write(this->next_binding_id);
+            buffer.write(this->binding.id);
             buffer.write(this->binding.window);
             buffer.write(this->binding.present_limit_semaphore);
+            buffer.write(this->binding.flip_fence);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
+            buffer.read(this->next_binding_id);
+            buffer.read(this->binding.id);
             buffer.read(this->binding.window);
             buffer.read(this->binding.present_limit_semaphore);
+            buffer.read(this->binding.flip_fence);
         }
     };
 
