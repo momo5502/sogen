@@ -9661,6 +9661,46 @@ namespace sogen
             return previous && !store_dc_mapping(c, *dc_attr, *mapping) ? FALSE : TRUE;
         }
 
+        BOOL handle_NtGdiGetTransform(const syscall_context& c, const hdc dc, const uint32_t transform, const emulator_pointer result)
+        {
+            constexpr uint32_t world_to_page = 0x0203;
+            constexpr uint32_t world_to_device = 0x0204;
+            constexpr uint32_t page_to_device = 0x0304;
+            constexpr uint32_t device_to_world = 0x0402;
+
+            const auto dc_attr = find_mapping_dc_attr(c, dc);
+            const auto mapping = dc_attr ? load_dc_mapping(c, *dc_attr) : std::nullopt;
+            if (!mapping || !result)
+            {
+                return FALSE;
+            }
+
+            std::array<float, 6> matrix{1, 0, 0, 1, 0, 0};
+            if (transform != world_to_page)
+            {
+                const bool inverse = transform == device_to_world;
+                if (!inverse && transform != page_to_device && transform != world_to_device)
+                {
+                    return FALSE;
+                }
+
+                const auto& from = inverse ? mapping->viewport_ext : mapping->window_ext;
+                const auto& to = inverse ? mapping->window_ext : mapping->viewport_ext;
+                if (from.x == 0 || from.y == 0)
+                {
+                    return FALSE;
+                }
+
+                const auto& source = inverse ? mapping->viewport_org : mapping->window_org;
+                const auto& destination = inverse ? mapping->window_org : mapping->viewport_org;
+                matrix[0] = static_cast<float>(to.x) / static_cast<float>(from.x);
+                matrix[3] = static_cast<float>(to.y) / static_cast<float>(from.y);
+                matrix[4] = static_cast<float>(destination.x) - static_cast<float>(source.x) * matrix[0];
+                matrix[5] = static_cast<float>(destination.y) - static_cast<float>(source.y) * matrix[3];
+            }
+            return c.emu.try_write_memory(result, matrix.data(), sizeof(matrix)) ? TRUE : FALSE;
+        }
+
         BOOL handle_NtGdiTransformPoints(const syscall_context& c, const hdc dc, const emulator_pointer source,
                                          const emulator_pointer destination, const int32_t count, const uint32_t mode)
         {
