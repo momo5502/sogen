@@ -234,12 +234,15 @@ namespace sogen::test
         for (const auto field : {&coalescable_info::apc_routine, &coalescable_info::apc_context, &coalescable_info::wake_context,
                                  &coalescable_info::previous_state})
         {
-            coalescable_info info{.due_time = {.QuadPart = -10000}};
+            coalescable_info info{};
+            info.due_time.QuadPart = -10000;
             info.*field = state;
             this->emu->memory.write_memory(this->storage + 0x300, &info, sizeof(info));
             EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtSetTimerEx(this->context(), h, 0, this->storage + 0x300, sizeof(info)));
         }
-        const coalescable_info delayed{.due_time = {.QuadPart = -10000}, .tolerable_delay = 1};
+        coalescable_info delayed{};
+        delayed.due_time.QuadPart = -10000;
+        delayed.tolerable_delay = 1;
         this->emu->memory.write_memory(this->storage + 0x300, &delayed, sizeof(delayed));
         EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtSetTimerEx(this->context(), h, 0, this->storage + 0x300, sizeof(delayed)));
         EXPECT_FALSE(entry->due_time.has_value());
