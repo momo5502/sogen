@@ -3806,6 +3806,7 @@ namespace sogen
                 return;
             }
 
+            const auto writeback = utils::finally([&] { sync_surface_to_guest_dib(c, *surface); });
             const int ox = x + origin_x;
             const int oy = y + origin_y;
 
@@ -6358,6 +6359,7 @@ namespace sogen
                 accumulate_drawing_bounds(
                     c, dc, (std::min<int64_t>)(dc_state->current_x, x_end), (std::min<int64_t>)(dc_state->current_y, y_end),
                     (std::max<int64_t>)(dc_state->current_x, x_end) + 1, (std::max<int64_t>)(dc_state->current_y, y_end) + 1);
+                sync_surface_to_guest_dib(c, *surface);
             }
 
             dc_state->current_x = x_end;
@@ -6828,6 +6830,7 @@ namespace sogen
             const int64_t left = static_cast<int64_t>(x) + origin_x;
             const int64_t top = static_cast<int64_t>(y) + origin_y;
             fill_rect_rop3(*surface, visible, left, top, left + width, top + height, rop3, color.value_or(0));
+            sync_surface_to_guest_dib(c, *surface);
             return TRUE;
         }
 
@@ -6941,6 +6944,7 @@ namespace sogen
             // wow64win's whNtGdiPolyPatBlt hands a 32-bit guest's entries to this handler in the same 0x18 layout.
             constexpr uint64_t k_entry_size = 0x18;
             constexpr uint64_t k_brush_offset = 0x10;
+            const auto writeback = utils::finally([&] { sync_surface_to_guest_dib(c, *surface); });
             for (DWORD i = 0; i < count; ++i)
             {
                 const auto entry = poly + static_cast<uint64_t>(i) * k_entry_size;
@@ -6991,6 +6995,7 @@ namespace sogen
             {
                 return FALSE;
             }
+            const auto writeback = utils::finally([&] { sync_surface_to_guest_dib(c, *surface); });
 
             uint64_t dc_attr = 0;
             const auto has_dc_attr = get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr);

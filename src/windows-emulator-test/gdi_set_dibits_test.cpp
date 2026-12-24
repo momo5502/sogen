@@ -14,6 +14,14 @@ namespace sogen::syscalls
                                               uint32_t transform_coordinates, uint64_t color_transform);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
+    BOOL handle_NtGdiLineTo(const syscall_context& c, hdc dc, LONG x_end, LONG y_end);
+    BOOL handle_NtGdiPatBlt(const syscall_context& c, hdc dc, LONG x, LONG y, LONG width, LONG height, DWORD rop);
+    BOOL handle_NtGdiPolyPatBlt(const syscall_context& c, hdc dc, DWORD rop, emulator_pointer poly, DWORD count, DWORD mode);
+    BOOL handle_NtGdiExtTextOutW(const syscall_context& c, hdc dc, LONG x, LONG y, UINT options, emulator_pointer rect,
+                                 emulator_pointer text, UINT count, emulator_pointer dx, DWORD code_page);
+    uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, hdc dc, uint64_t section_app, uint32_t offset, emulator_pointer info,
+                                          uint32_t usage, uint32_t header_size, uint32_t flags, uint64_t color_space,
+                                          emulator_object<emulator_pointer> bits);
     uint32_t handle_NtGdiGetDeviceCaps(const syscall_context& c, hdc dc, uint32_t index);
 }
 
@@ -87,6 +95,33 @@ namespace sogen::test
             emulator_pointer info{};
             emulator_pointer bits{};
         };
+    }
+
+    TEST_F(GdiSetDIBitsTest, DirectDrawsUpdateGuestDibPixelsAcrossCalls)
+    {
+        const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
+        const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, 0, 0, this->info, 0,
+                                                                   sizeof(EMU_BITMAPINFOHEADER), 0, 0, bits_output);
+        ASSERT_NE(0u, bitmap);
+        syscalls::handle_NtGdiSelectBitmap(this->context(), this->dc, make_handle(bitmap));
+        const auto pixels = bits_output.read();
+        this->emu.memory.write_memory(pixels, k_dib_row.data(), sizeof(k_dib_row));
+
+        constexpr DWORD whiteness = 0x00FF0062;
+        const std::array<int32_t, 6> entry{2, 0, 1, 1, 0, 0};
+        this->emu.memory.write_memory(this->bits, entry.data(), sizeof(entry));
+        ASSERT_TRUE(syscalls::handle_NtGdiLineTo(this->context(), this->dc, 1, 0));
+        ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), this->dc, 1, 0, 1, 1, whiteness));
+        ASSERT_TRUE(syscalls::handle_NtGdiPolyPatBlt(this->context(), this->dc, whiteness, this->bits, 1, 0));
+
+        constexpr UINT opaque = 0x2;
+        this->emu.memory.write_memory(this->bits, RECT{3, 0, 4, 1});
+        ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), this->dc, 0, 0, opaque, this->bits, 0, 0, 0, 0));
+        for (size_t x = 0; x < k_dib_row.size(); ++x)
+        {
+            const auto pixel = this->emu.memory.read_memory<uint32_t>(pixels + x * sizeof(uint32_t));
+            EXPECT_EQ(x == 0 ? 0u : 0xFFFFFFu, pixel & 0xFFFFFFu) << "column " << x;
+        }
     }
 
     TEST_F(GdiSetDIBitsTest, SourceColumnsLeftOfTheDibAreNotDrawn)
