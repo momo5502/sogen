@@ -66,6 +66,13 @@ namespace sogen
                 return lhs + rhs;
             }
 
+            // A placeholder can be split at any page, so its replacement starts at one.
+            uint64_t get_allocation_base_alignment(const uint32_t allocation_type)
+            {
+                const auto starts_at_a_page = !(allocation_type & MEM_RESERVE) || (allocation_type & MEM_REPLACE_PLACEHOLDER);
+                return starts_at_a_page ? 0x1000 : ALLOCATION_GRANULARITY;
+            }
+
             NTSTATUS parse_allocation_address_requirements(const syscall_context& c,
                                                            const emulator_object<MEM_EXTENDED_PARAMETER64> extended_parameters,
                                                            const ULONG extended_parameter_count,
@@ -592,17 +599,28 @@ namespace sogen
             {
                 return STATUS_NOT_SUPPORTED;
             }
-            auto allocation_bytes = bytes_to_allocate.read();
 
-            if (allocation_bytes == 0)
+            const auto requested_base = base_address.read();
+            const auto requested_allocation_bytes = bytes_to_allocate.read();
+
+            if (requested_allocation_bytes == 0)
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
-            const auto requested_base = base_address.read();
-            const auto requested_allocation_bytes = allocation_bytes;
+            const auto requested_end = checked_add(requested_base, requested_allocation_bytes);
+            if (!requested_end.has_value() || *requested_end > MAX_ALLOCATION_END_EXCL)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
 
-            allocation_bytes = page_align_up(allocation_bytes);
+            const auto allocation_start = align_down(requested_base, get_allocation_base_alignment(allocation_type));
+            if (requested_base != 0 && allocation_start == 0)
+            {
+                return STATUS_CONFLICTING_ADDRESSES;
+            }
+
+            const auto allocation_bytes = page_align_up(*requested_end) - allocation_start;
             bytes_to_allocate.write(allocation_bytes);
 
             const auto base_protection = page_protection & ~static_cast<uint32_t>(PAGE_GUARD | PAGE_NOCACHE | PAGE_WRITECOMBINE);
@@ -631,8 +649,7 @@ namespace sogen
                 {
                     return STATUS_INVALID_PARAMETER;
                 }
-                const auto requested_address = requested_base ? page_align_down(requested_base) : 0;
-                const auto result = manager->allocate_memory(process->process, requested_address, allocation_bytes, protection->flattened(),
+                const auto result = manager->allocate_memory(process->process, allocation_start, allocation_bytes, protection->flattened(),
                                                              reserve, commit);
                 if (!result)
                 {
@@ -660,12 +677,6 @@ namespace sogen
                     return STATUS_CONFLICTING_ADDRESSES;
                 }
 
-                const auto reset_end = checked_add(requested_base, requested_allocation_bytes);
-                if (!reset_end.has_value())
-                {
-                    return STATUS_CONFLICTING_ADDRESSES;
-                }
-
                 const auto reset_base = requested_base;
                 const auto reset_size = requested_allocation_bytes;
 
@@ -680,7 +691,7 @@ namespace sogen
                 }
 
                 const auto allocation_end = checked_add(region_info.allocation_base, region_info.allocation_length);
-                if (!allocation_end.has_value() || *allocation_end < *reset_end)
+                if (!allocation_end.has_value() || *allocation_end < *requested_end)
                 {
                     return STATUS_MEMORY_NOT_ALLOCATED;
                 }
@@ -715,8 +726,8 @@ namespace sogen
                 address_requirements.highest_address = std::min(address_requirements.highest_address, highest_address);
             }
 
-            auto potential_base = requested_base;
-            if (!potential_base)
+            auto potential_base = allocation_start;
+            if (!requested_base)
             {
                 // Steers the pick away from addresses a foreign host mapping already occupies: on
                 // backends running guest VA == host VA (FEX on Apple), find_free_allocation_base's
@@ -745,16 +756,6 @@ namespace sogen
                     c.win_emu.memory.reserve_host_memory_ranges();
                     c.win_emu.memory.reserve_host_memory_ranges_in(potential_base, static_cast<size_t>(allocation_bytes));
                 }
-            }
-            else
-            {
-                // https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntallocatevirtualmemory
-                // BaseAddress
-                // A pointer to a variable that will receive the base address of the allocated region of pages. If the
-                // initial value of BaseAddress is non-NULL, the region is allocated starting at the specified virtual
-                // address rounded down to the next host page size address boundary. If the initial value of BaseAddress
-                // is NULL, the operating system will determine where to allocate the region.
-                potential_base = page_align_down(potential_base);
             }
 
             if (!potential_base)
@@ -800,7 +801,7 @@ namespace sogen
             const auto kind = placeholder ? memory_region_kind::placeholder : memory_region_kind::private_allocation;
             if (!c.win_emu.memory.allocate_memory(potential_base, static_cast<size_t>(allocation_bytes), *protection, !commit, kind))
             {
-                return STATUS_MEMORY_NOT_ALLOCATED;
+                return requested_base ? STATUS_CONFLICTING_ADDRESSES : STATUS_MEMORY_NOT_ALLOCATED;
             }
             return STATUS_SUCCESS;
         }
