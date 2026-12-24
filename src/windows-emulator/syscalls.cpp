@@ -881,7 +881,8 @@ namespace sogen
         hwnd handle_NtUserChildWindowFromPointEx(const syscall_context& c, hwnd parent, uint64_t point, uint32_t flags);
         BOOL handle_NtUserGetKeyboardState(const syscall_context& c, emulator_pointer key_state);
         uint32_t handle_NtUserGetDoubleClickTime();
-        uint32_t handle_NtUserGetCaretBlinkTime();
+        uint32_t handle_NtUserGetCaretBlinkTime(const syscall_context& c);
+        BOOL handle_NtUserSetCaretBlinkTime(const syscall_context& c, uint32_t milliseconds);
         BOOL handle_NtUserFlashWindowEx();
         BOOL handle_NtUserModifyWindowTouchCapability();
         BOOL handle_NtUserEnableMouseInPointer(const syscall_context&, BOOL enable);
@@ -2554,6 +2555,7 @@ namespace sogen
         add_handler(NtUserSwapMouseButton);
         add_handler(NtUserGetDoubleClickTime);
         add_handler(NtUserGetCaretBlinkTime);
+        add_handler(NtUserSetCaretBlinkTime);
         add_handler(NtUserFlashWindowEx);
         add_handler(NtGdiSetIcmMode);
         add_handler(NtUserGetKeyboardState);
