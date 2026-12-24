@@ -767,7 +767,6 @@ namespace sogen
             info.LastAccessTime = get_file_time(deterministic, file_stat.st_atimespec);
             info.LastWriteTime = get_file_time(deterministic, file_stat.st_mtimespec);
             info.ChangeTime = info.LastWriteTime;
-            info.EndOfFile.QuadPart = static_cast<LONGLONG>(file_stat.st_size);
             info.FileAttributes = file_attributes_for((file_stat.st_mode & S_IFDIR) != 0);
         }
 
@@ -1197,6 +1196,7 @@ namespace sogen
 
                     FILE_NETWORK_OPEN_INFORMATION info{};
                     fill_network_open_information(info, *file_stat, c.win_emu.uses_relative_time());
+                    info.EndOfFile.QuadPart = f->is_directory() ? 0LL : file_stat->st_size;
                     info.AllocationSize.QuadPart = file_allocation_size(info.EndOfFile.QuadPart);
                     return write_information(file_information, &info, sizeof(info));
                 }
@@ -2955,6 +2955,7 @@ namespace sogen
 
             file_information.access([&](FILE_NETWORK_OPEN_INFORMATION& info) {
                 fill_network_open_information(info, *file_stat_result, c.win_emu.uses_relative_time());
+                info.EndOfFile.QuadPart = static_cast<LONGLONG>(file_stat_result->st_size);
                 info.AllocationSize = info.EndOfFile;
             });
 

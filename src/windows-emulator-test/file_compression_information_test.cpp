@@ -102,7 +102,7 @@ namespace sogen::test
         };
     }
 
-    TEST_F(FileCompressionInformationTest, NetworkOpenReportsFileAndDirectoryMetadata)
+    TEST_F(FileCompressionInformationTest, NetworkOpenReportsFileMetadata)
     {
         const auto data = this->open_file(u"data.bin");
         ASSERT_EQ(STATUS_SUCCESS, this->query(data, sizeof(FILE_STANDARD_INFORMATION), FileStandardInformation));
@@ -117,10 +117,22 @@ namespace sogen::test
             EXPECT_EQ(FILE_ATTRIBUTE_ARCHIVE, info.FileAttributes);
             EXPECT_TRUE(this->is_untouched(this->buffer() + 56, 8));
         }
+    }
 
-        ASSERT_EQ(STATUS_SUCCESS, this->query(this->open_directory(), 56, FileNetworkOpenInformation));
+    TEST_F(FileCompressionInformationTest, NetworkOpenReportsDirectorySizesConsistentWithStandardInformation)
+    {
+        const auto directory_handle = this->open_directory();
+        ASSERT_EQ(STATUS_SUCCESS, this->query(directory_handle, sizeof(FILE_STANDARD_INFORMATION), FileStandardInformation));
+        const auto standard = this->emu.memory.read_memory<FILE_STANDARD_INFORMATION>(this->buffer());
+
+        ASSERT_EQ(STATUS_SUCCESS, this->query(directory_handle, sizeof(FILE_NETWORK_OPEN_INFORMATION), FileNetworkOpenInformation));
         EXPECT_EQ(56u, this->status_block().read().Information);
-        EXPECT_EQ(FILE_ATTRIBUTE_DIRECTORY, this->emu.memory.read_memory<FILE_NETWORK_OPEN_INFORMATION>(this->buffer()).FileAttributes);
+        const auto info = this->emu.memory.read_memory<FILE_NETWORK_OPEN_INFORMATION>(this->buffer());
+        EXPECT_EQ(FILE_ATTRIBUTE_DIRECTORY, info.FileAttributes);
+        EXPECT_EQ(0, info.EndOfFile.QuadPart);
+        EXPECT_EQ(0, info.AllocationSize.QuadPart);
+        EXPECT_EQ(standard.EndOfFile.QuadPart, info.EndOfFile.QuadPart);
+        EXPECT_EQ(standard.AllocationSize.QuadPart, info.AllocationSize.QuadPart);
     }
 
     TEST_F(FileCompressionInformationTest, ShortNetworkOpenBufferLeavesStatusBlockAndOutputUntouched)
