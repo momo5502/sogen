@@ -449,7 +449,7 @@ namespace sogen::test
         EXPECT_EQ(0u, this->min_max_style(shown_normal));
     }
 
-    TEST_F(ShowWindowActivationTest, RestoringTheOnlyVisibleWindowFromMinimizedTakesTheForegroundAndKeepsTheRight)
+    TEST_F(ShowWindowActivationTest, RestoringTheOnlyVisibleWindowFromMinimizedTakesTheForegroundAndSpendsTheRight)
     {
         const auto restored = this->create_window();
         const auto next = this->create_window();
@@ -462,7 +462,8 @@ namespace sogen::test
         this->activate_another_application(restored);
 
         this->show_window(next, SW_SHOW);
-        EXPECT_EQ(next, this->foreground_window());
+        EXPECT_EQ(next, this->thread().active_window);
+        EXPECT_NE(next, this->foreground_window());
     }
 
     TEST_F(ShowWindowActivationTest, RestoringAWindowBesideAnotherVisibleOneActivatesItAndSpendsTheRight)
