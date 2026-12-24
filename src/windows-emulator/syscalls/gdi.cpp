@@ -1105,57 +1105,75 @@ namespace sogen
                 return result;
             }
 
-            void sync_surface_from_guest_dib(const syscall_context& c, gdi_bitmap_surface& surface)
+            RECT clamped_to_surface(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t right,
+                                    const int64_t bottom)
             {
-                if (surface.guest_bits == 0 || surface.guest_stride == 0 || surface.width == 0 || surface.height == 0)
+                return {.left = static_cast<LONG>(std::clamp<int64_t>(left, 0, surface.width)),
+                        .top = static_cast<LONG>(std::clamp<int64_t>(top, 0, surface.height)),
+                        .right = static_cast<LONG>(std::clamp<int64_t>(right, 0, surface.width)),
+                        .bottom = static_cast<LONG>(std::clamp<int64_t>(bottom, 0, surface.height))};
+            }
+
+            enum class dib_transfer
+            {
+                load,
+                store
+            };
+
+            bool transfer_dib(const syscall_context& c, gdi_bitmap_surface& surface, const RECT& area, const dib_transfer direction)
+            {
+                if (!surface.guest_bits || (surface.guest_bpp != 24 && surface.guest_bpp != 32) || area.left >= area.right ||
+                    area.top >= area.bottom)
                 {
-                    return;
+                    return true;
                 }
-
-                if (surface.pixels.size() < static_cast<size_t>(surface.width) * surface.height)
+                const size_t pixel_size = surface.guest_bpp / 8;
+                if (surface.guest_stride < surface.width * pixel_size ||
+                    surface.pixels.size() < static_cast<size_t>(surface.width) * surface.height)
                 {
-                    return;
+                    return false;
                 }
-
-                if (surface.guest_bpp == 32)
+                const auto width = static_cast<size_t>(area.right - area.left);
+                const auto row_bytes = width * pixel_size;
+                std::vector<uint8_t> packed(pixel_size == 3 ? row_bytes : 0);
+                for (auto y = static_cast<uint32_t>(area.top); y < static_cast<uint32_t>(area.bottom); ++y)
                 {
-                    const size_t row_bytes = static_cast<size_t>(surface.width) * sizeof(uint32_t);
-                    if (surface.guest_stride < row_bytes)
+                    const auto guest_row = surface.guest_top_down ? y : surface.height - 1 - y;
+                    const auto address = surface.guest_bits + static_cast<uint64_t>(guest_row) * surface.guest_stride +
+                                         static_cast<size_t>(area.left) * pixel_size;
+                    auto* pixels = surface.pixels.data() + static_cast<size_t>(y) * surface.width + area.left;
+                    auto* bytes = pixel_size == 3 ? packed.data() : reinterpret_cast<uint8_t*>(pixels);
+                    if (direction == dib_transfer::load && !c.emu.try_read_memory(address, bytes, row_bytes))
                     {
-                        return;
+                        return false;
                     }
-
-                    for (uint32_t y = 0; y < surface.height; ++y)
+                    if (pixel_size == 3)
                     {
-                        const uint32_t guest_row = surface.guest_top_down ? y : (surface.height - 1 - y);
-                        auto* dst = surface.pixels.data() + static_cast<size_t>(y) * surface.width;
-                        c.emu.read_memory(surface.guest_bits + static_cast<uint64_t>(guest_row) * surface.guest_stride, dst, row_bytes);
-                    }
-                }
-                else if (surface.guest_bpp == 24)
-                {
-                    const size_t row_bytes = static_cast<size_t>(surface.width) * 3;
-                    if (surface.guest_stride < row_bytes)
-                    {
-                        return;
-                    }
-
-                    std::vector<uint8_t> row(row_bytes);
-                    for (uint32_t y = 0; y < surface.height; ++y)
-                    {
-                        const uint32_t guest_row = surface.guest_top_down ? y : (surface.height - 1 - y);
-                        c.emu.read_memory(surface.guest_bits + static_cast<uint64_t>(guest_row) * surface.guest_stride, row.data(),
-                                          row_bytes);
-
-                        auto* dst = surface.pixels.data() + static_cast<size_t>(y) * surface.width;
-                        for (uint32_t x = 0; x < surface.width; ++x)
+                        for (size_t x = 0; x < width; ++x)
                         {
-                            const uint8_t* px = row.data() + static_cast<size_t>(x) * 3;
-                            dst[x] = static_cast<uint32_t>(px[0]) | (static_cast<uint32_t>(px[1]) << 8) |
-                                     (static_cast<uint32_t>(px[2]) << 16) | 0xFF000000u;
+                            auto* bgr = bytes + x * 3;
+                            if (direction == dib_transfer::load)
+                            {
+                                pixels[x] =
+                                    0xFF000000u | bgr[0] | (static_cast<uint32_t>(bgr[1]) << 8) | (static_cast<uint32_t>(bgr[2]) << 16);
+                            }
+                            else
+                            {
+                                std::memcpy(bgr, &pixels[x], 3);
+                            }
                         }
                     }
+                    if (direction == dib_transfer::store && !c.emu.try_write_memory(address, bytes, row_bytes))
+                    {
+                        return false;
+                    }
                 }
+                return true;
+            }
+
+            bool sync_surface_from_guest_dib(const syscall_context& c, gdi_bitmap_surface& surface)
+            {
+                return transfer_dib(c, surface, clamped_to_surface(surface, 0, 0, surface.width, surface.height), dib_transfer::load);
             }
 
             uint32_t window_surface_fill_color(const syscall_context& c, const window& win);
@@ -1186,7 +1204,6 @@ namespace sogen
                     }
 
                     present_handle = static_cast<uint32_t>(dc_state.target_window);
-                    sync_surface_from_guest_dib(c, bmp_it->second);
                     return &bmp_it->second;
                 }
 
@@ -1231,7 +1248,6 @@ namespace sogen
                 origin_x = off_x;
                 origin_y = off_y;
                 present_handle = top_handle;
-                sync_surface_from_guest_dib(c, surface);
                 return &surface;
             }
 
@@ -1370,59 +1386,12 @@ namespace sogen
                 return surface != nullptr;
             }
 
-            void sync_surface_to_guest_dib(const syscall_context& c, const gdi_bitmap_surface& surface)
-            {
-                if (surface.guest_bits == 0 || surface.guest_stride == 0 || surface.width == 0 || surface.height == 0)
-                {
-                    return;
-                }
-
-                if (surface.pixels.size() < static_cast<size_t>(surface.width) * surface.height)
-                {
-                    return;
-                }
-
-                if (surface.guest_bpp != 24 && surface.guest_bpp != 32)
-                {
-                    return;
-                }
-
-                const size_t bytes_per_pixel = surface.guest_bpp / 8;
-                const size_t row_bytes = static_cast<size_t>(surface.width) * bytes_per_pixel;
-                if (surface.guest_stride < row_bytes)
-                {
-                    return;
-                }
-
-                std::vector<uint8_t> row(row_bytes);
-                for (uint32_t y = 0; y < surface.height; ++y)
-                {
-                    const uint32_t guest_row = surface.guest_top_down ? y : (surface.height - 1 - y);
-                    const auto* src = surface.pixels.data() + static_cast<size_t>(y) * surface.width;
-                    for (uint32_t x = 0; x < surface.width; ++x)
-                    {
-                        uint8_t* px = row.data() + static_cast<size_t>(x) * bytes_per_pixel;
-                        const uint32_t pixel = src[x];
-                        px[0] = static_cast<uint8_t>(pixel & 0xFF);
-                        px[1] = static_cast<uint8_t>((pixel >> 8) & 0xFF);
-                        px[2] = static_cast<uint8_t>((pixel >> 16) & 0xFF);
-                        if (bytes_per_pixel == 4)
-                        {
-                            px[3] = static_cast<uint8_t>((pixel >> 24) & 0xFF);
-                        }
-                    }
-                    c.emu.write_memory(surface.guest_bits + static_cast<uint64_t>(guest_row) * surface.guest_stride, row.data(), row_bytes);
-                }
-            }
-
             void present_win_surface(const syscall_context& c, uint32_t present_handle, gdi_bitmap_surface* surface)
             {
                 if (surface == nullptr)
                 {
                     return;
                 }
-
-                sync_surface_to_guest_dib(c, *surface);
 
                 if (present_handle == 0 || surface->width <= 0 || surface->height <= 0 || surface->pixels.empty())
                 {
@@ -1449,15 +1418,6 @@ namespace sogen
                 {
                     set_surface_pixel(surface, x, y, color);
                 }
-            }
-
-            RECT clamped_to_surface(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t right,
-                                    const int64_t bottom)
-            {
-                return {.left = static_cast<LONG>(std::clamp<int64_t>(left, 0, surface.width)),
-                        .top = static_cast<LONG>(std::clamp<int64_t>(top, 0, surface.height)),
-                        .right = static_cast<LONG>(std::clamp<int64_t>(right, 0, surface.width)),
-                        .bottom = static_cast<LONG>(std::clamp<int64_t>(bottom, 0, surface.height))};
             }
 
             std::optional<RECT> poly_pat_blt_device_rect(const std::array<int32_t, 4>& entry, const int32_t origin_x,
@@ -1859,24 +1819,38 @@ namespace sogen
                 return get_brush_color(c, static_cast<uint32_t>(background));
             }
 
-            void draw_line(gdi_bitmap_surface& surface, const gdi::clip_region& visible, int x0, int y0, const int x1, const int y1,
-                           const uint32_t color)
+            void draw_line(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, int x0, int y0,
+                           const int x1, const int y1, const uint32_t color)
             {
                 int dx = std::abs(x1 - x0);
                 const int sx = x0 < x1 ? 1 : -1;
                 int dy = -std::abs(y1 - y0);
                 const int sy = y0 < y1 ? 1 : -1;
                 int err = dx + dy;
+                auto start_x = x0;
+                const auto flush_row = [&] {
+                    if (surface.guest_bits)
+                    {
+                        const auto row = clamped_to_surface(surface, std::min(start_x, x0), y0,
+                                                            static_cast<int64_t>(std::max(start_x, x0)) + 1, static_cast<int64_t>(y0) + 1);
+                        transfer_dib(c, surface, row, dib_transfer::store);
+                    }
+                };
 
                 for (;;)
                 {
                     set_clipped_pixel(surface, visible, x0, y0, color);
                     if (x0 == x1 && y0 == y1)
                     {
+                        flush_row();
                         break;
                     }
 
                     const int e2 = err * 2;
+                    if (e2 <= dx)
+                    {
+                        flush_row();
+                    }
                     if (e2 >= dy)
                     {
                         err += dy;
@@ -1886,6 +1860,7 @@ namespace sogen
                     {
                         err += dx;
                         y0 += sy;
+                        start_x = x0;
                     }
                 }
             }
@@ -1904,8 +1879,22 @@ namespace sogen
                 }
             }
 
-            void draw_text_glyph(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int x, const int y, char32_t codepoint,
-                                 const uint32_t color, const RECT* clip)
+            RECT glyph_area(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t width,
+                            const int64_t height, const RECT* clip)
+            {
+                auto area = clamped_to_surface(surface, left, top, left + width, top + height);
+                if (clip)
+                {
+                    area.left = std::max(area.left, clip->left);
+                    area.top = std::max(area.top, clip->top);
+                    area.right = std::min(area.right, clip->right);
+                    area.bottom = std::min(area.bottom, clip->bottom);
+                }
+                return area;
+            }
+
+            void draw_text_glyph(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int x,
+                                 const int y, char32_t codepoint, const uint32_t color, const RECT* clip)
             {
                 if (codepoint < debug_font::first_codepoint || codepoint > debug_font::last_codepoint)
                 {
@@ -1913,6 +1902,12 @@ namespace sogen
                 }
 
                 const auto& glyph = debug_font::glyphs[static_cast<size_t>(codepoint - debug_font::first_codepoint)];
+                const auto area = glyph_area(surface, x, static_cast<int64_t>(y) + k_text_glyph_y_offset, debug_font::glyph_width,
+                                             debug_font::glyph_height, clip);
+                if (!transfer_dib(c, surface, area, dib_transfer::load))
+                {
+                    return;
+                }
                 for (int row = 0; row < debug_font::glyph_height; ++row)
                 {
                     const uint8_t bits = glyph[static_cast<size_t>(row)];
@@ -1924,26 +1919,29 @@ namespace sogen
                         }
                     }
                 }
+                transfer_dib(c, surface, area, dib_transfer::store);
             }
 
-            void fill_rect(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left, const int64_t top,
-                           const int64_t right, const int64_t bottom, const uint32_t color)
+            void fill_rect(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left,
+                           const int64_t top, const int64_t right, const int64_t bottom, const uint32_t color)
             {
-                visible.for_each_span(clamped_to_surface(surface, left, top, right, bottom),
-                                      [&](const LONG x_begin, const LONG x_end, const LONG y) {
-                                          auto* row = surface_row(surface, y);
-                                          std::fill(row + x_begin, row + x_end, color);
-                                      });
+                const auto area = clamped_to_surface(surface, left, top, right, bottom);
+                visible.for_each_span(area, [&](const LONG x_begin, const LONG x_end, const LONG y) {
+                    auto* row = surface_row(surface, y);
+                    std::fill(row + x_begin, row + x_end, color);
+                });
+                transfer_dib(c, surface, area, dib_transfer::store);
             }
 
-            void draw_text(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const POINT origin, const std::u16string_view text,
-                           const uint32_t color, const RECT* clip, const std::span<const int32_t> advances, const bool pdy)
+            void draw_text(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const POINT origin,
+                           const std::u16string_view text, const uint32_t color, const RECT* clip, const std::span<const int32_t> advances,
+                           const bool pdy)
             {
                 int64_t pen_x = origin.x;
                 int64_t pen_y = origin.y;
                 for (size_t i = 0; i < text.size(); ++i)
                 {
-                    draw_text_glyph(surface, visible, clamp_to_long(pen_x), clamp_to_long(pen_y), static_cast<char32_t>(text[i]), color,
+                    draw_text_glyph(c, surface, visible, clamp_to_long(pen_x), clamp_to_long(pen_y), static_cast<char32_t>(text[i]), color,
                                     clip);
                     pen_x += advances.empty() ? k_text_cell_width : advances[pdy ? 2 * i : i];
                     if (pdy && !advances.empty())
@@ -2006,13 +2004,18 @@ namespace sogen
                 const auto baseline = static_cast<int64_t>(origin.y) + run.ascent + cell.shift_y;
                 if (!bitmap || bitmap->coverage.size() < static_cast<size_t>(bitmap->width) * bitmap->height)
                 {
-                    draw_text_glyph(surface, visible, clamp_to_long(cell_x), clamp_to_long(static_cast<int64_t>(origin.y) + cell.shift_y),
-                                    U'?', color, clip);
+                    draw_text_glyph(c, surface, visible, clamp_to_long(cell_x),
+                                    clamp_to_long(static_cast<int64_t>(origin.y) + cell.shift_y), U'?', color, clip);
                     return;
                 }
 
                 const auto left = cell_x + bitmap->left;
                 const auto top = baseline - bitmap->top;
+                const auto area = glyph_area(surface, left, top, bitmap->width, bitmap->height, clip);
+                if (!transfer_dib(c, surface, area, dib_transfer::load))
+                {
+                    return;
+                }
                 for (uint32_t row = 0; row < bitmap->height; ++row)
                 {
                     for (uint32_t column = 0; column < bitmap->width; ++column)
@@ -2021,6 +2024,7 @@ namespace sogen
                         blend_glyph_pixel(surface, visible, left + column, top + row, color, coverage, clip);
                     }
                 }
+                transfer_dib(c, surface, area, dib_transfer::store);
             }
 
             // Both the direct ExtTextOutW and the batched text_out land here: `origin` is the top-left of the run's
@@ -2035,14 +2039,14 @@ namespace sogen
                 {
                     const int64_t right = origin.x + run.width;
                     const int64_t bottom = origin.y + run_height;
-                    fill_rect(surface, visible, clip ? std::max(origin.x, clip->left) : origin.x,
+                    fill_rect(c, surface, visible, clip ? std::max(origin.x, clip->left) : origin.x,
                               clip ? std::max(origin.y, clip->top) : origin.y, clip ? std::min<int64_t>(right, clip->right) : right,
                               clip ? std::min<int64_t>(bottom, clip->bottom) : bottom, background);
                 }
 
                 if (!run.physical)
                 {
-                    draw_text(surface, visible, origin, text, foreground, clip, advances, pdy);
+                    draw_text(c, surface, visible, origin, text, foreground, clip, advances, pdy);
                     return;
                 }
 
@@ -2177,23 +2181,29 @@ namespace sogen
                 return 0xFF000000u | (result & 0x00FFFFFFu);
             }
 
-            void fill_rect_rop2(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left, const int64_t top,
-                                const int64_t right, const int64_t bottom, const uint32_t color, const uint8_t rop2)
+            void fill_rect_rop2(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left,
+                                const int64_t top, const int64_t right, const int64_t bottom, const uint32_t color, const uint8_t rop2)
             {
-                visible.for_each_span(clamped_to_surface(surface, left, top, right, bottom),
-                                      [&](const LONG x_begin, const LONG x_end, const LONG y) {
-                                          auto* row = surface_row(surface, y);
-                                          for (auto x = x_begin; x < x_end; ++x)
-                                          {
-                                              row[x] = apply_rop2(rop2, color, row[x]);
-                                          }
-                                      });
+                const auto area = clamped_to_surface(surface, left, top, right, bottom);
+                if (!transfer_dib(c, surface, area, dib_transfer::load))
+                {
+                    return;
+                }
+                visible.for_each_span(area, [&](const LONG x_begin, const LONG x_end, const LONG y) {
+                    auto* row = surface_row(surface, y);
+                    for (auto x = x_begin; x < x_end; ++x)
+                    {
+                        row[x] = apply_rop2(rop2, color, row[x]);
+                    }
+                });
+                transfer_dib(c, surface, area, dib_transfer::store);
             }
 
             // The outline is the closed polyline through the corners (left, top) and (right - 1, bottom - 1), each
             // segment drawn without its last pixel, so a 1x1 rectangle draws nothing and every pixel is hit once.
-            void draw_rectangle_outline(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left, const int64_t top,
-                                        const int64_t right, const int64_t bottom, const uint32_t color, const uint8_t rop2)
+            void draw_rectangle_outline(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible,
+                                        const int64_t left, const int64_t top, const int64_t right, const int64_t bottom,
+                                        const uint32_t color, const uint8_t rop2)
             {
                 const auto right_edge = right - 1;
                 const auto bottom_edge = bottom - 1;
@@ -2202,15 +2212,15 @@ namespace sogen
                     return;
                 }
 
-                fill_rect_rop2(surface, visible, left, top, right, top + 1, color, rop2);
+                fill_rect_rop2(c, surface, visible, left, top, right, top + 1, color, rop2);
                 if (bottom_edge > top)
                 {
-                    fill_rect_rop2(surface, visible, left, bottom_edge, right, bottom, color, rop2);
+                    fill_rect_rop2(c, surface, visible, left, bottom_edge, right, bottom, color, rop2);
                 }
-                fill_rect_rop2(surface, visible, left, top + 1, left + 1, bottom_edge, color, rop2);
+                fill_rect_rop2(c, surface, visible, left, top + 1, left + 1, bottom_edge, color, rop2);
                 if (right_edge > left)
                 {
-                    fill_rect_rop2(surface, visible, right_edge, top + 1, right, bottom_edge, color, rop2);
+                    fill_rect_rop2(c, surface, visible, right_edge, top + 1, right, bottom_edge, color, rop2);
                 }
             }
 
@@ -2383,7 +2393,7 @@ namespace sogen
                         const auto has_rect = (text_out->options & k_gdibs_no_rect) == 0;
                         if ((text_out->options & ETO_OPAQUE) != 0 && has_rect)
                         {
-                            fill_rect(*surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
+                            fill_rect(c, *surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
                                       colorref_to_bgra(text_out->background));
                             accumulate_drawing_bounds(c, dc, clip_rect.left - origin_x, clip_rect.top - origin_y,
                                                       clip_rect.right - origin_x, clip_rect.bottom - origin_y);
@@ -2447,7 +2457,7 @@ namespace sogen
                             const int64_t shift_x = static_cast<int64_t>(text_out_rect->viewport_org.x) + origin_x;
                             const int64_t shift_y = static_cast<int64_t>(text_out_rect->viewport_org.y) + origin_y;
                             const auto& rect = text_out_rect->rect;
-                            fill_rect(*surface, visible, std::min(rect.left, rect.right) + shift_x,
+                            fill_rect(c, *surface, visible, std::min(rect.left, rect.right) + shift_x,
                                       std::min(rect.top, rect.bottom) + shift_y, std::max(rect.left, rect.right) + shift_x,
                                       std::max(rect.top, rect.bottom) + shift_y, colorref_to_bgra(text_out_rect->background));
                             accumulate_drawing_bounds(c, dc, static_cast<int64_t>(rect.left) + text_out_rect->viewport_org.x,
@@ -2477,7 +2487,7 @@ namespace sogen
                                 brush != 0 ? get_brush_color_in_dc(c, dc, static_cast<uint32_t>(brush)) : get_dc_brush_color(c, dc);
                             if (color)
                             {
-                                fill_rect(*surface, visible, rect.x + origin_x, rect.y + origin_y, rect.x + rect.width + origin_x,
+                                fill_rect(c, *surface, visible, rect.x + origin_x, rect.y + origin_y, rect.x + rect.width + origin_x,
                                           rect.y + rect.height + origin_y, *color);
                                 if (rect.width != 0 && rect.height != 0)
                                 {
@@ -3623,18 +3633,23 @@ namespace sogen
                 return out;
             }
 
-            void fill_rect_rop3(gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left, const int64_t top,
-                                const int64_t right, const int64_t bottom, const uint8_t rop3, const uint32_t pattern)
+            void fill_rect_rop3(const syscall_context& c, gdi_bitmap_surface& surface, const gdi::clip_region& visible, const int64_t left,
+                                const int64_t top, const int64_t right, const int64_t bottom, const uint8_t rop3, const uint32_t pattern)
             {
-                visible.for_each_span(
-                    clamped_to_surface(surface, std::min(left, right), std::min(top, bottom), std::max(left, right), std::max(top, bottom)),
-                    [&](const LONG x_begin, const LONG x_end, const LONG y) {
-                        auto* row = surface_row(surface, y);
-                        for (auto x = x_begin; x < x_end; ++x)
-                        {
-                            row[x] = apply_rop3(rop3, 0, row[x], pattern) | 0xFF000000u;
-                        }
-                    });
+                const auto area =
+                    clamped_to_surface(surface, std::min(left, right), std::min(top, bottom), std::max(left, right), std::max(top, bottom));
+                if (!transfer_dib(c, surface, area, dib_transfer::load))
+                {
+                    return;
+                }
+                visible.for_each_span(area, [&](const LONG x_begin, const LONG x_end, const LONG y) {
+                    auto* row = surface_row(surface, y);
+                    for (auto x = x_begin; x < x_end; ++x)
+                    {
+                        row[x] = apply_rop3(rop3, 0, row[x], pattern) | 0xFF000000u;
+                    }
+                });
+                transfer_dib(c, surface, area, dib_transfer::store);
             }
 
             // Windows fails a request whose output would exceed this many bytes before writing anything.
@@ -3701,7 +3716,8 @@ namespace sogen
         {
             int32_t origin_x = 0;
             int32_t origin_y = 0;
-            return resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
+            auto* surface = resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
+            return surface && sync_surface_from_guest_dib(c, *surface) ? surface : nullptr;
         }
 
         NTSTATUS handle_NtDxgkIsFeatureEnabled(const syscall_context&, const emulator_object<EMU_D3DKMT_ISFEATUREENABLED> query)
@@ -3806,11 +3822,16 @@ namespace sogen
                 return;
             }
 
-            const auto writeback = utils::finally([&] { sync_surface_to_guest_dib(c, *surface); });
             const int ox = x + origin_x;
             const int oy = y + origin_y;
 
             constexpr int k_glyph = 13;
+            const auto area = clamped_to_surface(*surface, ox, oy, static_cast<int64_t>(ox) + k_glyph, static_cast<int64_t>(oy) + k_glyph);
+            if (!transfer_dib(c, *surface, area, dib_transfer::load))
+            {
+                return;
+            }
+            const auto writeback = utils::finally([&] { transfer_dib(c, *surface, area, dib_transfer::store); });
             constexpr uint32_t k_white = 0xFFFFFFFFu;
             constexpr uint32_t k_face = 0xFFF0F0F0u;
             constexpr uint32_t k_shadow = 0xFF808080u;
@@ -3845,7 +3866,7 @@ namespace sogen
                 return;
             }
 
-            fill_rect(*surface, visible, ox, oy, ox + k_glyph, oy + k_glyph, interior);
+            fill_rect(c, *surface, visible, ox, oy, ox + k_glyph, oy + k_glyph, interior);
             for (int i = 0; i < k_glyph; ++i)
             {
                 set_clipped_pixel(*surface, visible, ox + i, oy, k_shadow);              // top edge
@@ -4757,6 +4778,7 @@ namespace sogen
                                               const auto src_x = static_cast<uint32_t>(x_src + (x - left));
                                               out[x] = dib_pixel_to_bgra32(row, src_x, bit_count, palette);
                                           }
+                                          transfer_dib(c, *surface, RECT{x_begin, y, x_end, y + 1}, dib_transfer::store);
                                       });
                 ++copied;
             }
@@ -4852,6 +4874,11 @@ namespace sogen
 
                 visible.for_each_span(clamped_to_surface(*surface, left, out_y, left + dst_w, out_y + 1),
                                       [&](const LONG x_begin, const LONG x_end, const LONG y) {
+                                          const RECT area{x_begin, y, x_end, y + 1};
+                                          if (!transfer_dib(c, *surface, area, dib_transfer::load))
+                                          {
+                                              return;
+                                          }
                                           auto* out = surface_row(*surface, y);
                                           for (auto x = x_begin; x < x_end; ++x)
                                           {
@@ -4864,6 +4891,7 @@ namespace sogen
                                                   out[x] = dib_pixel_to_bgra32(row, img_x, bit_count, palette);
                                               }
                                           }
+                                          transfer_dib(c, *surface, area, dib_transfer::store);
                                       });
             }
 
@@ -5029,7 +5057,7 @@ namespace sogen
             const auto rop2 = static_cast<uint8_t>(((get_dc_rop2(c, dc) - 1u) & 0xFu) + 1u);
             for (const auto& rect : *rects)
             {
-                fill_rect_rop2(*surface, visible, static_cast<int64_t>(rect.left) + origin_x, static_cast<int64_t>(rect.top) + origin_y,
+                fill_rect_rop2(c, *surface, visible, static_cast<int64_t>(rect.left) + origin_x, static_cast<int64_t>(rect.top) + origin_y,
                                static_cast<int64_t>(rect.right) + origin_x, static_cast<int64_t>(rect.bottom) + origin_y, *color, rop2);
             }
 
@@ -5922,8 +5950,8 @@ namespace sogen
                 };
                 const auto glyph_character = static_cast<char16_t>(
                     character >= debug_font::first_codepoint && character <= debug_font::last_codepoint ? character : u'.');
-                draw_text(glyph_surface, gdi::clip_region::whole(glyph_width, glyph_height), {}, std::u16string_view{&glyph_character, 1},
-                          0xFFFFFFFFu, nullptr, {}, false);
+                draw_text(c, glyph_surface, gdi::clip_region::whole(glyph_width, glyph_height), {},
+                          std::u16string_view{&glyph_character, 1}, 0xFFFFFFFFu, nullptr, {}, false);
 
                 if (glyph_format == ggo_bitmap)
                 {
@@ -6354,12 +6382,11 @@ namespace sogen
             if (!is_stock_object_selected(c, dc, k_gdi_dc_attr_hpen_offset, k_stock_null_pen_index))
             {
                 const auto color = get_dc_pen_color(c, dc);
-                draw_line(*surface, visible, dc_state->current_x + origin_x, dc_state->current_y + origin_y, x_end + origin_x,
+                draw_line(c, *surface, visible, dc_state->current_x + origin_x, dc_state->current_y + origin_y, x_end + origin_x,
                           y_end + origin_y, color);
                 accumulate_drawing_bounds(
                     c, dc, (std::min<int64_t>)(dc_state->current_x, x_end), (std::min<int64_t>)(dc_state->current_y, y_end),
                     (std::max<int64_t>)(dc_state->current_x, x_end) + 1, (std::max<int64_t>)(dc_state->current_y, y_end) + 1);
-                sync_surface_to_guest_dib(c, *surface);
             }
 
             dc_state->current_x = x_end;
@@ -6406,12 +6433,12 @@ namespace sogen
             if (const auto brush_color = get_dc_brush_color(c, dc))
             {
                 const auto inset = has_outline ? 1 : 0;
-                fill_rect_rop2(*surface, visible, x0 + inset, y0 + inset, x1 - 1, y1 - 1, *brush_color, rop2);
+                fill_rect_rop2(c, *surface, visible, x0 + inset, y0 + inset, x1 - 1, y1 - 1, *brush_color, rop2);
             }
 
             if (has_outline)
             {
-                draw_rectangle_outline(*surface, visible, x0, y0, x1, y1, get_dc_pen_color(c, dc), rop2);
+                draw_rectangle_outline(c, *surface, visible, x0, y0, x1, y1, get_dc_pen_color(c, dc), rop2);
             }
 
             accumulate_drawing_bounds(c, dc, left, top, right, bottom);
@@ -6528,6 +6555,13 @@ namespace sogen
                 return TRUE;
             }
 
+            const auto blt_area = clamped_to_surface(*dst_surface, dx, dy, dx + w, dy + h);
+            if (!transfer_dib(c, *dst_surface, blt_area, dib_transfer::load) ||
+                (needs_source &&
+                 !transfer_dib(c, *src_surface, clamped_to_surface(*src_surface, sx, sy, sx + w, sy + h), dib_transfer::load)))
+            {
+                return FALSE;
+            }
             const auto blt_width = static_cast<size_t>(w);
             const auto blt_height = static_cast<size_t>(h);
             const auto pixel_count = blt_width * blt_height;
@@ -6565,10 +6599,6 @@ namespace sogen
             }
             const uint32_t pattern = pattern_color.value_or(0xFFFFFFFFu);
 
-            const RECT blt_area{.left = static_cast<LONG>(dx),
-                                .top = static_cast<LONG>(dy),
-                                .right = static_cast<LONG>(dx + w),
-                                .bottom = static_cast<LONG>(dy + h)};
             visible.for_each_span(blt_area, [&](const LONG x_begin, const LONG x_end, const LONG y) {
                 auto* dst_row = surface_row(*dst_surface, y);
                 const auto row = static_cast<size_t>(y - dy);
@@ -6583,6 +6613,7 @@ namespace sogen
                 }
             });
 
+            transfer_dib(c, *dst_surface, blt_area, dib_transfer::store);
             present_win_surface(c, present_handle, dst_surface);
 
             return TRUE;
@@ -6654,9 +6685,25 @@ namespace sogen
             const uint32_t pattern = pattern_color.value_or(0xFFFFFFFFu);
 
             const int64_t left = static_cast<int64_t>(x_dst) + dst_origin_x;
+            const int64_t top = static_cast<int64_t>(y_dst) + dst_origin_y;
+            const auto dst_area = clamped_to_surface(*dst_surface, left, top, left + dst_w, top + dst_h);
+            if (!transfer_dib(c, *dst_surface, dst_area, dib_transfer::load))
+            {
+                return FALSE;
+            }
+            if (needs_source)
+            {
+                const int64_t src_left = static_cast<int64_t>(x_src) + src_origin_x;
+                const int64_t src_top = static_cast<int64_t>(y_src) + src_origin_y;
+                if (!transfer_dib(c, *src_surface, clamped_to_surface(*src_surface, src_left, src_top, src_left + src_w, src_top + src_h),
+                                  dib_transfer::load))
+                {
+                    return FALSE;
+                }
+            }
             for (int dy = 0; dy < dst_h; ++dy)
             {
-                const int64_t out_y = static_cast<int64_t>(y_dst) + dst_origin_y + (flip_y ? (dst_h - 1 - dy) : dy);
+                const int64_t out_y = top + (flip_y ? (dst_h - 1 - dy) : dy);
 
                 int sy = 0;
                 if (needs_source)
@@ -6695,6 +6742,7 @@ namespace sogen
                     });
             }
 
+            transfer_dib(c, *dst_surface, dst_area, dib_transfer::store);
             present_win_surface(c, present_handle, dst_surface);
             return TRUE;
         }
@@ -6741,7 +6789,7 @@ namespace sogen
             int32_t src_origin_x = 0;
             int32_t src_origin_y = 0;
             uint32_t unused_present_handle = 0;
-            const gdi_bitmap_surface* src_surface = resolve_dc_surface(c, src_dc, src_origin_x, src_origin_y, unused_present_handle);
+            auto* src_surface = resolve_dc_surface(c, src_dc, src_origin_x, src_origin_y, unused_present_handle);
             if (!src_surface || src_surface->width == 0 || src_surface->height == 0 || src_surface->pixels.empty())
             {
                 return FALSE;
@@ -6773,6 +6821,13 @@ namespace sogen
             };
 
             const auto dst_area = clamped_to_surface(*dst_surface, dst_left, dst_top, dst_left + dst_width, dst_top + dst_height);
+            if (!transfer_dib(c, *dst_surface, dst_area, dib_transfer::load) ||
+                !transfer_dib(c, *src_surface,
+                              clamped_to_surface(*src_surface, src_left, src_top, src_left + src_width, src_top + src_height),
+                              dib_transfer::load))
+            {
+                return FALSE;
+            }
             visible.for_each_span(dst_area, [&](const LONG x_begin, const LONG x_end, const LONG out_y) {
                 const auto sy = src_top + ((out_y - dst_top) * src_height / dst_height);
                 auto* dst_row = surface_row(*dst_surface, out_y);
@@ -6793,6 +6848,7 @@ namespace sogen
                 }
             });
 
+            transfer_dib(c, *dst_surface, dst_area, dib_transfer::store);
             present_win_surface(c, present_handle, dst_surface);
             return TRUE;
         }
@@ -6829,8 +6885,7 @@ namespace sogen
 
             const int64_t left = static_cast<int64_t>(x) + origin_x;
             const int64_t top = static_cast<int64_t>(y) + origin_y;
-            fill_rect_rop3(*surface, visible, left, top, left + width, top + height, rop3, color.value_or(0));
-            sync_surface_to_guest_dib(c, *surface);
+            fill_rect_rop3(c, *surface, visible, left, top, left + width, top + height, rop3, color.value_or(0));
             return TRUE;
         }
 
@@ -6889,7 +6944,7 @@ namespace sogen
                     bottom = top + win.client_height();
                 }
 
-                fill_rect(*surface, visible, left, top, right, bottom, *color);
+                fill_rect(c, *surface, visible, left, top, right, bottom, *color);
                 present_win_surface(c, present_handle, surface);
             }
 
@@ -6944,7 +6999,6 @@ namespace sogen
             // wow64win's whNtGdiPolyPatBlt hands a 32-bit guest's entries to this handler in the same 0x18 layout.
             constexpr uint64_t k_entry_size = 0x18;
             constexpr uint64_t k_brush_offset = 0x10;
-            const auto writeback = utils::finally([&] { sync_surface_to_guest_dib(c, *surface); });
             for (DWORD i = 0; i < count; ++i)
             {
                 const auto entry = poly + static_cast<uint64_t>(i) * k_entry_size;
@@ -6968,7 +7022,7 @@ namespace sogen
                     continue;
                 }
 
-                fill_rect_rop3(*surface, visible, device_rect->left, device_rect->top, device_rect->right, device_rect->bottom, rop3,
+                fill_rect_rop3(c, *surface, visible, device_rect->left, device_rect->top, device_rect->right, device_rect->bottom, rop3,
                                color.value_or(0));
                 if (rect[2] != 0 && rect[3] != 0)
                 {
@@ -6995,7 +7049,6 @@ namespace sogen
             {
                 return FALSE;
             }
-            const auto writeback = utils::finally([&] { sync_surface_to_guest_dib(c, *surface); });
 
             uint64_t dc_attr = 0;
             const auto has_dc_attr = get_gdi_object_address(c, static_cast<uint32_t>(dc), k_gdi_dc_type, dc_attr);
@@ -7011,7 +7064,7 @@ namespace sogen
                 clip_rect.bottom += origin_y;
                 if ((options & ETO_OPAQUE) != 0)
                 {
-                    fill_rect(*surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
+                    fill_rect(c, *surface, visible, clip_rect.left, clip_rect.top, clip_rect.right, clip_rect.bottom,
                               get_dc_background_color(c, dc));
                     accumulate_drawing_bounds(c, dc, clip_rect.left - origin_x, clip_rect.top - origin_y, clip_rect.right - origin_x,
                                               clip_rect.bottom - origin_y);
@@ -9490,6 +9543,7 @@ namespace sogen
             const auto bgra = colorref_to_bgra(color);
             set_surface_pixel(*surface, surface_x, surface_y, bgra);
             accumulate_drawing_bounds(c, dc, x, y, static_cast<int64_t>(x) + 1, static_cast<int64_t>(y) + 1);
+            transfer_dib(c, *surface, RECT{surface_x, surface_y, surface_x + 1, surface_y + 1}, dib_transfer::store);
             present_win_surface(c, present_handle, surface);
 
             return bgra_to_colorref(bgra);
@@ -9502,13 +9556,20 @@ namespace sogen
             int32_t origin_x = 0;
             int32_t origin_y = 0;
             uint32_t present_handle = 0;
-            const auto* surface = resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
+            auto* surface = resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
             if (!surface)
             {
                 return clr_invalid;
             }
 
-            const auto pixel = get_surface_pixel(*surface, x + origin_x, y + origin_y);
+            const int64_t sx = static_cast<int64_t>(x) + origin_x;
+            const int64_t sy = static_cast<int64_t>(y) + origin_y;
+            const auto area = clamped_to_surface(*surface, sx, sy, sx + 1, sy + 1);
+            if (area.left >= area.right || area.top >= area.bottom || !transfer_dib(c, *surface, area, dib_transfer::load))
+            {
+                return clr_invalid;
+            }
+            const auto pixel = get_surface_pixel(*surface, area.left, area.top);
             if (!pixel.has_value())
             {
                 return clr_invalid;
