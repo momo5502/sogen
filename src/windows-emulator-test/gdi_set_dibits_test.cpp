@@ -106,8 +106,17 @@ namespace sogen::test
         const auto output = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
         for (const LONG height : {3, -3})
         {
-            const EMU_BITMAPINFOHEADER header{
-                .biSize = sizeof(EMU_BITMAPINFOHEADER), .biWidth = 1024, .biHeight = height, .biPlanes = 1, .biBitCount = 32};
+            const EMU_BITMAPINFOHEADER header{.biSize = sizeof(EMU_BITMAPINFOHEADER),
+                                              .biWidth = 1024,
+                                              .biHeight = height,
+                                              .biPlanes = 1,
+                                              .biBitCount = 32,
+                                              .biCompression = 0,
+                                              .biSizeImage = 0,
+                                              .biXPelsPerMeter = 0,
+                                              .biYPelsPerMeter = 0,
+                                              .biClrUsed = 0,
+                                              .biClrImportant = 0};
             this->emu.memory.write_memory(this->info, header);
             const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
             const auto bitmap =
@@ -130,8 +139,17 @@ namespace sogen::test
         {
             for (const LONG output_height : {2, -2})
             {
-                const EMU_BITMAPINFOHEADER header{
-                    .biSize = sizeof(EMU_BITMAPINFOHEADER), .biWidth = 4, .biHeight = height, .biPlanes = 1, .biBitCount = 32};
+                const EMU_BITMAPINFOHEADER header{.biSize = sizeof(EMU_BITMAPINFOHEADER),
+                                                  .biWidth = 4,
+                                                  .biHeight = height,
+                                                  .biPlanes = 1,
+                                                  .biBitCount = 32,
+                                                  .biCompression = 0,
+                                                  .biSizeImage = 0,
+                                                  .biXPelsPerMeter = 0,
+                                                  .biYPelsPerMeter = 0,
+                                                  .biClrUsed = 0,
+                                                  .biClrImportant = 0};
                 this->emu.memory.write_memory(this->info, header);
                 const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
                 const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, 0, 0, this->info, 0, sizeof(header),
@@ -166,8 +184,17 @@ namespace sogen::test
 
     TEST_F(GdiSetDIBitsTest, ClippedDrawPreservesPaddingAndAdjacentPixelsInBottomUp24BitDib)
     {
-        const EMU_BITMAPINFOHEADER header{
-            .biSize = sizeof(EMU_BITMAPINFOHEADER), .biWidth = 3, .biHeight = 2, .biPlanes = 1, .biBitCount = 24};
+        const EMU_BITMAPINFOHEADER header{.biSize = sizeof(EMU_BITMAPINFOHEADER),
+                                          .biWidth = 3,
+                                          .biHeight = 2,
+                                          .biPlanes = 1,
+                                          .biBitCount = 24,
+                                          .biCompression = 0,
+                                          .biSizeImage = 0,
+                                          .biXPelsPerMeter = 0,
+                                          .biYPelsPerMeter = 0,
+                                          .biClrUsed = 0,
+                                          .biClrImportant = 0};
         this->emu.memory.write_memory(this->info, header);
         const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
         const auto bitmap =
