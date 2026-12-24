@@ -4,6 +4,7 @@
 
 namespace sogen::syscalls
 {
+    NTSTATUS handle_NtGdiInit(const syscall_context& c);
     uint64_t handle_NtGdiCreateCompatibleDC(const syscall_context& c, hdc dc);
     uint64_t handle_NtGdiCreateBitmap(const syscall_context& c, uint32_t width, uint32_t height, uint32_t planes, uint32_t bits_pixel,
                                       emulator_pointer bits);
@@ -48,6 +49,7 @@ namespace sogen::test
             void SetUp() override
             {
                 this->emu.setup_process_if_necessary();
+                syscalls::handle_NtGdiInit(this->context());
 
                 this->dc = static_cast<hdc>(syscalls::handle_NtGdiCreateCompatibleDC(this->context(), 0));
                 ASSERT_NE(0u, this->dc);
@@ -76,6 +78,15 @@ namespace sogen::test
                 };
                 this->emu.memory.write_memory(this->info, &header, sizeof(header));
                 this->emu.memory.write_memory(this->bits, k_dib_row.data(), sizeof(k_dib_row));
+            }
+
+            void set_origins(const hdc target, const POINTL window, const POINTL viewport)
+            {
+                const auto table = this->emu.process.peb64.read().GdiSharedHandleTable;
+                const auto index = static_cast<uint32_t>(target) & 0xFFFF;
+                const auto attr = this->emu.memory.read_memory<GDI_HANDLE_ENTRY64>(table + index * sizeof(GDI_HANDLE_ENTRY64)).Object;
+                this->emu.memory.write_memory(attr + 0x130, std::array<int32_t, 3>{window.x, window.x, window.y});
+                this->emu.memory.write_memory(attr + 0x144, viewport);
             }
 
             syscall_context context()
@@ -211,6 +222,27 @@ namespace sogen::test
         std::array<uint8_t, 24> actual{};
         this->emu.memory.read_memory(bits_output.read(), actual.data(), actual.size());
         EXPECT_EQ(expected, actual);
+    }
+
+    TEST_F(GdiSetDIBitsTest, BlitTransfersOnlyTranslatedSourceAndDestinationPixels)
+    {
+        const auto src = static_cast<hdc>(syscalls::handle_NtGdiCreateCompatibleDC(this->context(), 0));
+        ASSERT_NE(0u, src);
+        const emulator_object<emulator_pointer> bits_output{this->emu.memory, this->info + 0x200};
+        for (const auto target : {src, this->dc})
+        {
+            const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), target, 0, 0, this->info, 0,
+                                                                       sizeof(EMU_BITMAPINFOHEADER), 0, 0, bits_output);
+            ASSERT_NE(0u, bitmap);
+            syscalls::handle_NtGdiSelectBitmap(this->context(), target, make_handle(bitmap));
+            this->emu.memory.write_memory(bits_output.read(), k_dib_row);
+        }
+        this->set_origins(src, {5, 6}, {8, 4});
+        this->set_origins(this->dc, {7, 3}, {5, 4});
+        ASSERT_TRUE(syscalls::handle_NtGdiBitBlt(this->context(), this->dc, 3, -1, 1, 1, src, 0, 2, 0x00CC0020, 0, 0));
+        auto expected = k_dib_row;
+        expected[1] = 0xFF000000u | k_dib_row[3];
+        EXPECT_EQ(expected, this->emu.memory.read_memory<decltype(expected)>(bits_output.read()));
     }
 
     TEST_F(GdiSetDIBitsTest, DirectDrawsUpdateGuestDibPixelsAcrossCalls)

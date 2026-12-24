@@ -1465,15 +1465,6 @@ namespace sogen
                 }
             }
 
-            RECT clamped_to_surface(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t right,
-                                    const int64_t bottom)
-            {
-                return {.left = static_cast<LONG>(std::clamp<int64_t>(left, 0, surface.width)),
-                        .top = static_cast<LONG>(std::clamp<int64_t>(top, 0, surface.height)),
-                        .right = static_cast<LONG>(std::clamp<int64_t>(right, 0, surface.width)),
-                        .bottom = static_cast<LONG>(std::clamp<int64_t>(bottom, 0, surface.height))};
-            }
-
             struct drawing_offset
             {
                 int64_t x{};
@@ -2568,7 +2559,7 @@ namespace sogen
                         if ((text_out_rect->options & ETO_OPAQUE) != 0)
                         {
                             const auto rect = base.shifted(text_out_rect->viewport_org).translate(text_out_rect->rect);
-                            fill_rect(*surface, visible, static_cast<int64_t>((std::min)(rect.left, rect.right)) + origin_x,
+                            fill_rect(c, *surface, visible, static_cast<int64_t>((std::min)(rect.left, rect.right)) + origin_x,
                                       static_cast<int64_t>((std::min)(rect.top, rect.bottom)) + origin_y,
                                       static_cast<int64_t>((std::max)(rect.left, rect.right)) + origin_x,
                                       static_cast<int64_t>((std::max)(rect.top, rect.bottom)) + origin_y,
@@ -2602,7 +2593,7 @@ namespace sogen
                             {
                                 const auto left = rect.x + shift.x;
                                 const auto top = rect.y + shift.y;
-                                fill_rect(*surface, visible, left + origin_x, top + origin_y, left + rect.width + origin_x,
+                                fill_rect(c, *surface, visible, left + origin_x, top + origin_y, left + rect.width + origin_x,
                                           top + rect.height + origin_y, *color);
                                 if (rect.width != 0 && rect.height != 0)
                                 {
@@ -5184,7 +5175,7 @@ namespace sogen
             const auto rop2 = static_cast<uint8_t>(((get_dc_rop2(c, dc) - 1u) & 0xFu) + 1u);
             for (const auto& rect : *rects)
             {
-                fill_rect_rop2(*surface, visible, rect.left + shift.x, rect.top + shift.y, rect.right + shift.x, rect.bottom + shift.y,
+                fill_rect_rop2(c, *surface, visible, rect.left + shift.x, rect.top + shift.y, rect.right + shift.x, rect.bottom + shift.y,
                                *color, rop2);
             }
 
@@ -6514,7 +6505,7 @@ namespace sogen
                 const auto start_y = dc_state->current_y + shift.y;
                 const auto end_x = x_end + shift.x;
                 const auto end_y = y_end + shift.y;
-                draw_line(*surface, visible, clamp_to_long(start_x + origin_x), clamp_to_long(start_y + origin_y),
+                draw_line(c, *surface, visible, clamp_to_long(start_x + origin_x), clamp_to_long(start_y + origin_y),
                           clamp_to_long(end_x + origin_x), clamp_to_long(end_y + origin_y), color);
                 accumulate_drawing_bounds(c, dc, (std::min)(start_x, end_x), (std::min)(start_y, end_y), (std::max)(start_x, end_x) + 1,
                                           (std::max)(start_y, end_y) + 1);
@@ -6820,9 +6811,25 @@ namespace sogen
             const uint32_t pattern = pattern_color.value_or(0xFFFFFFFFu);
 
             const int64_t left = dst_position.x + dst_origin_x;
+            const int64_t top = dst_position.y + dst_origin_y;
+            const auto dst_area = clamped_to_surface(*dst_surface, left, top, left + dst_w, top + dst_h);
+            if (!transfer_dib(c, *dst_surface, dst_area, dib_transfer::load))
+            {
+                return FALSE;
+            }
+            if (needs_source)
+            {
+                const int64_t src_left = src_position.x + src_origin_x;
+                const int64_t src_top = src_position.y + src_origin_y;
+                if (!transfer_dib(c, *src_surface, clamped_to_surface(*src_surface, src_left, src_top, src_left + src_w, src_top + src_h),
+                                  dib_transfer::load))
+                {
+                    return FALSE;
+                }
+            }
             for (int dy = 0; dy < dst_h; ++dy)
             {
-                const int64_t out_y = dst_position.y + dst_origin_y + (flip_y ? (dst_h - 1 - dy) : dy);
+                const int64_t out_y = top + (flip_y ? (dst_h - 1 - dy) : dy);
 
                 int64_t sy = 0;
                 if (needs_source)
@@ -7007,7 +7014,7 @@ namespace sogen
                 accumulate_drawing_bounds(c, dc, left, top, left + width, top + height);
             }
 
-            fill_rect_rop3(*surface, visible, left + origin_x, top + origin_y, left + width + origin_x, top + height + origin_y, rop3,
+            fill_rect_rop3(c, *surface, visible, left + origin_x, top + origin_y, left + width + origin_x, top + height + origin_y, rop3,
                            color.value_or(0));
             return TRUE;
         }
@@ -9667,6 +9674,8 @@ namespace sogen
             const auto bgra = colorref_to_bgra(color);
             set_surface_pixel(*surface, surface_x, surface_y, bgra);
             accumulate_drawing_bounds(c, dc, position.x, position.y, position.x + 1, position.y + 1);
+            transfer_dib(c, *surface, RECT{.left = surface_x, .top = surface_y, .right = surface_x + 1, .bottom = surface_y + 1},
+                         dib_transfer::store);
             present_win_surface(c, present_handle, surface);
 
             return bgra_to_colorref(bgra);
@@ -9686,7 +9695,14 @@ namespace sogen
             }
 
             const auto position = device_position(c, dc, x, y);
-            const auto pixel = get_surface_pixel(*surface, clamp_to_long(position.x + origin_x), clamp_to_long(position.y + origin_y));
+            const int64_t sx = position.x + origin_x;
+            const int64_t sy = position.y + origin_y;
+            const auto area = clamped_to_surface(*surface, sx, sy, sx + 1, sy + 1);
+            if (area.left >= area.right || area.top >= area.bottom || !transfer_dib(c, *surface, area, dib_transfer::load))
+            {
+                return clr_invalid;
+            }
+            const auto pixel = get_surface_pixel(*surface, area.left, area.top);
             if (!pixel.has_value())
             {
                 return clr_invalid;
