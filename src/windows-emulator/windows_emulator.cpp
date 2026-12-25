@@ -3317,14 +3317,17 @@ namespace sogen
     {
         const auto shared = e.shared.has_value();
 
-        const auto signal = sogen::signal_event(e);
+        const auto signal = sogen::signal_event(this->process, e);
+        this->process.dxgk.notify_event_signal(this->process, e);
+
+        // Last, as both can deliver a packet and so release the last reference to the event.
         auto readied = signal.readied;
         if (shared)
         {
             readied += this->ready_unlisted_waiters(e);
         }
 
-        this->process.dxgk.notify_event_signal(this->process, e);
+        io_completion_wait::queue_wait_packet_completions(*this, signal.wait_packets);
         this->wake_idle_vcpus(readied);
         return signal.was_signaled;
     }

@@ -181,8 +181,25 @@ namespace sogen
                 return is_wait_completion_target_signaled(win_emu, wait_packet.target_object_reference);
             }
 
-            void release_wait_packet_association(process_context& process, wait_completion_packet& wait_packet)
+            object_wait_list* target_wait_list(process_context& process, const wait_completion_packet& wait_packet)
             {
+                if (auto* e = process.get_object_as<event>(wait_packet.target_object_reference))
+                {
+                    return e->shared ? nullptr : &e->waiters;
+                }
+
+                auto* s = process.get_object_as<semaphore>(wait_packet.target_object_reference);
+                return s ? &s->waiters : nullptr;
+            }
+
+            void release_wait_packet_association(process_context& process, const object_reference& wait_packet_reference,
+                                                 wait_completion_packet& wait_packet)
+            {
+                if (auto* waiters = target_wait_list(process, wait_packet))
+                {
+                    waiters->unlink(wait_packet_reference);
+                }
+
                 release_reference(process, wait_packet.io_completion);
                 release_reference(process, wait_packet.target_object_reference);
                 wait_packet.target_object = nullptr;
@@ -270,6 +287,32 @@ namespace sogen
                 worker_factory_support::check_for_more_work(win_emu, wait.worker_factory);
                 clear_wait_packet_completion_state(win_emu.process, message.wait_packet_reference);
                 win_emu.wake_idle_vcpu();
+            }
+        }
+
+        void link_wait_packet(process_context& process, const handle wait_packet_handle)
+        {
+            const auto wait_packet_reference = process.wait_completion_packets.reference_of(wait_packet_handle);
+            const auto* wait_packet = process.wait_completion_packets.get(wait_packet_handle);
+            if (!wait_packet_reference || !wait_packet || !wait_packet->associated || wait_packet->queued_completion)
+            {
+                return;
+            }
+
+            if (auto* waiters = target_wait_list(process, *wait_packet))
+            {
+                waiters->link(*wait_packet_reference);
+            }
+        }
+
+        void queue_wait_packet_completions(windows_emulator& win_emu, const std::span<const object_reference> wait_packets)
+        {
+            for (const auto& reference : wait_packets)
+            {
+                if (const auto* wait_packet = win_emu.process.get_object_as<wait_completion_packet>(reference))
+                {
+                    enqueue_wait_packet_completion(win_emu, reference, *wait_packet);
+                }
             }
         }
 
@@ -500,7 +543,7 @@ namespace sogen
 
             if (auto* wait_packet = process.get_object_as<wait_completion_packet>(wait_packet_reference))
             {
-                release_wait_packet_association(process, *wait_packet);
+                release_wait_packet_association(process, wait_packet_reference, *wait_packet);
                 wait_packet->queued_completion = false;
             }
 
@@ -508,7 +551,7 @@ namespace sogen
             process.release_object(wait_packet_reference);
         }
 
-        void cleanup_wait_packet_on_close(process_context& process, const handle wait_packet_handle)
+        void cancel_wait_packet(process_context& process, const handle wait_packet_handle)
         {
             auto* wait_packet = process.wait_completion_packets.get(wait_packet_handle);
             if (!wait_packet)
@@ -533,7 +576,7 @@ namespace sogen
                 }
             }
 
-            release_wait_packet_association(process, *wait_packet);
+            release_wait_packet_association(process, *wait_packet_reference, *wait_packet);
             wait_packet->queued_completion = false;
         }
 

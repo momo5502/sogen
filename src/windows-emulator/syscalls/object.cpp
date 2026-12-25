@@ -106,7 +106,7 @@ namespace sogen
                 auto* wait_packet = c.proc.wait_completion_packets.get(h);
                 if (wait_packet && wait_packet->ref_count == 1)
                 {
-                    io_completion_wait::cleanup_wait_packet_on_close(c.proc, h);
+                    io_completion_wait::cancel_wait_packet(c.proc, h);
                 }
             }
 

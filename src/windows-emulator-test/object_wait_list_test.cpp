@@ -17,6 +17,13 @@ namespace sogen::syscalls
                                      uint64_t apc_argument2, uint64_t apc_argument3);
     DWORD handle_NtUserMsgWaitForMultipleObjectsEx(const syscall_context& c, ULONG count, emulator_object<handle> handles, DWORD timeout,
                                                    DWORD wake_mask, DWORD flags);
+    NTSTATUS handle_NtAssociateWaitCompletionPacket(const syscall_context& c, handle wait_completion_packet_handle,
+                                                    handle io_completion_handle, handle target_object_handle, emulator_pointer key_context,
+                                                    emulator_pointer apc_context, NTSTATUS io_status,
+                                                    EmulatorTraits<Emu64>::ULONG_PTR io_status_information,
+                                                    emulator_object<BOOLEAN> already_signaled);
+    NTSTATUS handle_NtCancelWaitCompletionPacket(const syscall_context& c, handle wait_completion_packet_handle,
+                                                 BOOLEAN remove_signaled_packet);
 }
 
 namespace sogen::test
@@ -175,6 +182,37 @@ namespace sogen::test
             {
                 return this->call(
                     [&](const syscall_context& c) { return syscalls::handle_NtResumeThread(c, this->handle_of(t), {this->emu->memory}); });
+            }
+
+            handle store_port()
+            {
+                return this->emu->process.io_completions.store(io_completion{});
+            }
+
+            void associate(const handle packet, const handle port, const handle target, const uint64_t key)
+            {
+                EXPECT_EQ(STATUS_SUCCESS, this->call([&](const syscall_context& c) {
+                    return syscalls::handle_NtAssociateWaitCompletionPacket(c, packet, port, target, key, 0, STATUS_SUCCESS, 0,
+                                                                            {this->emu->memory});
+                }));
+            }
+
+            handle add_packet(const handle port, const handle target, const uint64_t key)
+            {
+                const auto packet = this->emu->process.wait_completion_packets.store(wait_completion_packet{});
+                this->associate(packet, port, target, key);
+                return packet;
+            }
+
+            std::vector<uint64_t> queued_keys(const handle port)
+            {
+                std::vector<uint64_t> keys{};
+                for (const auto& message : this->emu->process.io_completions.get(port)->queue)
+                {
+                    keys.push_back(message.key_context);
+                }
+
+                return keys;
             }
 
             static std::vector<uint32_t> waiters(const object_wait_list& list)
@@ -423,18 +461,18 @@ namespace sogen::test
         this->wait(this->add_thread(16), {m});
 
         const auto count = [&](auto&& signal) { return this->emu->synchronize([&] { return signal(); }); };
-        EXPECT_EQ(3u, count([&] { return sogen::signal_event(this->event_of(manual)).readied; }));
-        EXPECT_EQ(0u, count([&] { return sogen::signal_event(this->event_of(manual)).readied; }));
+        EXPECT_EQ(3u, count([&] { return sogen::signal_event(this->emu->process, this->event_of(manual)).readied; }));
+        EXPECT_EQ(0u, count([&] { return sogen::signal_event(this->emu->process, this->event_of(manual)).readied; }));
         EXPECT_EQ(0u, count([&] {
-                      const auto readied = sogen::signal_event(this->event_of(other)).readied;
+                      const auto readied = sogen::signal_event(this->emu->process, this->event_of(other)).readied;
                       this->event_of(other).set_signaled(false);
                       return readied;
                   }));
 
         this->semaphore_of(s).current_count = 1;
-        EXPECT_EQ(1u, count([&] { return sogen::release_semaphore_units(this->semaphore_of(s), 0); }));
+        EXPECT_EQ(1u, count([&] { return sogen::release_semaphore_units(*this->emu, this->semaphore_of(s), 0); }));
         this->semaphore_of(s).current_count = 2;
-        EXPECT_EQ(0u, count([&] { return sogen::release_semaphore_units(this->semaphore_of(s), 1); }));
+        EXPECT_EQ(0u, count([&] { return sogen::release_semaphore_units(*this->emu, this->semaphore_of(s), 1); }));
 
         this->mutant_of(m).release(mutant::make_owner(this->emu->process.process_id, owner.id));
         EXPECT_EQ(1u, count([&] { return sogen::hand_over_mutant(this->mutant_of(m), this->emu->process.process_id); }));
@@ -492,6 +530,89 @@ namespace sogen::test
         this->emu->synchronize([&] { this->emu->process.terminate_thread(*this->emu, dying, STATUS_SUCCESS); });
         EXPECT_EQ(this->wait_status(STATUS_WAIT_0), first.pending_status);
         EXPECT_EQ(this->wait_status(STATUS_WAIT_0), second.pending_status);
+    }
+
+    TEST_F(ObjectWaitListTest, WaitPacketsTakeASynchronizationEventsSignalsInTurnWithThreads)
+    {
+        const auto e = this->store_event(SynchronizationEvent);
+        const auto port = this->store_port();
+        auto& a = this->add_thread(11);
+        auto& b = this->add_thread(12);
+        this->wait(a, {e});
+        this->add_packet(port, e, 1);
+        this->wait(b, {e});
+        this->add_packet(port, e, 2);
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), a.pending_status);
+        EXPECT_TRUE(this->queued_keys(port).empty());
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ((std::vector<uint64_t>{1}), this->queued_keys(port));
+        EXPECT_FALSE(b.pending_status.has_value());
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), b.pending_status);
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ((std::vector<uint64_t>{1, 2}), this->queued_keys(port));
+        EXPECT_FALSE(this->event_of(e).is_signaled());
+    }
+
+    TEST_F(ObjectWaitListTest, NotificationEventReleasesItsPacketsAndThreads)
+    {
+        const auto e = this->store_event(NotificationEvent);
+        const auto port = this->store_port();
+        auto& a = this->add_thread(11);
+        this->add_packet(port, e, 1);
+        this->wait(a, {e});
+        this->add_packet(port, e, 2);
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), a.pending_status);
+        EXPECT_EQ((std::vector<uint64_t>{1, 2}), this->queued_keys(port));
+        EXPECT_TRUE(this->event_of(e).is_signaled());
+    }
+
+    TEST_F(ObjectWaitListTest, WaitPacketsTakeSemaphoreUnitsInTurnWithThreads)
+    {
+        const auto s = this->store_semaphore(0);
+        const auto port = this->store_port();
+        auto& a = this->add_thread(11);
+        this->add_packet(port, s, 1);
+        this->wait(a, {s});
+        this->add_packet(port, s, 2);
+
+        EXPECT_EQ(STATUS_SUCCESS, this->release_semaphore(s, 1));
+        EXPECT_EQ((std::vector<uint64_t>{1}), this->queued_keys(port));
+        EXPECT_FALSE(a.pending_status.has_value());
+
+        EXPECT_EQ(STATUS_SUCCESS, this->release_semaphore(s, 2));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), a.pending_status);
+        EXPECT_EQ((std::vector<uint64_t>{1, 2}), this->queued_keys(port));
+        EXPECT_EQ(0u, this->semaphore_of(s).current_count);
+    }
+
+    TEST_F(ObjectWaitListTest, CancelledAndClosedPacketsLeaveTheirPlace)
+    {
+        const auto e = this->store_event(SynchronizationEvent);
+        const auto port = this->store_port();
+        auto& a = this->add_thread(11);
+        const auto cancelled = this->add_packet(port, e, 1);
+        const auto closed = this->add_packet(port, e, 2);
+        this->wait(a, {e});
+
+        EXPECT_EQ(STATUS_SUCCESS,
+                  this->call([&](const syscall_context& c) { return syscalls::handle_NtCancelWaitCompletionPacket(c, cancelled, FALSE); }));
+        EXPECT_EQ(STATUS_SUCCESS, this->call([&](const syscall_context& c) { return syscalls::handle_NtClose(c, closed); }));
+        this->associate(cancelled, port, e, 3);
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), a.pending_status);
+        EXPECT_TRUE(this->queued_keys(port).empty());
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ((std::vector<uint64_t>{3}), this->queued_keys(port));
     }
 
     TEST_F(ObjectWaitListTest, SuspensionTakesAWaiterOffItsListsAndResumptionPutsItBackAtTheTail)
@@ -726,5 +847,27 @@ namespace sogen::test
         EXPECT_EQ(STATUS_NOT_SUPPORTED, this->call([&](const syscall_context& c) {
             return syscalls::handle_NtAlertResumeThread(c, target, {this->emu->memory});
         }));
+    }
+
+    TEST_F(ObjectWaitListTest, SnapshotKeepsAWaitPacketsPlace)
+    {
+        const auto e = this->store_event(SynchronizationEvent);
+        const auto port = this->store_port();
+        this->wait(this->add_thread(11), {e});
+        this->add_packet(port, e, 1);
+        this->wait(this->add_thread(12), {e});
+
+        utils::buffer_serializer snapshot{};
+        this->emu->serialize(snapshot);
+        utils::buffer_deserializer input{snapshot};
+        this->emu->deserialize(input);
+        this->runner = &this->thread(1);
+        this->emu->vcpu(0).active_thread = this->runner;
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ(this->wait_status(STATUS_WAIT_0), this->thread(11).pending_status);
+        EXPECT_EQ(STATUS_SUCCESS, this->set_event(e));
+        EXPECT_EQ((std::vector<uint64_t>{1}), this->queued_keys(port));
+        EXPECT_FALSE(this->thread(12).pending_status.has_value());
     }
 }

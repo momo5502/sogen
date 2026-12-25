@@ -7,17 +7,6 @@ namespace sogen
 {
     namespace syscalls
     {
-        namespace
-        {
-            void release_wait_packet_association(const syscall_context& c, wait_completion_packet& wait_packet)
-            {
-                io_completion_wait::release_reference(c.proc, wait_packet.io_completion);
-                io_completion_wait::release_reference(c.proc, wait_packet.target_object_reference);
-                wait_packet.target_object = nullptr;
-                wait_packet.associated = false;
-            }
-        }
-
         NTSTATUS handle_NtCreateIoCompletion(const syscall_context& c, const emulator_object<handle> io_completion_handle,
                                              const ACCESS_MASK /*desired_access*/,
                                              const emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
@@ -452,6 +441,7 @@ namespace sogen
             wait_packet->associated = true;
 
             io_completion_wait::materialize_signaled_wait_packets(c.win_emu, io_completion_handle);
+            io_completion_wait::link_wait_packet(c.proc, wait_completion_packet_handle);
             already_signaled.write_if_valid(wait_packet->queued_completion ? TRUE : FALSE);
 
             return STATUS_SUCCESS;
@@ -471,32 +461,16 @@ namespace sogen
                 return STATUS_CANCELLED;
             }
 
-            // Windows queues the packet when the target is signalled; the emulator only does so on demand, so a
-            // signal that already happened has to be turned into its packet before the wait can be judged.
+            // Windows queues the packet when the target is signalled; the emulator does so on demand for a target without a
+            // wait list, so a signal that already happened has to be turned into its packet before the wait can be judged.
             io_completion_wait::materialize_signaled_wait_packets(c.win_emu, wait_packet->io_completion);
 
-            if (wait_packet->queued_completion)
+            if (wait_packet->queued_completion && !remove_signaled_packet)
             {
-                if (!remove_signaled_packet)
-                {
-                    return STATUS_PENDING;
-                }
-
-                const auto wait_packet_reference = c.proc.wait_completion_packets.reference_of(wait_completion_packet_handle);
-                if (wait_packet_reference)
-                {
-                    if (auto* completion = c.proc.get_object_as<io_completion>(wait_packet->io_completion))
-                    {
-                        if (auto message = completion->remove_by_wait_packet(*wait_packet_reference))
-                        {
-                            io_completion_wait::release_reference(c.proc, message->wait_packet_reference);
-                        }
-                    }
-                }
+                return STATUS_PENDING;
             }
 
-            release_wait_packet_association(c, *wait_packet);
-            wait_packet->queued_completion = false;
+            io_completion_wait::cancel_wait_packet(c.proc, wait_completion_packet_handle);
             return STATUS_SUCCESS;
         }
     }
