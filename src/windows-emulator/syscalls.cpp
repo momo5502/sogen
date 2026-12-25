@@ -1175,6 +1175,7 @@ namespace sogen
             const syscall_context& c, emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU> signal_desc);
 
         // syscalls/composition.cpp:
+        NTSTATUS handle_NtDCompositionGetFrameStatistics(const syscall_context& c, emulator_pointer statistics, emulator_pointer details);
         NTSTATUS handle_NtCreateCompositionSurfaceHandle(const syscall_context& c,
                                                          emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                                          ACCESS_MASK desired_access, emulator_object<handle> surface_handle);
@@ -2530,6 +2531,7 @@ namespace sogen
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromGpu);
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromGpu2);
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromCpu);
+        add_handler(NtDCompositionGetFrameStatistics);
         add_handler(NtCreateCompositionSurfaceHandle);
         add_handler(NtBindCompositionSurface);
         add_handler(NtUnBindCompositionSurface);
