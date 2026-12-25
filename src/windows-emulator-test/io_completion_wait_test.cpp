@@ -840,24 +840,37 @@ namespace sogen::test
             }
         };
 
-        auto& waiter = this->new_thread();
-        auto& events = this->emu->process.events;
-        event_closing_device device{};
-        device.request_event = events.store(event{});
-        io_device_context request{this->emu->memory};
-        request.io_status_block.set_address(this->storage + 0x900);
-        request.event = events.reference_of(device.request_event).value();
+        auto& process = this->emu->process;
+        for (const auto shared : {false, true})
+        {
+            SCOPED_TRACE(shared);
+            const size_t slot = shared ? 1 : 0;
+            auto& waiter = this->new_thread();
+            event_closing_device device{};
+            device.request_event = process.events.store(event{});
+            io_device_context request{this->emu->memory};
+            request.io_status_block.set_address(this->storage + 0x900);
+            request.event = process.events.reference_of(device.request_event).value();
+            if (shared)
+            {
+                // The shared state does not need a name to exercise the local wait path.
+                process.events.get(device.request_event)->share();
+                auto& either = this->new_thread();
+                either.await_objects = {process.io_completions.reference_of(this->port).value(), request.event};
+                either.await_any = true;
+            }
 
-        const auto packet = this->emu->process.wait_completion_packets.store(wait_completion_packet{});
-        ASSERT_EQ(STATUS_SUCCESS,
-                  syscalls::handle_NtAssociateWaitCompletionPacket(this->context_of(waiter), packet, this->port, device.request_event, 0x33,
-                                                                   0x44, STATUS_SUCCESS, 0, {this->emu->memory}));
-        ASSERT_EQ(STATUS_SUCCESS, this->remove(waiter, 0));
+            const auto packet = process.wait_completion_packets.store(wait_completion_packet{});
+            ASSERT_EQ(STATUS_SUCCESS,
+                      syscalls::handle_NtAssociateWaitCompletionPacket(this->context_of(waiter), packet, this->port, device.request_event,
+                                                                       0x33, 0x44, STATUS_SUCCESS, 0, {this->emu->memory}));
+            ASSERT_EQ(STATUS_SUCCESS, this->remove(waiter, slot));
 
-        EXPECT_EQ(STATUS_SUCCESS, this->emu->synchronize([&] { return device.execute_ioctl(*this->emu, request); }));
-        EXPECT_FALSE(waiter.await_io_completion.has_value());
-        EXPECT_EQ(0x33u, this->key(0).read());
-        EXPECT_EQ(nullptr, events.get_by_index(request.event.index));
+            EXPECT_EQ(STATUS_SUCCESS, this->emu->synchronize([&] { return device.execute_ioctl(*this->emu, request); }));
+            EXPECT_FALSE(waiter.await_io_completion.has_value());
+            EXPECT_EQ(0x33u, this->key(slot).read());
+            EXPECT_EQ(nullptr, process.events.get_by_index(request.event.index));
+        }
     }
 
     namespace

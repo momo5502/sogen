@@ -32,6 +32,20 @@ endif()
 
 ##########################################
 
+# Clang-tidy only needs the AST, so its build compiles without optimization. Every other flag stays.
+if(SOGEN_ENABLE_CLANG_TIDY)
+  foreach(lang C CXX)
+    if(MSVC)
+      string(REGEX REPLACE "(^| )/O[0-9xsdgyt]+( |$)" "\\1/Od\\2" flags "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+    else()
+      string(REGEX REPLACE "(^| )-O[0-9sz]+( |$)" "\\1-O0\\2" flags "${CMAKE_${lang}_FLAGS_RELWITHDEBINFO}")
+    endif()
+    set(CMAKE_${lang}_FLAGS_RELWITHDEBINFO "${flags}")
+  endforeach()
+endif()
+
+##########################################
+
 if(SOGEN_BUILD_STATIC)
     add_compile_definitions(SOGEN_BUILD_STATIC=1)
 else()
