@@ -316,8 +316,10 @@ namespace sogen::test
         host.maps_only_at_source = true;
         memory_manager mm{host};
 
-        const uint64_t base = mm.allocate_memory(0x20000, memory_permission::read_write, true, 0, memory_region_kind::placeholder);
-        ASSERT_NE(base, 0u);
+        // A 32-bit WASM host pointer cannot round-trip a >4 GiB guest address, so a default high base
+        // truncates and the fake's maps-only-at-source check would reject the in-place replace below.
+        constexpr uint64_t base = 0x10000000;
+        ASSERT_TRUE(mm.allocate_memory(base, 0x20000, memory_permission::read_write, true, memory_region_kind::placeholder));
         ASSERT_EQ(mm.get_region_kind(base), memory_region_kind::placeholder);
 
         constexpr uint64_t piece = 0x1000;
