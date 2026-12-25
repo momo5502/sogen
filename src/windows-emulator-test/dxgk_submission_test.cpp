@@ -88,10 +88,12 @@ namespace sogen::test
             interfaces.audio = std::make_unique<null_audio_backend>();
             interfaces.console = std::make_unique<null_console_backend>();
             interfaces.socket_factory = network::create_static_socket_factory();
-            return windows_emulator(
-                create_x86_64_emulator_from_environment(),
-                emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false},
-                emulator_callbacks{}, std::move(interfaces));
+            auto machine = create_x86_64_emulator_from_environment();
+            const emulator_settings settings{.disable_logging = true,
+                                             .intercept_kusd = !machine->guest_sees_host_shared_data(),
+                                             .emulation_root = get_emulator_root(),
+                                             .load_registry = false};
+            return windows_emulator(std::move(machine), settings, emulator_callbacks{}, std::move(interfaces));
         }
 
         class DxgkFlipPresentTest : public testing::Test
