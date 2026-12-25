@@ -427,10 +427,12 @@ namespace sogen::utils
             return false;
         }
 
-        static const auto virtual_alloc2 =
-            reinterpret_cast<decltype(&::VirtualAlloc2)>(::GetProcAddress(::GetModuleHandleW(L"KernelBase.dll"), "VirtualAlloc2"));
-        static const auto map_view_of_file3 =
-            reinterpret_cast<decltype(&::MapViewOfFile3)>(::GetProcAddress(::GetModuleHandleW(L"KernelBase.dll"), "MapViewOfFile3"));
+        // Cast through void* (GetProcAddress returns FARPROC): a direct function-pointer cast trips
+        // GCC/MinGW -Wcast-function-type.
+        static const auto virtual_alloc2 = reinterpret_cast<decltype(&::VirtualAlloc2)>(
+            reinterpret_cast<void*>(::GetProcAddress(::GetModuleHandleW(L"KernelBase.dll"), "VirtualAlloc2")));
+        static const auto map_view_of_file3 = reinterpret_cast<decltype(&::MapViewOfFile3)>(
+            reinterpret_cast<void*>(::GetProcAddress(::GetModuleHandleW(L"KernelBase.dll"), "MapViewOfFile3")));
         if (!virtual_alloc2 || !map_view_of_file3)
         {
             return false;
