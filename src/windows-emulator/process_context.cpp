@@ -840,6 +840,10 @@ namespace sogen
 
     void process_context::set_mouse_capture(const hwnd window)
     {
+        if (window != this->mouse_capture_window)
+        {
+            this->moving_window.reset();
+        }
         this->mouse_capture_window = window;
         this->user_handles.get_server_info().access([&](USER_SERVERINFO& server_info) { server_info.captureCount = window != 0 ? 1 : 0; });
     }
@@ -1271,6 +1275,7 @@ namespace sogen
         buffer.write(this->dxgk);
         buffer.write_optional(this->etw_notification_event);
         buffer.write(this->mouse_capture_window);
+        buffer.write_optional(this->moving_window);
         buffer.write(this->update_locked_window);
         buffer.write(this->update_lock_thread_id);
         buffer.write(this->foreground_window);
@@ -1419,6 +1424,7 @@ namespace sogen
         buffer.read(this->dxgk);
         buffer.read_optional(this->etw_notification_event);
         buffer.read(this->mouse_capture_window);
+        buffer.read_optional(this->moving_window);
         buffer.read(this->update_locked_window);
         buffer.read(this->update_lock_thread_id);
         buffer.read(this->foreground_window);
@@ -1668,6 +1674,7 @@ namespace sogen
                 .visible = (win.style & WS_VISIBLE) != 0,
                 .enabled = (win.style & WS_DISABLED) == 0,
                 .top_level = !child,
+                .nonclient_rendering = win.nonclient_rendering_enabled(),
             });
             created.insert(win.handle);
         };

@@ -1033,7 +1033,8 @@ namespace sogen
             return false;
         }
 
-        if (!this->pending_sent_messages.empty())
+        const auto* click = this->pending_hit_test();
+        if (!this->pending_sent_messages.empty() || (click && click->hit_test == hit_test_state::pending))
         {
             return true;
         }
@@ -1271,11 +1272,56 @@ namespace sogen
         }
     }
 
+    void emulator_thread::untrack_queued_message(const msg& message)
+    {
+        for_each_queue_status_bit(get_message_queue_status_bits(message), [this](const uint32_t bit, const size_t index) {
+            if (this->message_queue_status_bit_counts[index] <= 1)
+            {
+                this->message_queue_status_bit_counts[index] = 0;
+                this->message_queue_status_bits &= ~bit;
+            }
+            else
+            {
+                --this->message_queue_status_bit_counts[index];
+            }
+        });
+    }
+
+    std::optional<POINT> emulator_thread::take_caption_release(const process_context& process, const hwnd window)
+    {
+        const auto button = std::ranges::find_if(this->message_queue, [&](const msg& entry) {
+            return (entry.message == WM_LBUTTONUP || entry.message == WM_LBUTTONDOWN || entry.message == WM_NCLBUTTONDOWN) &&
+                   window_matches_filter(process, entry.window, window);
+        });
+        if (button == this->message_queue.end() || button->message != WM_LBUTTONUP)
+        {
+            return std::nullopt;
+        }
+
+        const auto point = button->pt;
+        const auto end = std::remove_if(this->message_queue.begin(), button, [&](const msg& entry) {
+            if (entry.message != WM_MOUSEMOVE || !(entry.wParam & MK_LBUTTON) || !window_matches_filter(process, entry.window, window))
+            {
+                return false;
+            }
+            this->untrack_queued_message(entry);
+            return true;
+        });
+        this->untrack_queued_message(*button);
+        this->message_queue.erase(end, std::next(button));
+        this->publish_client_thread_info();
+        return point;
+    }
+
     std::optional<msg> emulator_thread::peek_queued_message(const process_context& process, const hwnd hwnd_filter, const UINT filter_min,
                                                             const UINT filter_max, const bool remove)
     {
         for (auto it = message_queue.begin(); it != message_queue.end(); ++it)
         {
+            if (it->hit_test != hit_test_state::none)
+            {
+                continue;
+            }
             if (hwnd_filter == static_cast<hwnd>(-1))
             {
                 if (it->window != 0)
@@ -1296,20 +1342,7 @@ namespace sogen
             auto msg = *it;
             if (remove)
             {
-                const auto removed_bits = get_message_queue_status_bits(msg);
-
-                for_each_queue_status_bit(removed_bits, [this](const uint32_t bit, const size_t index) {
-                    if (this->message_queue_status_bit_counts[index] <= 1)
-                    {
-                        this->message_queue_status_bit_counts[index] = 0;
-                        this->message_queue_status_bits &= ~bit;
-                    }
-                    else
-                    {
-                        --this->message_queue_status_bit_counts[index];
-                    }
-                });
-
+                this->untrack_queued_message(msg);
                 message_queue.erase(it);
                 this->publish_client_thread_info();
             }
@@ -1419,6 +1452,22 @@ namespace sogen
         }
     }
 
+    emulator_thread::queued_message* emulator_thread::pending_hit_test()
+    {
+        if ((this->message_queue_status_bits & QS_MOUSEBUTTON) == 0)
+        {
+            return nullptr;
+        }
+        for (auto& entry : this->message_queue)
+        {
+            if (entry.hit_test != hit_test_state::none)
+            {
+                return &entry;
+            }
+        }
+        return nullptr;
+    }
+
     void emulator_thread::post_message(windows_emulator& win_emu, msg msg, const bool try_coalesce)
     {
         msg.time = get_current_message_time(win_emu.clock());
@@ -1427,7 +1476,7 @@ namespace sogen
 
         if (try_coalesce && this->can_coalesce_message(msg))
         {
-            message_queue.back() = msg;
+            message_queue.back() = {msg};
             this->mark_queue_status_changed(bits);
             return;
         }
@@ -1437,7 +1486,7 @@ namespace sogen
         });
 
         this->message_queue_status_bits |= bits;
-        message_queue.push_back(msg);
+        message_queue.push_back({msg});
         this->mark_queue_status_changed(bits);
         win_emu.wake_idle_vcpu();
     }
@@ -1673,19 +1722,7 @@ namespace sogen
                 this->queued_raw_inputs_.erase(it->lParam);
             }
 
-            const auto removed_bits = get_message_queue_status_bits(*it);
-            for_each_queue_status_bit(removed_bits, [this](const uint32_t bit, const size_t index) {
-                if (this->message_queue_status_bit_counts[index] <= 1)
-                {
-                    this->message_queue_status_bit_counts[index] = 0;
-                    this->message_queue_status_bits &= ~bit;
-                }
-                else
-                {
-                    --this->message_queue_status_bit_counts[index];
-                }
-            });
-
+            this->untrack_queued_message(*it);
             it = this->message_queue.erase(it);
             this->publish_client_thread_info();
         }
@@ -1990,7 +2027,8 @@ namespace sogen
 
         if (this->await_msg.has_value())
         {
-            if (!this->pending_sent_messages.empty())
+            const auto* click = this->pending_hit_test();
+            if (!this->pending_sent_messages.empty() || (click && click->hit_test == hit_test_state::pending))
             {
                 return false;
             }

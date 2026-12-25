@@ -785,6 +785,36 @@ namespace sogen
 
                 this->deliver_pending_key_releases();
 
+                // SDL pumps a batch of client-relative positions before dispatch. Moving the window in response
+                // to one event must not change the screen coordinates of later events in that batch.
+                hwnd drag_source{};
+                std::pair<int32_t, int32_t> drag_origin{};
+                const auto post_pointer = [&](const hwnd guest, const uint32_t message, const uint64_t flags, const uint64_t point,
+                                              const std::optional<std::pair<int32_t, int32_t>>& relative) {
+                    ui_event pointer{.window = guest, .message = message, .wParam = flags, .lParam = point, .relative_motion = relative};
+                    if (!relative && (message == WM_LBUTTONUP || (message == WM_MOUSEMOVE && (flags & MK_LBUTTON) != 0)))
+                    {
+                        if (drag_source != guest)
+                        {
+                            if (const auto* state = this->resolve_window(guest); state && state->desc.top_level && !state->popup)
+                            {
+                                const auto& desc = state->desc;
+                                drag_origin = {desc.rect.left + desc.client_insets.left, desc.rect.top + desc.client_insets.top};
+                                drag_source = guest;
+                            }
+                        }
+                        if (drag_source == guest)
+                        {
+                            pointer.cursor_target.emplace(drag_origin.first + static_cast<int16_t>(point),
+                                                          drag_origin.second + static_cast<int16_t>(point >> 16));
+                        }
+                    }
+                    if (this->sink_)
+                    {
+                        this->sink_(pointer);
+                    }
+                };
+
                 SDL_Event event{};
                 while (SDL_PollEvent(&event))
                 {
@@ -825,6 +855,7 @@ namespace sogen
                         {
                             const auto position = (static_cast<uint64_t>(static_cast<uint16_t>(event.window.data2)) << 16) |
                                                   static_cast<uint16_t>(event.window.data1);
+                            drag_source = 0;
                             this->track_host_window_move(guest, event.window.data1, event.window.data2);
                             this->post_event(guest, WM_MOVE, 0, position, std::nullopt,
                                              std::pair<int32_t, int32_t>{event.window.data1, event.window.data2});
@@ -1001,9 +1032,9 @@ namespace sogen
                             if (const auto guest = this->resolve_guest(event.button.windowID); guest != 0)
                             {
                                 this->mouse_button_state_ &= static_cast<uint16_t>(~sdl_mouse_button_to_mk(event.button.button));
-                                this->post_event(guest, message, mouse_button_wparam(this->mouse_button_state_, event.button.button),
-                                                 this->map_window_point(guest, event.button.x, event.button.y),
-                                                 this->relative_motion(event.button.windowID, 0.0f, 0.0f));
+                                post_pointer(guest, message, mouse_button_wparam(this->mouse_button_state_, event.button.button),
+                                             this->map_window_point(guest, event.button.x, event.button.y),
+                                             this->relative_motion(event.button.windowID, 0.0f, 0.0f));
                             }
                         }
                         break;
@@ -1036,9 +1067,9 @@ namespace sogen
                         {
                             this->set_window_active(guest, true);
                             this->mouse_button_state_ = sdl_mouse_mask_to_mk(event.motion.state);
-                            this->post_event(guest, WM_MOUSEMOVE, low_word(this->mouse_button_state_),
-                                             this->map_window_point(guest, event.motion.x, event.motion.y),
-                                             this->relative_motion(event.motion.windowID, event.motion.xrel, event.motion.yrel));
+                            post_pointer(guest, WM_MOUSEMOVE, low_word(this->mouse_button_state_),
+                                         this->map_window_point(guest, event.motion.x, event.motion.y),
+                                         this->relative_motion(event.motion.windowID, event.motion.xrel, event.motion.yrel));
                         }
                         break;
 
@@ -1386,9 +1417,7 @@ namespace sogen
                 {
                     flags &= ~SDL_WINDOW_HIDDEN;
                 }
-                // A window without a full caption (e.g. a WS_POPUP splash screen) has no title bar and no
-                // minimize/maximize/close controls; mirror that on the host window.
-                if ((desc.style & WS_CAPTION) != WS_CAPTION)
+                if (!desc.nonclient_rendering || (desc.style & WS_CAPTION) != WS_CAPTION)
                 {
                     flags |= SDL_WINDOW_BORDERLESS;
                 }
@@ -1409,8 +1438,7 @@ namespace sogen
 
             // A guest window at the top of its screen would put the host title bar above the display, where it cannot be
             // grabbed. The frame of a host window with a title bar is kept inside the display's usable area, a little below
-            // its top edge. A borderless one (a guest window without a full WS_CAPTION) has no title bar to keep reachable
-            // and stays where the guest put it.
+            // its top edge. A borderless window stays where the guest put it.
             static void set_host_window_position(SDL_Window* window, int x, int y)
             {
                 constexpr int top_margin = 20;
@@ -1597,6 +1625,23 @@ namespace sogen
                     {
                         state->desc.enabled = enabled;
                         this->redraw_related(window);
+                    }
+                });
+            }
+
+            void set_window_nonclient_rendering(const hwnd window, const bool enabled) override
+            {
+                this->queue_or_run([this, window, enabled] {
+                    auto* state = this->resolve_window(window);
+                    if (!state)
+                    {
+                        return;
+                    }
+
+                    state->desc.nonclient_rendering = enabled;
+                    if (state->window && !state->popup && (state->desc.style & WS_CAPTION) == WS_CAPTION)
+                    {
+                        place_host_window(state->window, state->placed_position, [&] { SDL_SetWindowBordered(state->window, enabled); });
                     }
                 });
             }
@@ -2304,7 +2349,16 @@ namespace sogen
             bool consume_own_placement(const hwnd window, const int x, const int y)
             {
                 auto* state = this->resolve_window(window);
-                return state && std::exchange(state->placed_position, std::nullopt) == std::pair{x, y};
+                if (!state || !state->placed_position)
+                {
+                    return false;
+                }
+                if (*state->placed_position == std::pair{x, y})
+                {
+                    state->placed_position.reset();
+                    return true;
+                }
+                return host_window_position(state->window) == *state->placed_position;
             }
 
             // The user moved the host window, so the frame origin this backend converts screen coordinates against has

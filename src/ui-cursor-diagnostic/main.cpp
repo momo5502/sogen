@@ -159,6 +159,34 @@ namespace
         return 0;
     }
 
+    void check_queued_drag(sogen::ui_backend& ui, SDL_Window* window)
+    {
+        ui.set_window_rect(window_id, {.left = 100, .top = 100, .right = 164, .bottom = 148});
+        ui.pump_events();
+        int left = 100;
+        ui.set_event_sink([&](const sogen::ui_event& event) {
+            if (event.message == WM_MOUSEMOVE && (event.wParam & MK_LBUTTON) != 0)
+            {
+                require(event.cursor_target.has_value(), "Drag motion lost its screen coordinates");
+                left = event.cursor_target->first - 10;
+                ui.set_window_rect(window_id, {.left = left, .top = 100, .right = left + 64, .bottom = 148});
+            }
+        });
+        const auto clear_sink = sogen::utils::finally([&] { ui.set_event_sink({}); });
+        for (const float x : {11.0f, 12.0f, 13.0f})
+        {
+            SDL_Event motion{};
+            motion.type = SDL_EVENT_MOUSE_MOTION;
+            motion.motion.windowID = SDL_GetWindowID(window);
+            motion.motion.state = SDL_BUTTON_LMASK;
+            motion.motion.x = x;
+            motion.motion.y = 10.0f;
+            require(SDL_PushEvent(&motion), "Could not queue drag motion");
+        }
+        ui.pump_events();
+        require(left == 103, "Queued mouse motion accumulated earlier window movements");
+    }
+
     int check_window_renderers(sogen::ui_backend& ui)
     {
         // The check counts renderers, not what draws them: the software renderer works wherever video does.
@@ -176,6 +204,8 @@ namespace
         require(SDL_GetRenderer(window) == nullptr, "A hidden window that was never drawn into has a renderer");
         ui.set_window_visible(window_id, true, false);
         require(SDL_GetRenderer(window) != nullptr, "A window got no renderer when it was shown");
+        ui.set_window_nonclient_rendering(window_id, true);
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) != 0, "A captionless popup acquired a host title bar");
         ui.destroy_window(window_id);
 
         ui.create_window(hidden);
@@ -189,6 +219,18 @@ namespace
         shown.visible = true;
         ui.create_window(shown);
         require(SDL_GetRenderer(host_window()) != nullptr, "A window created shown has no renderer");
+        ui.destroy_window(window_id);
+
+        shown.style = WS_CAPTION | WS_THICKFRAME | WS_VISIBLE;
+        ui.create_window(shown);
+        window = host_window();
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) == 0, "A standard window lost its host title bar");
+        ui.set_window_nonclient_rendering(window_id, false);
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) != 0, "A guest-drawn frame retained a host title bar");
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_RESIZABLE) != 0, "A guest-drawn frame lost its sizing border");
+        check_queued_drag(ui, window);
+        ui.set_window_nonclient_rendering(window_id, true);
+        require((SDL_GetWindowFlags(window) & SDL_WINDOW_BORDERLESS) == 0, "The host title bar was not restored");
         ui.destroy_window(window_id);
 
         std::cout << "Window renderer checks passed\n";

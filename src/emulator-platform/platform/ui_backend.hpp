@@ -35,6 +35,7 @@ namespace sogen
         bool visible{};
         bool enabled{true};
         bool top_level{};
+        bool nonclient_rendering{true};
     };
 
     enum class ui_surface_format
@@ -150,6 +151,10 @@ namespace sogen
         }
 
         virtual void set_window_enabled(const hwnd /*window*/, const bool /*enabled*/)
+        {
+        }
+
+        virtual void set_window_nonclient_rendering(const hwnd /*window*/, const bool /*enabled*/)
         {
         }
 

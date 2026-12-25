@@ -792,7 +792,19 @@ namespace sogen
 
         std::map<user_timer_key, user_timer> user_timers{};
         uint64_t next_user_timer_id{1};
-        std::vector<msg> message_queue;
+        enum class hit_test_state : uint8_t
+        {
+            none,
+            pending,
+            active,
+        };
+
+        struct queued_message : msg
+        {
+            hit_test_state hit_test{};
+        };
+
+        std::vector<queued_message> message_queue;
         std::vector<sent_window_message> pending_sent_messages;
         std::vector<sent_window_message> active_sent_messages;
         DWORD current_message_time{};
@@ -910,6 +922,8 @@ namespace sogen
         uint32_t get_message_queue_status(windows_emulator& win_emu);
         std::optional<msg> peek_pending_message(windows_emulator& win_emu, hwnd hwnd_filter = 0, UINT filter_min = 0, UINT filter_max = 0,
                                                 message_retrieval_mode mode = message_retrieval_mode::peek);
+        queued_message* pending_hit_test();
+        std::optional<POINT> take_caption_release(const process_context& process, hwnd window);
         void post_message(windows_emulator& win_emu, msg msg, bool try_coalesce = false);
         void post_raw_input(windows_emulator& win_emu, hwnd window, uint32_t token, const raw_input_payload& payload);
         const raw_input_payload* find_raw_input(emulator_pointer token) const;
@@ -1207,6 +1221,7 @@ namespace sogen
         bool can_coalesce_message(const msg& msg) const;
         std::optional<msg> select_pending_message(windows_emulator& win_emu, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
                                                   bool remove);
+        void untrack_queued_message(const msg& message);
         std::optional<msg> peek_queued_message(const process_context& process, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
                                                bool remove);
 
