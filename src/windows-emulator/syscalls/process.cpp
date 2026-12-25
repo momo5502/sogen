@@ -4,6 +4,7 @@
 #include "../syscall_utils.hpp"
 #include "../devices/named_pipe.hpp"
 #include "../module/module_mapping.hpp"
+#include "../token.hpp"
 
 #include <utils/finally.hpp>
 
@@ -835,7 +836,7 @@ namespace sogen
 
             case ProcessSessionInformation:
                 return query_exact_size<ULONG>(c, process_information, process_information_length, return_length,
-                                               [&](ULONG& session_id) { session_id = c.proc.peb64.read().SessionId; });
+                                               [](ULONG& session_id) { session_id = token_session_id; });
 
             case ProcessProtectionInformation: {
                 if (return_length)
