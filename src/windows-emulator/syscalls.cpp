@@ -1685,6 +1685,7 @@ namespace sogen
 
             if (c.proc.is_current_process_handle(process_handle))
             {
+                job->contains_current_process = true;
                 return STATUS_SUCCESS;
             }
 
@@ -1700,6 +1701,30 @@ namespace sogen
                 job->processes.push_back({.process = process->process.value, .process_id = process->id});
                 job->active_process_zero_reported = false;
                 c.proc.post_job_notification(*job, job_object_msg_new_process, process->id);
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtTerminateJobObject(const syscall_context& c, const handle job_handle, const NTSTATUS exit_status)
+        {
+            const auto* job = c.proc.jobs.get(job_handle);
+            if (!job)
+            {
+                return STATUS_INVALID_HANDLE;
+            }
+
+            if (auto* manager = c.win_emu.processes())
+            {
+                for (const auto& member : job->processes)
+                {
+                    (void)manager->terminate_process(managed_process{.value = member.process}, static_cast<uint32_t>(exit_status));
+                }
+            }
+
+            if (job->contains_current_process)
+            {
+                return handle_NtTerminateProcess(c, CURRENT_PROCESS, exit_status);
             }
 
             return STATUS_SUCCESS;
@@ -2142,6 +2167,7 @@ namespace sogen
         add_handler(NtCreateJobObject);
         add_handler(NtSetInformationJobObject);
         add_handler(NtAssignProcessToJobObject);
+        add_handler(NtTerminateJobObject);
         add_handler(NtSetSystemInformation);
         add_handler(NtQueryInformationFile);
         add_handler(NtCreateThreadEx);

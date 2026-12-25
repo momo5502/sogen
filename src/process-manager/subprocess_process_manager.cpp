@@ -1453,7 +1453,11 @@ namespace sogen
             {
                 return process_error::none;
             }
-            entry->termination_code = exit_code;
+            // The first termination decides the exit code, also while the process is still shutting down.
+            if (!entry->termination_code)
+            {
+                entry->termination_code = exit_code;
+            }
         }
         entry->kill();
         return process_error::none;
