@@ -1107,6 +1107,12 @@ namespace sogen
         NTSTATUS handle_NtDxgkGetProperties(const syscall_context& c, emulator_object<EMU_D3DKMT_GET_PROPERTIES> get_properties);
         NTSTATUS handle_NtDxgkSetProperties(const syscall_context& c, emulator_object<EMU_D3DKMT_GET_PROPERTIES> set_properties);
         NTSTATUS handle_NtGdiDdDDICloseAdapter();
+
+        NTSTATUS handle_NtGdiDdDDISetProcessDeviceRemovalSupport(const syscall_context&, const emulator_object<uint8_t> support)
+        {
+            return support.try_read() ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        }
+
         NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query_adapter);
         NTSTATUS handle_NtGdiDdDDICreateDevice(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATEDEVICE> device_desc);
         NTSTATUS handle_NtGdiDdDDISetQueuedLimit(const syscall_context& c, emulator_object<EMU_D3DKMT_SETQUEUEDLIMIT> request);
@@ -2492,6 +2498,7 @@ namespace sogen
         add_handler(NtDxgkGetProperties);
         add_handler(NtDxgkSetProperties);
         add_handler(NtGdiDdDDICloseAdapter);
+        add_handler(NtGdiDdDDISetProcessDeviceRemovalSupport);
         add_handler(NtGdiDdDDIQueryAdapterInfo);
         add_handler(NtGdiDdDDICreateDevice);
         add_handler(NtGdiDdDDISetQueuedLimit);
