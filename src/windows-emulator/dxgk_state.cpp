@@ -358,12 +358,19 @@ namespace sogen
         }
 
         const auto* surface = proc.composition_surfaces.get(composition_surface);
-        const bool matching_surface = surface && allocation && surface->binding.window == request.window_handle;
+        const bool matching_surface = surface && allocation && surface->binding.id == request.composition_binding_id &&
+                                      surface->binding.window == request.window_handle;
 
         pending_present present{.request = request};
         if (matching_surface)
         {
             present.present_limit_semaphore = proc.retain_object(surface->binding.present_limit_semaphore).value_or(object_reference{});
+            // CFlipToken::SignalGpuFenceAndPresentLimitSemaphore retires the preceding fence value only above 1.
+            if (surface->binding.flip_fence != 0 && request.flip_fence_value > 1)
+            {
+                present.flip_fence = {.handle = surface->binding.flip_fence, .value = request.flip_fence_value - 1};
+                this->monitored_fences.retain(present.flip_fence.handle);
+            }
         }
 
         if (!source || context == this->contexts.end() || context->second.queue.empty())
@@ -448,6 +455,24 @@ namespace sogen
         }
 
         this->signal_fences(win_emu, points, true, false);
+        return STATUS_SUCCESS;
+    }
+
+    NTSTATUS dxgk_state::wait_from_gpu(const uint32_t context_handle, std::vector<fence_point> points)
+    {
+        const auto context = this->contexts.find(context_handle);
+        if (context == this->contexts.end() || context->second.close_notification)
+        {
+            return STATUS_INVALID_HANDLE;
+        }
+        if (!this->valid_fence_points(points))
+        {
+            return STATUS_INVALID_PARAMETER;
+        }
+
+        auto& queue = context->second.queue;
+        queue.push_back({.value = fence_wait{.device = context->second.device, .fences = std::move(points)}});
+        this->retain_fences(std::get<fence_wait>(queue.back().value).fences);
         return STATUS_SUCCESS;
     }
 
@@ -643,7 +668,7 @@ namespace sogen
 
     bool dxgk_state::retain_monitored_fence(const uint32_t handle)
     {
-        if (!this->monitored_fences.find_open(handle))
+        if (!this->monitored_fences.find_open(handle) && !this->monitored_fences.find_queued(handle))
         {
             return false;
         }
@@ -915,12 +940,14 @@ namespace sogen
     {
         buffer.write(this->request);
         buffer.write(this->present_limit_semaphore);
+        buffer.write(this->flip_fence);
     }
 
     void dxgk_state::pending_present::deserialize(utils::buffer_deserializer& buffer)
     {
         buffer.read(this->request);
         buffer.read(this->present_limit_semaphore);
+        buffer.read(this->flip_fence);
     }
 
     void dxgk_state::queued_operation::serialize(utils::buffer_serializer& buffer) const
@@ -941,6 +968,9 @@ namespace sogen
             break;
         case 2:
             buffer.read(this->value.emplace<uint64_t>());
+            break;
+        case 3:
+            buffer.read(this->value.emplace<fence_wait>());
             break;
         default:
             throw std::runtime_error("Invalid queued DXGK operation");
@@ -1025,7 +1055,7 @@ namespace sogen
         this->release_fences(win_emu.memory, wait.fences);
     }
 
-    void dxgk_state::signal_fences(windows_emulator& win_emu, const std::vector<fence_point>& points, const bool allow_rewind,
+    void dxgk_state::signal_fences(windows_emulator& win_emu, const std::span<const fence_point> points, const bool allow_rewind,
                                    const bool retained)
     {
         for (const auto& point : points)
@@ -1074,6 +1104,17 @@ namespace sogen
             this->release_signal(win_emu, signal->second);
             this->gpu_signals.erase(signal);
         }
+    }
+
+    void dxgk_state::complete_present(windows_emulator& win_emu, object_reference semaphore, const fence_point fence)
+    {
+        if (fence.handle != 0)
+        {
+            auto& dxgk = win_emu.process.dxgk;
+            dxgk.signal_fences(win_emu, std::span(&fence, 1), false, true);
+            dxgk.release_monitored_fence(win_emu.memory, fence.handle);
+        }
+        release_present_semaphore(win_emu, semaphore);
     }
 
     void dxgk_state::retire_present(windows_emulator& win_emu, pending_present& present)
@@ -1164,7 +1205,7 @@ namespace sogen
     NTSTATUS dxgk_state::execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
                                          const std::optional<RECT>& source)
     {
-        const auto cleanup = utils::finally([&] { release_present_semaphore(win_emu, present.present_limit_semaphore); });
+        const auto cleanup = utils::finally([&] { complete_present(win_emu, present.present_limit_semaphore, present.flip_fence); });
         if (!source)
         {
             return STATUS_SUCCESS;
@@ -1233,12 +1274,12 @@ namespace sogen
         composite_descendants(win_emu, *win, origin, surface);
 
         std::function<void()> completion;
-        if (present.present_limit_semaphore)
+        if (present.present_limit_semaphore || present.flip_fence.handle != 0)
         {
-            completion = win_emu.defer_guest_completion([&win_emu, reference = present.present_limit_semaphore](process_context&) mutable {
-                release_present_semaphore(win_emu, reference);
-            });
+            completion = win_emu.defer_guest_completion([&win_emu, semaphore = present.present_limit_semaphore, fence = present.flip_fence](
+                                                            process_context&) { complete_present(win_emu, semaphore, fence); });
             present.present_limit_semaphore = {};
+            present.flip_fence = {};
         }
 
         win_emu.ui().present_surface(root->handle, ui_present_request{
@@ -1296,6 +1337,14 @@ namespace sogen
             {
                 this->retire_present(win_emu, *present);
             }
+            else if (const auto* wait = std::get_if<fence_wait>(&operation))
+            {
+                if (!this->wait_satisfied(win_emu.memory, *wait, true))
+                {
+                    break;
+                }
+                this->release_fences(win_emu.memory, wait->fences);
+            }
             else
             {
                 this->reach_signal(win_emu, std::get<uint64_t>(operation));
@@ -1325,7 +1374,11 @@ namespace sogen
             else if (auto* present = std::get_if<pending_present>(&operation.value))
             {
                 this->release_allocation(win_emu.memory, present->request.source_handle);
-                release_present_semaphore(win_emu, present->present_limit_semaphore);
+                complete_present(win_emu, present->present_limit_semaphore, present->flip_fence);
+            }
+            else if (const auto* wait = std::get_if<fence_wait>(&operation.value))
+            {
+                this->release_fences(win_emu.memory, wait->fences);
             }
             else if (auto signal = this->gpu_signals.extract(std::get<uint64_t>(operation.value)); !signal.empty())
             {

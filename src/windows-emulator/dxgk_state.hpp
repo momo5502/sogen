@@ -71,7 +71,6 @@ namespace sogen
         static constexpr uint32_t discrete_adapter_handle = 0x40000000;
         static constexpr uint32_t shared_primary_handle = 0x7000;
         static constexpr uint32_t legacy_sync_object_handle = 0x40000380;
-        static constexpr uint64_t composition_surface_binding_id = 0;
         static constexpr LUID warp_adapter_luid = {.LowPart = 0x1000, .HighPart = 0};
         static constexpr LUID discrete_adapter_luid = {.LowPart = 0x1001, .HighPart = 0};
         static constexpr std::array adapters{
@@ -210,6 +209,8 @@ namespace sogen
             int32_t source_top{};
             int32_t source_right{};
             int32_t source_bottom{};
+            uint64_t composition_binding_id{};
+            uint64_t flip_fence_value{};
 
             void serialize(utils::buffer_serializer& buffer) const
             {
@@ -222,6 +223,8 @@ namespace sogen
                 buffer.write(this->source_top);
                 buffer.write(this->source_right);
                 buffer.write(this->source_bottom);
+                buffer.write(this->composition_binding_id);
+                buffer.write(this->flip_fence_value);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
@@ -235,6 +238,8 @@ namespace sogen
                 buffer.read(this->source_top);
                 buffer.read(this->source_right);
                 buffer.read(this->source_bottom);
+                buffer.read(this->composition_binding_id);
+                buffer.read(this->flip_fence_value);
             }
         };
 
@@ -288,6 +293,7 @@ namespace sogen
         NTSTATUS signal_from_gpu(windows_emulator& win_emu, std::span<const uint32_t> context_handles, std::vector<fence_point> points,
                                  handle notification, bool at_submission, bool allow_rewind);
         NTSTATUS signal_from_cpu(windows_emulator& win_emu, const std::vector<fence_point>& points, bool allow_rewind);
+        NTSTATUS wait_from_gpu(uint32_t context_handle, std::vector<fence_point> points);
         NTSTATUS wait_from_cpu(windows_emulator& win_emu, uint32_t device, std::vector<fence_point> points, bool wait_any,
                                handle notification, handle& internal_event);
 
@@ -382,14 +388,39 @@ namespace sogen
         {
             present_request request;
             object_reference present_limit_semaphore{};
+            fence_point flip_fence{};
 
             void serialize(utils::buffer_serializer& buffer) const;
             void deserialize(utils::buffer_deserializer& buffer);
         };
 
+        struct fence_wait
+        {
+            uint32_t device{};
+            object_reference notification{};
+            std::vector<fence_point> fences{};
+            bool wait_any{};
+
+            void serialize(utils::buffer_serializer& buffer) const
+            {
+                buffer.write(this->device);
+                buffer.write(this->notification);
+                buffer.write_vector(this->fences);
+                buffer.write(this->wait_any);
+            }
+
+            void deserialize(utils::buffer_deserializer& buffer)
+            {
+                buffer.read(this->device);
+                buffer.read(this->notification);
+                buffer.read_vector(this->fences);
+                buffer.read(this->wait_any);
+            }
+        };
+
         struct queued_operation
         {
-            std::variant<warp_submission, pending_present, uint64_t> value{warp_submission{}};
+            std::variant<warp_submission, pending_present, uint64_t, fence_wait> value{warp_submission{}};
 
             void serialize(utils::buffer_serializer& buffer) const;
             void deserialize(utils::buffer_deserializer& buffer);
@@ -450,30 +481,6 @@ namespace sogen
             }
         };
 
-        struct fence_wait
-        {
-            uint32_t device{};
-            object_reference notification{};
-            std::vector<fence_point> fences{};
-            bool wait_any{};
-
-            void serialize(utils::buffer_serializer& buffer) const
-            {
-                buffer.write(this->device);
-                buffer.write(this->notification);
-                buffer.write_vector(this->fences);
-                buffer.write(this->wait_any);
-            }
-
-            void deserialize(utils::buffer_deserializer& buffer)
-            {
-                buffer.read(this->device);
-                buffer.read(this->notification);
-                buffer.read_vector(this->fences);
-                buffer.read(this->wait_any);
-            }
-        };
-
         struct device_state
         {
             std::vector<uint32_t> paging_fences{};
@@ -515,12 +522,13 @@ namespace sogen
         bool wait_satisfied(const memory_manager& memory, const fence_wait& wait, bool retained) const;
         void complete_fence_waits(windows_emulator& win_emu, uint32_t closed_fence = 0);
         void complete_fence_wait(windows_emulator& win_emu, fence_wait& wait);
-        void signal_fences(windows_emulator& win_emu, const std::vector<fence_point>& points, bool allow_rewind, bool retained);
+        void signal_fences(windows_emulator& win_emu, std::span<const fence_point> points, bool allow_rewind, bool retained);
 
         void release_signal(windows_emulator& win_emu, gpu_signal& signal);
         void finish_signal(windows_emulator& win_emu, gpu_signal& signal);
         void reach_signal(windows_emulator& win_emu, uint64_t signal_id);
 
+        static void complete_present(windows_emulator& win_emu, object_reference semaphore, fence_point fence);
         void retire_present(windows_emulator& win_emu, pending_present& present);
         static NTSTATUS execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
                                         const std::optional<RECT>& source);

@@ -3595,14 +3595,19 @@ namespace sogen
 
             using dxgk_fence_point = dxgk_state::fence_point;
 
-            std::optional<std::vector<dxgk_fence_point>> read_dxgk_fence_points(const syscall_context& c, const uint32_t count,
-                                                                                const uint64_t handles_address,
-                                                                                const uint64_t values_address)
+            template <typename T>
+            bool valid_dxgk_array(const uint64_t address, const uint32_t count)
             {
                 constexpr auto max_address = std::numeric_limits<uint64_t>::max();
-                if (count == 0 || handles_address == 0 || values_address == 0 ||
-                    handles_address > max_address - uint64_t{count} * sizeof(uint32_t) ||
-                    values_address > max_address - uint64_t{count} * sizeof(uint64_t))
+                return count != 0 && address != 0 && address <= max_address - uint64_t{count} * sizeof(T);
+            }
+
+            std::optional<std::vector<dxgk_fence_point>> read_dxgk_fence_points(const syscall_context& c, const uint32_t count,
+                                                                                const uint64_t handles_address,
+                                                                                const uint64_t values_address,
+                                                                                const std::optional<uint32_t> first_handle = {})
+            {
+                if (!valid_dxgk_array<uint32_t>(handles_address, count) || !valid_dxgk_array<uint64_t>(values_address, count))
                 {
                     return std::nullopt;
                 }
@@ -3612,7 +3617,7 @@ namespace sogen
                 std::vector<dxgk_fence_point> points;
                 for (uint32_t i = 0; i < count; ++i)
                 {
-                    const auto handle = handles.try_read(i);
+                    const auto handle = i == 0 && first_handle ? first_handle : handles.try_read(i);
                     const auto value = values.try_read(i);
                     if (!handle || !value)
                     {
@@ -8412,33 +8417,12 @@ namespace sogen
             }
 
             const auto read_flip_present_info = [&](const emulator_object<EMU_D3DKMT_PRESENT> desc, const uint32_t flags) {
-                struct flip_token_prefix
-                {
-                    uint32_t model;
-                    uint32_t token_size;
-                    uint64_t binding_id;
-                    uint64_t fence_value;
-                    uint64_t logical_surface;
-                    std::array<std::byte, 0x10> context;
-                    uint64_t present_limit_semaphore_id;
-                    uint32_t flip_interval;
-                };
-
-                struct present_with_flip_token
-                {
-                    EMU_D3DKMT_PRESENT prefix;
-                    std::array<uint32_t, 64> broadcast_contexts;
-                    uint64_t present_limit_semaphore;
-                    flip_token_prefix token;
-                };
-
-                static_assert(offsetof(flip_token_prefix, present_limit_semaphore_id) == 0x30);
-                static_assert(offsetof(present_with_flip_token, token) == 0x168);
-
                 struct flip_present_info
                 {
                     handle composition_surface{};
                     std::optional<bool> vsync{};
+                    uint64_t binding_id{};
+                    uint64_t fence_value{};
                 };
 
                 if ((flags & d3dkmt_present_redirected_flip) == 0)
@@ -8447,19 +8431,18 @@ namespace sogen
                 }
 
                 constexpr uint32_t flip_model = 2;
-                constexpr size_t token_offset = offsetof(present_with_flip_token, token);
-                const auto token = desc.field<flip_token_prefix>(token_offset).try_read();
-                if (!token || token->model != flip_model)
+                constexpr size_t token_offset = offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, PresentHistoryToken);
+                const auto token = desc.field<EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX>(token_offset).try_read();
+                if (!token || token->Model != flip_model)
                 {
                     return flip_present_info{};
                 }
 
                 return flip_present_info{
-                    .composition_surface =
-                        token->binding_id == dxgk_state::composition_surface_binding_id && token->present_limit_semaphore_id != 0
-                            ? make_handle(token->logical_surface)
-                            : handle{},
-                    .vsync = token->flip_interval != 0,
+                    .composition_surface = make_handle(token->Flip.hLogicalSurface),
+                    .vsync = token->Flip.FlipInterval != 0,
+                    .binding_id = token->CompositionBindingId,
+                    .fence_value = token->Flip.FenceValue,
                 };
             };
 
@@ -8473,7 +8456,9 @@ namespace sogen
                                                       .source_left = present->SrcRect.left,
                                                       .source_top = present->SrcRect.top,
                                                       .source_right = present->SrcRect.right,
-                                                      .source_bottom = present->SrcRect.bottom};
+                                                      .source_bottom = present->SrcRect.bottom,
+                                                      .composition_binding_id = flip.binding_id,
+                                                      .flip_fence_value = flip.fence_value};
             const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request, flip.composition_surface);
             if (status != STATUS_SUCCESS)
             {
@@ -9437,9 +9422,44 @@ namespace sogen
             return STATUS_SUCCESS;
         }
 
-        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu()
+        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu(
+            const syscall_context& c, const emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU> wait_desc)
         {
-            return STATUS_SUCCESS;
+            if (!wait_desc)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            const auto wait = wait_desc.try_read();
+            if (!wait || !valid_dxgk_array<uint32_t>(wait->ObjectHandleArray, wait->ObjectCount))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const emulator_object<uint32_t> handles{c.emu, wait->ObjectHandleArray};
+            const auto first = handles.try_read();
+            if (!first)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            if (*first == dxgk_state::legacy_sync_object_handle)
+            {
+                for (uint32_t i = 1; i < wait->ObjectCount; ++i)
+                {
+                    if (handles.try_read(i) != dxgk_state::legacy_sync_object_handle)
+                    {
+                        return STATUS_INVALID_PARAMETER;
+                    }
+                }
+                return c.proc.dxgk.has_context(wait->hContext) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+            }
+
+            auto points =
+                read_dxgk_fence_points(c, wait->ObjectCount, wait->ObjectHandleArray, wait->Value.MonitoredFenceValueArray, first);
+            if (!points)
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+            return c.proc.dxgk.wait_from_gpu(wait->hContext, std::move(*points));
         }
 
         NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(
