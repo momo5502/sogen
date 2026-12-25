@@ -146,6 +146,12 @@ namespace sogen
             return c.proc.composition_surfaces.get(surface_handle) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
         }
 
+        NTSTATUS handle_NtDCompositionGetFrameStatistics(const syscall_context&, emulator_pointer, emulator_pointer)
+        {
+            // Direct presentation does not register a process or session DWM connection for the guest.
+            return STATUS_ACCESS_DENIED;
+        }
+
         NTSTATUS handle_NtQueryCompositionSurfaceStatistics(const syscall_context& c, const handle surface_handle,
                                                             const emulator_pointer statistics)
         {

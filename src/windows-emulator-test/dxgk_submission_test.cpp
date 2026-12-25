@@ -21,6 +21,7 @@ namespace sogen::syscalls
     NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
     NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
                                              uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
+    NTSTATUS handle_NtDCompositionGetFrameStatistics(const syscall_context& c, emulator_pointer statistics, emulator_pointer details);
     NTSTATUS handle_NtUnBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags);
     NTSTATUS handle_NtGdiDdDDIShareObjects(const syscall_context& c, uint32_t count, emulator_pointer objects,
                                            emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> attributes, ACCESS_MASK access,
@@ -388,6 +389,22 @@ namespace sogen::test
         EXPECT_TRUE(win_emu.process.events.get(start)->is_signaled());
         win_emu.signal_event(*win_emu.process.events.get(finish));
         dxgk.advance(win_emu);
+    }
+
+    TEST(DxgkSubmissionTest, FrameStatisticsRequireACompositorConnectionAndLeaveOutputsUntouched)
+    {
+        auto win_emu = make_emulator();
+        const syscall_context c{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = win_emu.process};
+        const auto statistics = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, statistics);
+        const auto details = statistics + 40;
+        std::array<uint8_t, 60> outputs{};
+        outputs.fill(0xA5);
+        win_emu.memory.write_memory(statistics, outputs);
+        EXPECT_EQ(STATUS_ACCESS_DENIED, syscalls::handle_NtDCompositionGetFrameStatistics(c, statistics, details));
+        EXPECT_EQ(outputs, win_emu.memory.read_memory<decltype(outputs)>(statistics));
+        EXPECT_EQ(STATUS_ACCESS_DENIED, syscalls::handle_NtDCompositionGetFrameStatistics(c, statistics, 0));
+        EXPECT_EQ(outputs, win_emu.memory.read_memory<decltype(outputs)>(statistics));
     }
 
     TEST(DxgkSubmissionTest, RedirectedFlipCopiesPixelsAfterWarpCompletion)

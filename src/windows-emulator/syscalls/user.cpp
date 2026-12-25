@@ -7307,6 +7307,7 @@ namespace sogen
         }
 
         constexpr uint32_t k_display_bits_per_pixel = 32;
+        constexpr uint32_t k_display_frequency = 60;
 
         NTSTATUS handle_NtUserEnumDisplaySettings(const syscall_context& c,
                                                   const emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> device_name,
@@ -7336,7 +7337,7 @@ namespace sogen
                     dm.dmPelsWidth = width;
                     dm.dmPelsHeight = height;
                     dm.dmBitsPerPel = k_display_bits_per_pixel;
-                    dm.dmDisplayFrequency = display_frequency;
+                    dm.dmDisplayFrequency = k_display_frequency;
                 });
             };
 
@@ -7402,7 +7403,7 @@ namespace sogen
                 // A frequency of 0 or 1 asks for the display's default.
                 if (((mode.dmFields & dm_bitsperpel) != 0 && mode.dmBitsPerPel != k_display_bits_per_pixel) ||
                     ((mode.dmFields & dm_displayfrequency) != 0 && mode.dmDisplayFrequency > 1 &&
-                     mode.dmDisplayFrequency != display_frequency))
+                     mode.dmDisplayFrequency != k_display_frequency))
                 {
                     return disp_change_badmode;
                 }
