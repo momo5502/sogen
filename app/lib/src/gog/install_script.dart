@@ -12,8 +12,8 @@ import 'gog_http.dart';
 sealed class ScriptAction {
   const ScriptAction();
 
-  /// Null for steps that are skipped: `savePath` only tells GOG Galaxy where saves are kept for its cloud saves, and
-  /// registry values are not written yet (#1805); the games seen so far run without them.
+  /// Null for steps that change no files: `savePath` only tells GOG Galaxy where saves are kept for its cloud saves,
+  /// and `setRegistry` values are written when the game first starts.
   static ScriptAction? fromJson(Map<String, Object?> install) {
     final action = install['action'];
     final arguments = install['arguments'];
@@ -188,7 +188,11 @@ String setIniValue(String text, String section, String key, String value) {
 class InstallScript {
   const InstallScript(this.actions);
 
-  factory InstallScript.parse(List<int> script, String language) {
+  factory InstallScript.parse(List<int> script, String language) =>
+      InstallScript([for (final step in steps(script, language)) ?ScriptAction.fromJson(step)]);
+
+  /// The steps of [script] that apply to [language], with their `action` and `arguments`.
+  static List<Map<String, Object?>> steps(List<int> script, String language) {
     final Object? json;
     try {
       json = jsonDecode(utf8.decode(script));
@@ -201,14 +205,14 @@ class InstallScript {
       throw _unsupported;
     }
 
-    return InstallScript([
+    return [
       for (final action in actions)
         if (action is Map<String, Object?> && _appliesTo(action, language))
           if (action['install'] case final Map<String, Object?> install)
-            ?ScriptAction.fromJson(install)
+            install
           else if (action.containsKey('install'))
             throw _unsupported,
-    ]);
+    ];
   }
 
   static bool _appliesTo(Map<String, Object?> action, String language) {

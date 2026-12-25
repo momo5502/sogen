@@ -794,6 +794,71 @@ namespace sogen
     static_assert(offsetof(EMU_D3DKMT_PRESENT, Flags) == 0x58);
     static_assert(offsetof(EMU_D3DKMT_PRESENT, BroadcastContextCount) == 0x5C);
 
+    struct EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX
+    {
+        UINT64 FenceValue;
+        UINT64 hLogicalSurface;
+        UINT64 dxgContext;
+        UINT32 VidPnSourceId;
+        UINT32 SwapChainIndex;
+        UINT64 PresentLimitSemaphoreId;
+        UINT32 FlipInterval;
+        UINT32 Flags;
+        int64_t hCompSurf;
+        LUID compSurfLuid;
+        UINT64 confirmationCookie;
+        UINT64 CompositionSyncKey;
+        RECT ScrollRect;
+        LONG ScrollOffsetX;
+        LONG ScrollOffsetY;
+        UINT32 PresentCount;
+        float RevealColor[4];
+        UINT32 Rotation;
+        UINT64 hSyncObject;
+        UINT64 hLayoutSyncObject;
+    };
+
+    struct EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX
+    {
+        UINT32 Model;
+        UINT32 TokenSize;
+        UINT64 CompositionBindingId;
+        EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX Flip;
+    };
+
+    struct EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN
+    {
+        EMU_D3DKMT_PRESENT Present;
+        UINT32 BroadcastContext[64];
+        UINT64 PresentLimitSemaphore;
+        EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX PresentHistoryToken;
+    };
+
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, PresentLimitSemaphoreId) == 0x20);
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hCompSurf) == 0x30);
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, Rotation) == 0x7C);
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hSyncObject) == 0x80);
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hLayoutSyncObject) == 0x88);
+    static_assert(offsetof(EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX, Flip) == 0x10);
+    static_assert(offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, PresentHistoryToken) == 0x168);
+
+    struct EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU
+    {
+        UINT32 hContext;
+        UINT32 ObjectCount;
+        UINT64 ObjectHandleArray;
+
+        union
+        {
+            UINT64 MonitoredFenceValueArray;
+            UINT64 FenceValue;
+            UINT64 Reserved[8];
+        } Value;
+    };
+
+    static_assert(sizeof(EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU) == 0x50);
+    static_assert(offsetof(EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU, Value) == 0x10);
+
     struct EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU
     {
         UINT32 hDevice;

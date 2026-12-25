@@ -448,6 +448,47 @@ namespace sogen
         return resolved->provider->create_directory(resolved->relative);
     }
 
+    NTSTATUS file_system::create_directories(const windows_path& path)
+    {
+        std::vector<windows_path> missing;
+        auto current = path;
+        while (true)
+        {
+            if (const auto existing = this->stat(current))
+            {
+                if (!is_directory(*existing))
+                {
+                    return STATUS_OBJECT_PATH_NOT_FOUND;
+                }
+                break;
+            }
+            if (current.depth() == 0)
+            {
+                return STATUS_OBJECT_PATH_NOT_FOUND;
+            }
+            missing.push_back(current);
+            current = current.parent();
+        }
+
+        for (const auto& directory : std::views::reverse(missing))
+        {
+            const auto status = this->create_directory(directory);
+            if (status == STATUS_OBJECT_NAME_COLLISION)
+            {
+                const auto existing = this->stat(directory);
+                if (existing && is_directory(*existing))
+                {
+                    continue;
+                }
+            }
+            if (status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+        }
+        return STATUS_SUCCESS;
+    }
+
     NTSTATUS file_system::rename(const windows_path& from, const windows_path& to)
     {
         const auto source = this->resolve(from);

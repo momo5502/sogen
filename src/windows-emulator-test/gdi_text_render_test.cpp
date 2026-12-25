@@ -306,6 +306,36 @@ namespace sogen::test
             EXPECT_EQ(k_white, this->pixel(second.right, (second.top + second.bottom) / 2));
         }
 
+        TEST_P(GdiTextRenderTest, BatchedOpaqueClipMovesWithTheGlyphs)
+        {
+            const auto reference = this->fixture_reference();
+            const auto box = this->box_of(reference, 2, 2, 2 + this->ascent_of(reference));
+            batched_text_out record{};
+            record.size = static_cast<int16_t>(offsetof(batched_text_out, payload) + 4);
+            record.font = this->select_fixture_font();
+            record.background = 0x000080FF;
+            record.x = 22;
+            record.y = 22;
+            record.viewport_org = {-20, -20};
+            record.rect = {20, 20, 40, 40};
+            record.options = 0x2 | 0x4;
+            record.count = 1;
+            record.payload[0] = u'\u4E2D';
+            auto& thread = *this->emu->vcpu(0).active_thread;
+            if (GetParam())
+            {
+                thread.teb32->access([&](TEB32& teb) { this->fill_batch(teb, record, record.size); });
+            }
+            else
+            {
+                thread.teb64->access([&](TEB64& teb) { this->fill_batch(teb, record, record.size); });
+            }
+            ASSERT_TRUE(syscalls::handle_NtGdiFlush(this->context()));
+            EXPECT_EQ(record.background, this->pixel(0, 0));
+            EXPECT_EQ(k_black, this->pixel(box.left, box.top));
+            EXPECT_EQ(k_white, this->pixel(20, 20));
+        }
+
         TEST_P(GdiTextRenderTest, FillsOpaqueBackgroundAcrossTheRunBox)
         {
             constexpr COLORREF orange = 0x000080FF;
