@@ -94,9 +94,10 @@ if(SOGEN_ENABLE_SDL3 AND NOT EMSCRIPTEN AND NOT ANDROID)
     foreach(subsystem CAMERA DIALOG HAPTIC HIDAPI JOYSTICK POWER SENSOR TRAY)
       set(SDL_${subsystem} OFF CACHE BOOL "" FORCE)
     endforeach()
-    # The vendored SDL still adds the Cocoa notification source with SDL_NOTIFICATION=OFF,
-    # but omits the framework that source uses.
-    if(NOT APPLE)
+    if(APPLE)
+      # SDL's Cocoa mouse code uses GameController even when joystick support is disabled.
+      set(SDL_FRAMEWORK_GAMECONTROLLER ON)
+    else()
       set(SDL_NOTIFICATION OFF CACHE BOOL "" FORCE)
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT SDL_UNIX_CONSOLE_BUILD)
