@@ -560,22 +560,43 @@ namespace sogen
             static_assert(offsetof(decltype(stack_layout), continue_argument) == 0x4F0);
             static_assert(machine_frame_offset == 0x530);
 
-            stack_layout.context.P1Home = next_apx.apc_argument1;
-            stack_layout.context.P2Home = next_apx.apc_argument2;
-            stack_layout.context.P3Home = next_apx.apc_argument3;
-            stack_layout.context.P4Home = next_apx.apc_routine;
-
-            stack_layout.continue_argument.ContinueFlags |= KCONTINUE_FLAG_TEST_ALERT;
+            constexpr uint64_t dispatch_test_alert = 0x1;
+            constexpr uint64_t dispatch_special_user_apc = 0x2;
+            constexpr uint64_t dispatch_callback_data = 0x4;
 
             auto& ctx = stack_layout.context;
             ctx.ContextFlags = CONTEXT64_ALL;
             cpu_context::save(emu, ctx);
+
+            ctx.P1Home = next_apx.apc_argument1;
+            ctx.P2Home = next_apx.apc_argument2;
+            ctx.P3Home = next_apx.apc_argument3;
+            ctx.P4Home = next_apx.apc_routine;
+
+            stack_layout.continue_argument.ContinueType = KCONTINUE_RESUME;
+            stack_layout.continue_argument.ContinueFlags = KCONTINUE_FLAG_DELIVER_APC;
+            if (thread.apc_alertable)
+            {
+                ctx.P5Home |= dispatch_test_alert;
+                stack_layout.continue_argument.ContinueFlags |= KCONTINUE_FLAG_TEST_ALERT;
+            }
+            if (next_apx.flags & QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC)
+            {
+                ctx.P5Home |= dispatch_special_user_apc;
+            }
 
             stack_layout.machine_frame.Rip = ctx.Rip;
             stack_layout.machine_frame.Rsp = ctx.Rsp;
 
             const auto initial_sp = emu.reg(x86_register::rsp);
             const auto new_sp = align_down(initial_sp - sizeof(MACHINE_FRAME), 0x10) - machine_frame_offset;
+
+            if (next_apx.flags & apc_callback_data_context)
+            {
+                ctx.P5Home |= dispatch_callback_data;
+                stack_layout.callback_data = {next_apx.apc_argument2, new_sp, 0, 0};
+                ctx.P2Home = new_sp + offsetof(decltype(stack_layout), callback_data);
+            }
 
             thread.grow_stack_for_frame(new_sp, initial_sp);
 

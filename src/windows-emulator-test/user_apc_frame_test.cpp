@@ -39,8 +39,38 @@ namespace sogen::test
         const auto interrupted = emu.memory.read_memory<CONTEXT64>(rsp);
         const auto machine_frame = emu.memory.read_memory<MACHINE_FRAME>(rsp + apc_machine_frame_offset);
         EXPECT_EQ((interrupted.Rsp - sizeof(MACHINE_FRAME)) & ~(stack_alignment - 1), rsp + apc_machine_frame_offset);
+        EXPECT_EQ(0x1u, interrupted.P5Home);
         EXPECT_EQ(interrupted.Rip, machine_frame.Rip);
         EXPECT_EQ(interrupted.Rsp, machine_frame.Rsp);
+    }
+
+    TEST(UserApcFrameTest, CallbackDataCarriesTheParameterAndInterruptedContext)
+    {
+        auto emu = create_sample_emulator();
+        emu.setup_process_if_necessary();
+        auto& vcpu = emu.vcpu(0);
+        vcpu.active_thread->pending_apcs.push_back({
+            .flags = 0x10000,
+            .apc_routine = apc_routine,
+            .apc_argument1 = 0x111,
+            .apc_argument2 = 0x222,
+            .apc_argument3 = 0x333,
+        });
+        vcpu.active_thread->apc_alertable = true;
+        ASSERT_TRUE(emu.perform_thread_switch(vcpu));
+
+        const auto rsp = vcpu.x64_cpu().read_stack_pointer();
+        const auto context = emu.memory.read_memory<CONTEXT64>(rsp);
+        EXPECT_EQ(0x111u, context.P1Home);
+        EXPECT_EQ(0x333u, context.P3Home);
+        EXPECT_EQ(apc_routine, context.P4Home);
+        EXPECT_EQ(0x5u, context.P5Home);
+        const auto continuation = emu.memory.read_memory<KCONTINUE_ARGUMENT>(rsp + 0x4F0);
+        EXPECT_EQ(KCONTINUE_RESUME, continuation.ContinueType);
+        EXPECT_EQ(KCONTINUE_FLAG_DELIVER_APC | KCONTINUE_FLAG_TEST_ALERT, continuation.ContinueFlags);
+        ASSERT_EQ(rsp + 0x510, context.P2Home);
+        const auto data = emu.memory.read_memory<std::array<uint64_t, 4>>(context.P2Home);
+        EXPECT_EQ((std::array<uint64_t, 4>{0x222, rsp, 0, 0}), data);
     }
 
     // An APC ends NtRemoveIoCompletionEx's alertable wait with KeRemoveQueueEx's one entry, STATUS_USER_APC, and the call

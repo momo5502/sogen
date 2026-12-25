@@ -114,12 +114,15 @@ namespace sogen
 #define KCONTINUE_FLAG_TEST_ALERT  0x00000001
 #define KCONTINUE_FLAG_DELIVER_APC 0x00000002
 
+    // Older MinGW headers omit QUEUE_USER_APC_CALLBACK_DATA_CONTEXT.
+    constexpr ULONG apc_callback_data_context = 0x00010000;
+
 #ifndef OS_WINDOWS
     typedef enum _QUEUE_USER_APC_FLAGS
     {
         QUEUE_USER_APC_FLAGS_NONE,
         QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC,
-        QUEUE_USER_APC_CALLBACK_DATA_CONTEXT
+        QUEUE_USER_APC_CALLBACK_DATA_CONTEXT = apc_callback_data_context
     } QUEUE_USER_APC_FLAGS;
 #endif
 
