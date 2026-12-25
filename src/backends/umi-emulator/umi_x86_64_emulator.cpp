@@ -1559,6 +1559,17 @@ namespace sogen::umi
         }
 
 #ifdef _WIN32
+        uint64_t shared_host_memory_conflict_end(const uint64_t address, const size_t size) const override
+        {
+            // Windows retains a whole reservation while any part is live. A guest-free hole inside it
+            // can be committed again, but cannot host the placeholder required by MapViewOfFile3.
+            uint64_t end{};
+            umi_owned_ranges(
+                this->engine_, address, address + size, [](void* user, uint64_t, const uint64_t hi) { *static_cast<uint64_t*>(user) = hi; },
+                &end);
+            return end;
+        }
+
         bool map_shared_host_memory(const uint64_t address, const size_t size, const utils::shared_host_buffer& buffer, const size_t offset,
                                     const memory_permission permissions) override
         {

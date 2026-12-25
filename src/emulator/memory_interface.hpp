@@ -62,6 +62,11 @@ namespace sogen
             throw std::runtime_error("Host memory mapping is not supported by this backend");
         }
 
+        virtual uint64_t shared_host_memory_conflict_end(uint64_t /*address*/, size_t /*size*/) const
+        {
+            return 0;
+        }
+
         virtual bool map_shared_host_memory(uint64_t address, size_t size, const utils::shared_host_buffer& buffer, size_t offset,
                                             memory_permission permissions)
         {

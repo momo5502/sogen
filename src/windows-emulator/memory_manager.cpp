@@ -489,9 +489,25 @@ namespace sogen
         }
 
         const bool uses_existing_host_mapping = this->memory_->host_memory_mapping_requires_identity();
-        const uint64_t address = uses_existing_host_mapping
-                                     ? get_untagged_pointer_address(source.data)
-                                     : this->find_free_host_allocation_base(size, host_memory_start(highest_address), highest_address);
+        uint64_t address = uses_existing_host_mapping
+                               ? get_untagged_pointer_address(source.data)
+                               : this->find_free_host_allocation_base(size, host_memory_start(highest_address), highest_address);
+        if (source.buffer && !uses_existing_host_mapping)
+        {
+            while (address)
+            {
+                const auto end = this->memory_->shared_host_memory_conflict_end(address, size);
+                if (!end)
+                {
+                    break;
+                }
+                if (end > highest_address || end > this->get_maximum_allocation_address())
+                {
+                    return 0;
+                }
+                address = this->find_free_host_allocation_base(size, end, highest_address);
+            }
+        }
 
         const auto within_guest_bounds = [&](const uint64_t candidate) {
             return candidate >= MIN_ALLOCATION_ADDRESS && candidate < MAX_ALLOCATION_END_EXCL &&

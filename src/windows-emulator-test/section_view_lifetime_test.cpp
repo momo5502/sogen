@@ -96,6 +96,24 @@ namespace sogen::test
         EXPECT_FALSE(this->is_committed(view));
     }
 
+    TEST_F(SectionViewLifetimeTest, AutomaticViewPlacementSurvivesAPartiallyReleasedReservation)
+    {
+        auto& memory = this->emu->memory;
+        const auto section = this->create_section();
+        const auto base =
+            memory.allocate_memory(2 * ALLOCATION_GRANULARITY, memory_permission::read_write, false, DEFAULT_ALLOCATION_ADDRESS_64BIT);
+        ASSERT_NE(base, 0u);
+        const auto retained = base + ALLOCATION_GRANULARITY;
+        memory.write_memory<uint32_t>(retained, 0x600df00d);
+        ASSERT_TRUE(memory.release_memory(base, ALLOCATION_GRANULARITY));
+
+        const auto view = this->map_view(section);
+        ASSERT_NE(view, 0u);
+        memory.write_memory<uint32_t>(view, 0x1badb002);
+        EXPECT_EQ(0x1badb002u, memory.read_memory<uint32_t>(view));
+        EXPECT_EQ(0x600df00du, memory.read_memory<uint32_t>(retained));
+    }
+
     TEST_F(SectionViewLifetimeTest, ViewsLandWhereTheCallerPlacesThem)
     {
         if (!this->emu->memory.can_alias_host_memory_anywhere())
