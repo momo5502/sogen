@@ -78,8 +78,11 @@ jobs:
           name: Windows 2025 Emulation Root
           path: build/release/artifacts/root
 
-      - name: Copy Test Sample
-        run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/root/filesys/c/
+      - name: Stage x86_64 Test Sample
+        run: |
+          # The test runner prefers the sample beside its executable over the copy in the root.
+          cp guest-samples/x86_64/test-sample.exe build/release/artifacts/test-sample.exe
+          cp build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
 
       # Built from the runner's own system files and kept out of the artifacts: it must never be published.
       - name: Create macOS Emulation Root
@@ -91,7 +94,7 @@ jobs:
         env:
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
-          ANALYSIS_SAMPLE: ${{github.workspace}}/guest-samples/x86_64/test-sample.exe
+          ANALYSIS_SAMPLE: ${{github.workspace}}/build/release/artifacts/test-sample.exe
           LINUX_TEST_ROOT: ${{github.workspace}}/deps/sogen-linux-files/test/linux
           MACOS_EMULATOR_ROOT: ${{ runner.temp }}/macos-root
 

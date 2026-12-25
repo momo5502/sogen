@@ -57,7 +57,10 @@ jobs:
         run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/root/filesys/c/
 
       - name: Run Python Test Script
-        run: python src/python-bindings/test.py
+        shell: bash
+        run: |
+          test -f guest-samples/x86_64/hook-sample.exe
+          python src/python-bindings/test.py
         env:
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
