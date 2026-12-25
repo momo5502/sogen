@@ -395,12 +395,12 @@ jobs:
       isolate: true
       cmake-options: "-DSOGEN_ENABLE_LTO=Off -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF"
 
-  test-windows-x86:
-    name: Test (Windows x86, Unicorn, Windows 2025, Release)
-    needs: [create-emulation-root-win2025, build-windows-x86, build-guest-samples-windows-x64]
+  test-windows-x64:
+    name: Test (Windows x86_64, Unicorn, Windows 2025, Release)
+    needs: [create-emulation-root-win2025, build-windows-x64]
     uses: ./.github/workflows/ci-test-host.yml
     with:
-      platform: "Windows x86"
+      platform: "Windows x86_64"
       runner: "windows-latest"
       verbose: ${{ inputs.verbose }}
 
@@ -1366,7 +1366,7 @@ jobs:
         build-node,
         build-isolate-debug,
         build-isolate-release,
-        test-windows-x86,
+        test-windows-x64,
         test-linux-sanitizer,
         test-linux-clang,
         test-macos-arm64,

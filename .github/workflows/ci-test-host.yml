@@ -66,11 +66,16 @@ jobs:
           name: ${{ inputs.platform }} Release Artifacts
           path: build/release/artifacts
 
-      - name: Download Windows x86_64 Guest Sample
+      - name: Download Windows x86_64 Guest Samples
+        if: ${{ runner.os != 'Windows' }}
         uses: actions/download-artifact@v8
         with:
           name: Guest Samples Windows x86_64
           path: guest-samples/x86_64
+
+      - name: Stage x86_64 Guest Sample Beside Host Tests
+        if: ${{ runner.os != 'Windows' }}
+        run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/test-sample.exe
 
       - name: Download Emulation Root
         uses: pyTooling/download-artifact@v8
@@ -78,11 +83,8 @@ jobs:
           name: Windows 2025 Emulation Root
           path: build/release/artifacts/root
 
-      - name: Stage x86_64 Test Sample
-        run: |
-          # The test runner prefers the sample beside its executable over the copy in the root.
-          cp guest-samples/x86_64/test-sample.exe build/release/artifacts/test-sample.exe
-          cp build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
+      - name: Copy Test Sample Into Root
+        run: cp build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
 
       # Built from the runner's own system files and kept out of the artifacts: it must never be published.
       - name: Create macOS Emulation Root
