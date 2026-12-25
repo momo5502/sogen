@@ -1053,10 +1053,25 @@ namespace sogen
             return false;
         }
         entry->second.kind = memory_region_kind::placeholder_backed_allocation;
-        if (commit && !this->commit_memory(address, size, permissions))
+        if (commit)
         {
-            entry->second.kind = memory_region_kind::placeholder;
-            return false;
+            bool committed = false;
+            try
+            {
+                committed = this->commit_memory(address, size, permissions);
+            }
+            catch (const host_memory_collision&)
+            {
+                // The backend no longer holds this range - a host allocation reclaimed it after a shared-view
+                // alias failed to reserve it back - so the commit collides. Report it as a clean conflict.
+                committed = false;
+            }
+
+            if (!committed)
+            {
+                entry->second.kind = memory_region_kind::placeholder;
+                return false;
+            }
         }
         entry->second.initial_permission = permissions.flattened();
         this->update_layout_version();

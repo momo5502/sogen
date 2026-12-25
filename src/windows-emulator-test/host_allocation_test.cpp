@@ -335,6 +335,21 @@ namespace sogen::test
         EXPECT_NE(mm.get_region_kind(base), memory_region_kind::placeholder);
     }
 
+    TEST(HostAllocationTest, PlaceholderCommitReportsConflictWhenTheBackendLostTheRange)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        constexpr uint64_t size = 0x10000;
+        const uint64_t base = mm.allocate_memory(size, memory_permission::read_write, true, 0, memory_region_kind::placeholder);
+        ASSERT_NE(base, 0u);
+        ASSERT_EQ(mm.get_region_kind(base), memory_region_kind::placeholder);
+
+        host.arriving_range = host_reserved_range{.address = base, .size = size};
+        EXPECT_FALSE(mm.replace_placeholder(base, size, memory_permission::read_write, true));
+        EXPECT_EQ(mm.get_region_kind(base), memory_region_kind::placeholder);
+    }
+
     TEST(HostAllocationTest, PlacedHostMemoryNeedsBackendPlacement)
     {
         fake_host_memory host{};
