@@ -13,12 +13,15 @@
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtGdiDdDDIGetDeviceState(const syscall_context& c, emulator_object<EMU_D3DKMT_GETDEVICESTATE> device_state);
+    hdc handle_NtUserGetDC(const syscall_context& c, hwnd window);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
     NTSTATUS handle_NtGdiDdDDIDestroyDevice(const syscall_context& c, emulator_object<uint32_t> device_desc);
     NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters2(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS2> enum_adapters);
     NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
+    NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context& c, emulator_pointer channel, emulator_object<uint32_t> size,
+                                                emulator_pointer buffer);
     NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
                                              uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
     NTSTATUS handle_NtUnBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags);
@@ -86,10 +89,12 @@ namespace sogen::test
             interfaces.audio = std::make_unique<null_audio_backend>();
             interfaces.console = std::make_unique<null_console_backend>();
             interfaces.socket_factory = network::create_static_socket_factory();
-            return windows_emulator(
-                create_x86_64_emulator_from_environment(),
-                emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false},
-                emulator_callbacks{}, std::move(interfaces));
+            auto machine = create_x86_64_emulator_from_environment();
+            const emulator_settings settings{.disable_logging = true,
+                                             .intercept_kusd = !machine->guest_sees_host_shared_data(),
+                                             .emulation_root = get_emulator_root(),
+                                             .load_registry = false};
+            return windows_emulator(std::move(machine), settings, emulator_callbacks{}, std::move(interfaces));
         }
 
         class DxgkFlipPresentTest : public testing::Test
@@ -205,6 +210,26 @@ namespace sogen::test
             handle window_handle{};
             uint64_t binding_id{};
         };
+    }
+
+    TEST(DxgkSubmissionTest, ChannelRequiresACompositorConnectionEvenWithValidOutputs)
+    {
+        auto win_emu = make_emulator();
+        const syscall_context c{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = win_emu.process};
+        const auto address = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, address);
+        constexpr std::array<uint32_t, 4> inputs{0xABCD, 4095, 0x1234, 0x5678};
+        win_emu.memory.write_memory(address, inputs);
+        const auto create = [&](const uint64_t channel, const uint64_t size, const uint64_t buffer) {
+            return syscalls::handle_NtDCompositionCreateChannel(c, channel, {win_emu.memory, size}, buffer);
+        };
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(0, 1, address + 8));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 0, address + 8));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 1, 0));
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, create(address, 1, address + 8));
+        EXPECT_EQ(STATUS_ACCESS_DENIED, create(address, address + 4, address + 8));
+        EXPECT_EQ(STATUS_ACCESS_DENIED, create(1, address + 4, 1));
+        EXPECT_EQ(inputs, (win_emu.memory.read_memory<std::array<uint32_t, 4>>(address)));
     }
 
     TEST(DxgkSubmissionTest, FinishEventResetBeforeSchedulerPassStillCompletesSubmission)
@@ -689,7 +714,8 @@ namespace sogen::test
 
     TEST(DxgkSubmissionTest, ChildPresentPreservesSmallerRootFrameAndFillsExposedClient)
     {
-        auto win_emu = make_emulator();
+        auto win_emu = create_sample_emulator();
+        win_emu.setup_process_if_necessary();
         auto& proc = win_emu.process;
         auto& dxgk = proc.dxgk;
         const auto device = dxgk.create_device();
@@ -699,7 +725,6 @@ namespace sogen::test
         ASSERT_NE(0u, allocation);
         const auto backing = dxgk.get_allocation(allocation)->backing_memory;
 
-        proc.user_handles.setup(false);
         const auto [root_handle, root] = proc.windows.create(win_emu.memory);
         root.handle = static_cast<hwnd>(root_handle.bits);
         root.style = WS_VISIBLE;
@@ -730,9 +755,9 @@ namespace sogen::test
         win_emu.memory.write_memory(backing, std::array<uint32_t, 4>{0xFF123456, 0xFF123456, 0xFF123456, 0xFF123456});
         ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
 
-        constexpr uint32_t dc = 1;
-        proc.gdi_dc_states[dc].target_window = root.handle;
         const syscall_context syscall{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = proc};
+        const auto dc = syscalls::handle_NtUserGetDC(syscall, root.handle);
+        ASSERT_NE(0u, dc);
         EXPECT_EQ(0x000000FFu, syscalls::handle_NtGdiGetPixel(syscall, dc, 0, 0));
         EXPECT_EQ(0x0000FF00u, syscalls::handle_NtGdiGetPixel(syscall, dc, 1, 0));
         EXPECT_EQ(0x00FF0000u, syscalls::handle_NtGdiGetPixel(syscall, dc, 0, 1));

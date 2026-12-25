@@ -1178,6 +1178,9 @@ namespace sogen
         NTSTATUS handle_NtUnBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags);
         NTSTATUS handle_NtNotifyPresentToCompositionSurface(const syscall_context& c, handle surface_handle,
                                                             emulator_pointer present_history_token);
+        NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context& c, emulator_pointer channel, emulator_object<uint32_t> size,
+                                                    emulator_pointer buffer);
+
         NTSTATUS handle_NtQueryCompositionSurfaceStatistics(const syscall_context& c, handle surface_handle, emulator_pointer statistics);
 
         // syscalls/trace.cpp:
@@ -2522,6 +2525,7 @@ namespace sogen
         add_handler(NtBindCompositionSurface);
         add_handler(NtUnBindCompositionSurface);
         add_handler(NtNotifyPresentToCompositionSurface);
+        add_handler(NtDCompositionCreateChannel);
         add_handler(NtQueryCompositionSurfaceStatistics);
         add_handler(NtGdiSelectFont);
         add_handler(NtGdiFillRgn);
