@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "**"
+      - "!ci-kvm-2139-probe"
   workflow_dispatch:
     inputs:
       verbose:

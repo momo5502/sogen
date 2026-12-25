@@ -1,0 +1,106 @@
+name: KVM WOW64 Reproduction
+
+on:
+  push:
+    branches: [ci-kvm-2139-probe]
+
+permissions:
+  actions: read
+
+jobs:
+  repeat-x86:
+    name: KVM x86 repeat (${{ matrix.worker }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        worker: [1, 2, 3, 4, 5, 6]
+    steps:
+      - name: Record host and enable KVM
+        shell: bash
+        run: |
+          mkdir -p report
+          {
+            uname -a
+            lscpu
+            lsmod | grep '^kvm'
+            grep -m1 '^microcode' /proc/cpuinfo || true
+            for param in /sys/module/kvm_{amd,intel}/parameters/nested; do
+              if [[ -r "$param" ]]; then printf '%s: %s\n' "$param" "$(cat "$param")"; fi
+            done
+          } | tee report/host.txt
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -r /dev/kvm && test -w /dev/kvm
+
+      - name: Download pinned artifacts from the failing run
+        uses: actions/download-artifact@v8
+        with:
+          github-token: ${{ github.token }}
+          run-id: 51838280212
+          artifact-ids: 17868934661,17870845069,17869143886
+          path: archives
+
+      - name: Prepare the analyzer and Windows root
+        shell: bash
+        run: |
+          mkdir -p analyzer root guest sandbox/{merged,upper,work}
+          tar -xf 'archives/Linux x86_64 Clang Release Artifacts/__pyTooling_upload_artifact__.tar' -C analyzer
+          tar -xf 'archives/Windows x86 Release Artifacts/__pyTooling_upload_artifact__.tar' -C guest
+          tar -xf 'archives/Windows 2025 Emulation Root/__pyTooling_upload_artifact__.tar' -C root
+          chmod +x analyzer/analyzer
+          cp guest/test-sample.exe root/filesys/c/
+          sha256sum analyzer/analyzer guest/test-sample.exe > report/inputs.sha256
+          find root -type f \( -iname 'wow64cpu.dll' -o -iname 'wow64.dll' -o -iname 'ntdll.dll' \) -print0 \
+            | sort -z | xargs -0 -r sha256sum >> report/inputs.sha256
+          rm -rf archives guest
+
+      - name: Run 40 independent guest processes
+        shell: bash
+        env:
+          EMULATOR_KVM: '1'
+          EMULATOR_VERBOSE: 'false'
+        run: |
+          work=$PWD/sandbox
+          merged=$work/merged
+          root=$PWD/root
+          report=$PWD/report
+          trap 'if mountpoint -q "$merged"; then sudo umount "$merged"; fi' EXIT
+          cd analyzer
+          failures=0
+          timeouts=0
+          completed=0
+          printf 'attempt\texit\tseconds\n' > "$report/results.tsv"
+          for attempt in {1..40}; do
+            sudo mount -t overlay overlay -o "lowerdir=$root,upperdir=$work/upper,workdir=$work/work" "$merged"
+            start=$SECONDS
+            rc=0
+            EMULATOR_ROOT="$merged" timeout -k 3s 30s ./analyzer --network live -e "$merged" --root-mode rw c:/test-sample.exe > "$report/current.log" 2>&1 || rc=$?
+            elapsed=$((SECONDS - start))
+            sudo umount "$merged"
+            sudo rm -rf "$work/upper" "$work/work"
+            mkdir "$work/upper" "$work/work"
+            printf '%d\t%d\t%d\n' "$attempt" "$rc" "$elapsed" | tee -a "$report/results.tsv"
+            completed=$attempt
+            if ((rc != 0)); then
+              failures=$((failures + 1))
+              if ((rc == 124 || rc == 137)); then timeouts=$((timeouts + 1)); fi
+              grep -E 'Running test|Null-pointer call|Mapping violation|Emulation terminated' "$report/current.log" | tail -10 || true
+              mv "$report/current.log" "$report/failure-$attempt.log"
+            fi
+            if ((timeouts >= 3)); then break; fi
+          done
+          rm -f "$report/current.log"
+          printf 'Attempts: %d; failed: %d; timed out: %d\n' "$completed" "$failures" "$timeouts" | tee -a "$GITHUB_STEP_SUMMARY"
+          grep -E '^(Vendor ID|Model name|Hypervisor vendor):' "$report/host.txt" >> "$GITHUB_STEP_SUMMARY"
+          test "$failures" -eq 0
+
+      - name: Upload results and failing traces
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: KVM WOW64 probe ${{ matrix.worker }}
+          path: report
+          retention-days: 7
