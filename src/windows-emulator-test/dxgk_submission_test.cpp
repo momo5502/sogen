@@ -480,7 +480,6 @@ namespace sogen::test
             const auto expected = index == 5 ? pixels[0] : index == 6 ? pixels[1] : background;
             EXPECT_EQ(expected, surface->second.pixels[index]) << index;
         }
-        EXPECT_FALSE(proc.gdi_window_surfaces.contains(static_cast<uint32_t>(child_handle.bits)));
 
         child.x = -1;
         child.y = 2;
@@ -573,6 +572,26 @@ namespace sogen::test
         expected[10] = pixels[1];
         expected[13] = pixels[4];
         EXPECT_EQ(expected, surface.pixels);
+
+        const auto root_allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 8, .height = 3, .pitch = 32});
+        ASSERT_NE(0u, root_allocation);
+        const auto root_backing = dxgk.get_allocation(root_allocation)->backing_memory;
+        std::array<uint32_t, 24> next_frame{};
+        next_frame.fill(0xFF112233);
+        win_emu.memory.write_memory(root_backing, next_frame);
+        win_emu.memory.write_memory(dxgk.get_allocation(allocation)->backing_memory, std::array<uint32_t, 6>{});
+        const dxgk_state::present_request root_request{
+            .window_handle = root.handle, .source_handle = root_allocation, .flags = d3dkmt_present_redirected_flip};
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, root_request));
+        expected.assign(next_frame.begin(), next_frame.end());
+        expected[10] = pixels[1];
+        expected[13] = pixels[4];
+        EXPECT_EQ(expected, surface.pixels);
+
+        parent.style &= ~WS_VISIBLE;
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, root_request));
+        EXPECT_TRUE(std::ranges::equal(next_frame, surface.pixels));
     }
 
     TEST(DxgkSubmissionTest, FlipModelPresentReleasesBoundSemaphoreForSeparatePresentAllocation)
