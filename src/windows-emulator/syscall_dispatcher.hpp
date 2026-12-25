@@ -539,6 +539,7 @@ namespace sogen
     {
         get_message_hook,
         sent_message,
+        hit_test,
     };
 
     struct message_retrieval_state : completion_state

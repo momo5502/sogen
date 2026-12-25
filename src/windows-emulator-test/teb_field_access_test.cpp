@@ -126,6 +126,24 @@ namespace sogen::test
             handle peer{};
         };
 
+        TEST_F(TebFieldAccessTest, User32NestingCountersArePrivateAndDoNotAliasQueueState)
+        {
+            auto& memory = this->emu->memory;
+            const auto first = this->emu->process.threads.get(this->querier)->teb64->value();
+            const auto second = this->emu->process.threads.get(this->peer)->teb64->value();
+            const auto client = memory.read_memory<uint64_t>(first + 0x918);
+            const auto other = memory.read_memory<uint64_t>(second + 0x918);
+            const auto queue = memory.read_memory<uint64_t>(first + 0x860);
+            ASSERT_NE(0u, client);
+            ASSERT_NE(0u, other);
+            const auto flags = memory.read_memory<uint64_t>(queue);
+            EXPECT_EQ(0u, memory.read_memory<uint32_t>(client + 8));
+            memory.write_memory(client + 8, uint32_t{1});
+            memory.write_memory(client + 0x10, uint64_t{0x1234});
+            EXPECT_EQ(0u, memory.read_memory<uint32_t>(other + 8));
+            EXPECT_EQ(flags, memory.read_memory<uint64_t>(queue));
+        }
+
         TEST_F(TebFieldAccessTest, ProcessListQueryKeepsWhatAPeerThreadStoresInItsTeb)
         {
             auto& peer_thread = *this->emu->process.threads.get(this->peer);

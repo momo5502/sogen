@@ -27,7 +27,8 @@ namespace sogen
                 std::array<buffer_desc, 31> buffers{};
                 uint64_t window{};
                 handle present_limit_semaphore{};
-                std::array<std::byte, 0x88> trailing_properties{};
+                handle flip_fence{};
+                std::array<std::byte, 0x80> trailing_properties{};
             };
 
             static_assert(sizeof(flip_binding_desc) == 0x520);
@@ -35,6 +36,8 @@ namespace sogen
             static_assert(offsetof(flip_binding_desc, buffers) == 0xA8);
             static_assert(offsetof(flip_binding_desc, window) == 0x488);
             static_assert(offsetof(flip_binding_desc, present_limit_semaphore) == 0x490);
+            // CFlipExBuffer::Initialize, dxgkrnl 10.0.26100.10248, imports SharedSyncObjectType here.
+            static_assert(offsetof(flip_binding_desc, flip_fence) == 0x498);
 
             auto* surface = c.proc.composition_surfaces.get(surface_handle);
             if (!surface)
@@ -77,14 +80,30 @@ namespace sogen
                 }
             }
 
-            if (!binding_id.try_write(dxgk_state::composition_surface_binding_id))
+            uint32_t flip_fence{};
+            if (desc->flip_fence.bits != 0)
             {
+                const auto* shared = c.proc.dxgk_shared_objects.get(desc->flip_fence);
+                if (!shared || shared->monitored_fence == 0 || !c.proc.dxgk.retain_monitored_fence(shared->monitored_fence))
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+                flip_fence = shared->monitored_fence;
+            }
+
+            const auto id = surface->next_binding_id;
+            if (!binding_id.try_write(id))
+            {
+                c.proc.dxgk.release_monitored_fence(c.win_emu.memory, flip_fence);
                 return STATUS_ACCESS_VIOLATION;
             }
 
             auto present_limit_semaphore = c.proc.retain_object(desc->present_limit_semaphore).value_or(object_reference{});
+            c.proc.dxgk.release_monitored_fence(c.win_emu.memory, surface->binding.flip_fence);
             c.proc.release_object(surface->binding.present_limit_semaphore);
-            surface->binding = {.window = desc->window, .present_limit_semaphore = present_limit_semaphore};
+            surface->binding = {
+                .id = id, .window = desc->window, .present_limit_semaphore = present_limit_semaphore, .flip_fence = flip_fence};
+            ++surface->next_binding_id;
             return STATUS_SUCCESS;
         }
 
@@ -115,6 +134,7 @@ namespace sogen
                 return STATUS_INVALID_HANDLE;
             }
 
+            c.proc.dxgk.release_monitored_fence(c.win_emu.memory, surface->binding.flip_fence);
             c.proc.release_object(surface->binding.present_limit_semaphore);
             surface->binding = {};
             return STATUS_SUCCESS;

@@ -741,6 +741,7 @@ namespace sogen
         DWORD handle_NtUserGetMessagePos(const syscall_context& c);
         BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
                                       UINT msg_filter_max, UINT remove_message);
+        DWORD handle_NtUserWaitForInputIdle(const syscall_context& c, uint32_t process_id, DWORD timeout, BOOL shared_wow);
         BOOL handle_NtUserWaitMessage(const syscall_context& c);
         BOOL handle_NtUserReplyMessage(const syscall_context& c, uint64_t result);
         BOOL completion_NtUserGetMessage(const syscall_context& c, emulator_object<msg> message, hwnd hwnd, UINT msg_filter_min,
@@ -1013,6 +1014,7 @@ namespace sogen
         BOOL handle_NtGdiGetDCDword(const syscall_context& c, hdc dc, uint32_t index, emulator_pointer result);
         BOOL handle_NtGdiGetDCPoint(const syscall_context& c, hdc dc, uint32_t index, emulator_pointer result);
         BOOL handle_NtGdiGetAndSetDCDword(const syscall_context& c, hdc dc, uint32_t method, uint32_t value, emulator_pointer result);
+        BOOL handle_NtGdiGetTransform(const syscall_context& c, hdc dc, uint32_t transform, emulator_pointer result);
         BOOL handle_NtGdiTransformPoints(const syscall_context& c, hdc dc, emulator_pointer source, emulator_pointer destination,
                                          int32_t count, uint32_t mode);
         BOOL handle_NtGdiScaleWindowExtEx(const syscall_context& c, hdc dc, int32_t x_numerator, int32_t x_denominator, int32_t y_numerator,
@@ -1158,7 +1160,8 @@ namespace sogen
                                                       emulator_object<EMU_D3DKMT_OPENADAPTERFROMLUID> open_adapter);
         NTSTATUS handle_NtGdiDdDDIOpenAdapterFromHdc(const syscall_context& c, emulator_object<EMU_D3DKMT_OPENADAPTERFROMHDC> open_adapter);
         NTSTATUS handle_NtGdiDdDDIWaitForVerticalBlankEvent();
-        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu();
+        NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu(
+            const syscall_context& c, emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU> wait_desc);
         NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(
             const syscall_context& c, emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU> wait_desc);
         NTSTATUS handle_NtGdiDdDDISignalSynchronizationObjectFromGpu();
@@ -2067,6 +2070,7 @@ namespace sogen
         add_handler(NtGdiGetDCDword);
         add_handler(NtGdiGetDCPoint);
         add_handler(NtGdiGetAndSetDCDword);
+        add_handler(NtGdiGetTransform);
         add_handler(NtGdiTransformPoints);
         add_handler(NtGdiScaleWindowExtEx);
         add_handler(NtGdiScaleViewportExtEx);
@@ -2321,6 +2325,7 @@ namespace sogen
         add_handler(NtUserUpdateClientRect);
         add_handler(NtUserScrollWindowEx);
         add_handler(NtUserPeekMessage);
+        add_handler(NtUserWaitForInputIdle);
         add_handler(NtUserWaitMessage);
         add_handler(NtUserReplyMessage);
         add_handler(NtUserInvalidateRect);

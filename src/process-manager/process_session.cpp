@@ -42,6 +42,8 @@ namespace sogen
         }
         if (!this->status_.status)
         {
+            status.input_idle |= this->status_.input_idle;
+            status.console_process |= this->status_.console_process;
             this->status_ = status;
         }
     }
@@ -129,12 +131,13 @@ namespace sogen
 
         static process_exit_status_result decode_status(const ProcessProtocol::SessionProcessT& record)
         {
-            if (!record.exited)
+            process_exit_status_result result{.input_idle = record.input_idle, .console_process = record.console_process};
+            if (record.exited)
             {
-                return {};
+                result.status = process_exit{
+                    .kind = static_cast<process_exit_kind>(record.exit_kind), .code = record.exit_code, .cycles = record.cycles};
             }
-            return {.status = process_exit{
-                        .kind = static_cast<process_exit_kind>(record.exit_kind), .code = record.exit_code, .cycles = record.cycles}};
+            return result;
         }
 
         void prune_opened_processes()
@@ -518,6 +521,15 @@ namespace sogen
             this->implementation_->work_requested.notify_one();
         }
         return process->exit_status();
+    }
+
+    process_error process_session::mark_input_idle(const uint32_t process_id, const bool console_process)
+    {
+        ProcessProtocol::SessionRequestT request{};
+        request.operation =
+            console_process ? ProcessProtocol::SessionOperation_ConsoleProcess : ProcessProtocol::SessionOperation_InputIdle;
+        request.process_id = process_id;
+        return decode_error(this->implementation_->exchange(std::move(request)).error);
     }
 
     process_error process_session::mark_exit(const uint32_t process_id, const process_exit& exit)

@@ -1,6 +1,14 @@
 #include "std_include.hpp"
 #include "page_memory.hpp"
+#include <bit>
 #include <deque>
+
+#if defined(_WIN64) && !defined(__MINGW64__)
+#include <utils/win.hpp>
+#include <winternl.h>
+
+#include <d3dkmthk.h>
+#endif
 
 namespace sogen::syscalls
 {
@@ -10,12 +18,33 @@ namespace sogen::syscalls
     NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS> enum_adapters);
     NTSTATUS handle_NtGdiDdDDIEnumAdapters2(const syscall_context& c, emulator_object<EMU_D3DKMT_ENUMADAPTERS2> enum_adapters);
+    NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
     NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
                                              uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
+    NTSTATUS handle_NtUnBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags);
+    NTSTATUS handle_NtGdiDdDDIShareObjects(const syscall_context& c, uint32_t count, emulator_pointer objects,
+                                           emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> attributes, ACCESS_MASK access,
+                                           emulator_object<handle> shared_handle);
+    NTSTATUS handle_NtClose(const syscall_context& c, handle object);
 }
 
 namespace sogen::test
 {
+#if defined(_WIN64) && !defined(__MINGW64__)
+    static_assert(offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, PresentHistoryToken) == offsetof(::D3DKMT_PRESENT, PresentHistoryToken));
+    static_assert(offsetof(EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX, Flip) == offsetof(::D3DKMT_PRESENTHISTORYTOKEN, Token.Flip));
+    static_assert(offsetof(EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX, CompositionBindingId) ==
+                  offsetof(::D3DKMT_PRESENTHISTORYTOKEN, CompositionBindingId));
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, FenceValue) ==
+                  offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, FenceValue));
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hLogicalSurface) ==
+                  offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hLogicalSurface));
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hCompSurf) ==
+                  offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hCompSurf));
+    static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hSyncObject) ==
+                  offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hSyncObject));
+#endif
+
     namespace
     {
         class delayed_present_ui final : public ui_backend
@@ -62,6 +91,120 @@ namespace sogen::test
                 emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false},
                 emulator_callbacks{}, std::move(interfaces));
         }
+
+        class DxgkFlipPresentTest : public testing::Test
+        {
+          protected:
+            void SetUp() override
+            {
+                auto& proc = this->emu.process;
+                auto& dxgk = proc.dxgk;
+                this->storage = this->emu.memory.allocate_memory(0x4000, memory_permission::read_write);
+                ASSERT_NE(0u, this->storage);
+                this->device = dxgk.create_device();
+                this->context_handle = dxgk.create_context(this->emu.memory, this->device, false);
+                proc.user_handles.setup(false);
+                const auto [created_window, window] = proc.windows.create(this->emu.memory);
+                this->window_handle = created_window;
+                window.handle = created_window.bits;
+                window.host_surface_window = true;
+                const auto resource = dxgk.create_resource();
+                this->allocation =
+                    dxgk.create_allocation(this->emu.memory, this->device, resource, 0x1000, {.width = 1, .height = 1, .pitch = 4});
+                dxgk.record_resource_private_data(resource, {}, {}, true);
+                this->resource_nt = this->share(resource);
+                uint64_t gpu{};
+                this->fence = dxgk.create_monitored_fence(this->emu.memory, this->device, 0, this->fence_address, gpu, true);
+                this->fence_nt = this->share(this->fence);
+                this->surface = proc.composition_surfaces.store(composition_surface{});
+                ASSERT_EQ(STATUS_SUCCESS, this->bind(this->fence_nt));
+            }
+
+            syscall_context context()
+            {
+                return {.win_emu = this->emu, .emu = this->emu.vcpu(0).cpu, .vcpu = this->emu.vcpu(0), .proc = this->emu.process};
+            }
+
+            handle share(const uint32_t object)
+            {
+                this->emu.memory.write_memory(this->storage, object);
+                EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIShareObjects(this->context(), 1, this->storage, {this->emu.memory, 0},
+                                                                                  0x20000, {this->emu.memory, this->storage + 8}));
+                return this->emu.memory.read_memory<handle>(this->storage + 8);
+            }
+
+            NTSTATUS bind(const handle sync)
+            {
+                const auto address = this->storage + 0x1000;
+                this->emu.memory.write_memory(address, std::array<std::byte, 0x520>{});
+                this->emu.memory.write_memory(address, uint32_t{2});
+                this->emu.memory.write_memory(address + 0xA4, uint32_t{1});
+                this->emu.memory.write_memory(address + 0xA8, this->resource_nt);
+                this->emu.memory.write_memory(address + 0x488, this->window_handle);
+                this->emu.memory.write_memory(address + 0x498, sync);
+                const emulator_object<uint64_t> id{this->emu.memory, this->storage + 0x1800};
+                const auto status = syscalls::handle_NtBindCompositionSurface(this->context(), this->surface, 1, 0, 0, address, id);
+                if (status == STATUS_SUCCESS)
+                {
+                    this->binding_id = id.read();
+                }
+                return status;
+            }
+
+            NTSTATUS present(const uint64_t value, const handle token_sync = {}, const std::optional<uint64_t> binding = {})
+            {
+                const auto syscall = this->context();
+                const auto address = this->storage + 0x2000;
+                const emulator_object<EMU_D3DKMT_PRESENT> present{syscall.emu, address};
+                present.write({.hContext = this->context_handle,
+                               .Padding0 = 0,
+                               .hWindow = this->window_handle.bits,
+                               .VidPnSourceId = 0,
+                               .hSource = this->allocation,
+                               .hDestination = 0,
+                               .Color = 0,
+                               .DstRect = {},
+                               .SrcRect = {},
+                               .SubRectCnt = 0,
+                               .Padding1 = 0,
+                               .pSrcSubRects = 0,
+                               .PresentCount = 0,
+                               .FlipInterval = 0,
+                               .Flags = d3dkmt_present_redirected_flip,
+                               .BroadcastContextCount = 0});
+#if defined(_WIN64) && !defined(__MINGW64__)
+                ::D3DKMT_PRESENTHISTORYTOKEN token{};
+                auto& flip = token.Token.Flip;
+                constexpr auto token_offset = offsetof(::D3DKMT_PRESENT, PresentHistoryToken);
+#else
+                EMU_D3DKMT_PRESENTHISTORYTOKEN_PREFIX token{};
+                auto& flip = token.Flip;
+                constexpr auto token_offset = offsetof(EMU_D3DKMT_PRESENT_WITH_FLIP_TOKEN, PresentHistoryToken);
+#endif
+                token.Model = static_cast<decltype(token.Model)>(2);
+                token.CompositionBindingId = binding.value_or(this->binding_id);
+                flip.FenceValue = value;
+                flip.hLogicalSurface = this->surface.bits;
+                flip.hSyncObject = std::bit_cast<decltype(flip.hSyncObject)>(token_sync.bits);
+                syscall.emu.write_memory(address + token_offset, token);
+                return syscalls::handle_NtGdiDdDDIPresent(syscall, present);
+            }
+
+            std::unique_ptr<delayed_present_ui> backend{std::make_unique<delayed_present_ui>()};
+            delayed_present_ui* ui{this->backend.get()};
+            windows_emulator emu{make_emulator(std::move(this->backend))};
+            uint64_t storage{};
+            uint32_t device{};
+            uint32_t context_handle{};
+            uint32_t allocation{};
+            uint32_t fence{};
+            uint64_t fence_address{};
+            handle resource_nt{};
+            handle fence_nt{};
+            handle surface{};
+            handle window_handle{};
+            uint64_t binding_id{};
+        };
     }
 
     TEST(DxgkSubmissionTest, FinishEventResetBeforeSchedulerPassStillCompletesSubmission)
@@ -216,6 +359,37 @@ namespace sogen::test
         EXPECT_FALSE(proc.events.get(notification)->is_signaled());
     }
 
+    TEST(DxgkSubmissionTest, CrossDeviceWaitHoldsTheConsumerUntilEverySharedFenceIsReady)
+    {
+        auto win_emu = make_emulator();
+        auto& dxgk = win_emu.process.dxgk;
+        const auto producer_device = dxgk.create_device();
+        const auto consumer_device = dxgk.create_device();
+        const auto consumer = dxgk.create_context(win_emu.memory, consumer_device, false);
+        const auto producer = dxgk.create_context(win_emu.memory, producer_device, false);
+        uint64_t cpu{}, gpu{};
+        const auto source = dxgk.create_monitored_fence(win_emu.memory, producer_device, 0, cpu, gpu);
+        const auto shared = dxgk.open_shared_monitored_fence(source, consumer_device, cpu, gpu);
+        const auto local = dxgk.create_monitored_fence(win_emu.memory, consumer_device, 0, cpu, gpu);
+        const auto start = win_emu.process.events.store(event{});
+        const auto finish = win_emu.process.events.store(event{});
+
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_gpu(consumer, {{shared, 2}, {local, 1}}));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.submit(win_emu.process, std::array{consumer}, dxgk_state::submission_events{start, finish}));
+        ASSERT_TRUE(dxgk.destroy_monitored_fence(win_emu, shared));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(win_emu, std::array{producer}, {{source, 1}}, {}, false, false));
+        dxgk.advance(win_emu);
+        EXPECT_FALSE(win_emu.process.events.get(start)->is_signaled());
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_cpu(win_emu, {{local, 1}}, false));
+        dxgk.advance(win_emu);
+        EXPECT_FALSE(win_emu.process.events.get(start)->is_signaled());
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(win_emu, std::array{producer}, {{source, 2}}, {}, false, false));
+        dxgk.advance(win_emu);
+        EXPECT_TRUE(win_emu.process.events.get(start)->is_signaled());
+        win_emu.signal_event(*win_emu.process.events.get(finish));
+        dxgk.advance(win_emu);
+    }
+
     TEST(DxgkSubmissionTest, RedirectedFlipCopiesPixelsAfterWarpCompletion)
     {
         auto win_emu = make_emulator();
@@ -364,6 +538,155 @@ namespace sogen::test
         EXPECT_TRUE(proc.gdi_window_surfaces.empty());
     }
 
+    TEST_F(DxgkFlipPresentTest, OrdinaryFlipCompletesBoundFenceInsteadOfTokenSynchronizationObject)
+    {
+        auto& proc = this->emu.process;
+        auto& dxgk = proc.dxgk;
+        uint64_t unrelated_address{}, gpu{};
+        const auto unrelated = dxgk.create_monitored_fence(this->emu.memory, this->device, 0, unrelated_address, gpu, true);
+        const auto unrelated_nt = this->share(unrelated);
+        uint64_t token_value = 0x100000002;
+        for (const auto token_sync : std::array{handle{}, unrelated_nt})
+        {
+            const auto previous = this->emu.memory.read_memory<uint64_t>(this->fence_address);
+            ASSERT_EQ(STATUS_SUCCESS, this->present(token_value, token_sync));
+            ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_gpu(this->context_handle, {{this->fence, token_value - 1}}));
+            const auto ready = proc.events.store(event{});
+            ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(this->emu, std::array{this->context_handle}, {}, ready, false, false));
+            dxgk.advance(this->emu);
+            EXPECT_FALSE(proc.events.get(ready)->is_signaled());
+            EXPECT_EQ(previous, this->emu.memory.read_memory<uint64_t>(this->fence_address));
+            this->ui->complete_present();
+            this->emu.synchronize([&] { this->emu.apply_pending_guest_completions(); });
+            dxgk.advance(this->emu);
+            EXPECT_EQ(token_value - 1, this->emu.memory.read_memory<uint64_t>(this->fence_address));
+            EXPECT_TRUE(proc.events.get(ready)->is_signaled());
+            EXPECT_EQ(0u, this->emu.memory.read_memory<uint64_t>(unrelated_address));
+            ++token_value;
+        }
+    }
+
+    TEST_F(DxgkFlipPresentTest, DroppedAndDiscardedPresentsCompleteTheirCapturedBoundFence)
+    {
+        auto& proc = this->emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto observer = dxgk.create_device();
+        uint64_t cpu{}, gpu{}, blocked_cpu{};
+        const auto shared = dxgk.open_shared_monitored_fence(this->fence, observer, cpu, gpu);
+        ASSERT_NE(0u, shared);
+        auto& window = *proc.windows.get(this->window_handle);
+        window.host_surface_window = false;
+        ASSERT_EQ(STATUS_SUCCESS, this->present(2));
+        EXPECT_EQ(1u, this->emu.memory.read_memory<uint64_t>(cpu));
+
+        window.host_surface_window = true;
+        const auto blocked = dxgk.create_monitored_fence(this->emu.memory, this->device, 0, blocked_cpu, gpu);
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_gpu(this->context_handle, {{blocked, 1}}));
+        ASSERT_EQ(STATUS_SUCCESS, this->present(3));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtUnBindCompositionSurface(this->context(), this->surface, 0));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), this->fence_nt));
+        dxgk.advance(this->emu);
+        EXPECT_EQ(1u, this->emu.memory.read_memory<uint64_t>(cpu));
+        ASSERT_TRUE(dxgk.destroy_device(this->emu, this->device));
+        EXPECT_TRUE(this->ui->presentations.empty());
+        EXPECT_EQ(2u, this->emu.memory.read_memory<uint64_t>(cpu));
+        ASSERT_TRUE(dxgk.destroy_monitored_fence(this->emu, shared));
+        uint64_t value{};
+        EXPECT_FALSE(this->emu.memory.try_read_memory(cpu, &value, sizeof(value)));
+        EXPECT_FALSE(this->emu.memory.try_read_memory(blocked_cpu, &value, sizeof(value)));
+    }
+
+    TEST_F(DxgkFlipPresentTest, BindingAndQueuedFenceReferencesSurviveHandleCloseAndSnapshot)
+    {
+        auto& proc = this->emu.process;
+        auto& dxgk = proc.dxgk;
+        ASSERT_TRUE(dxgk.destroy_monitored_fence(this->emu, this->fence));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtUnBindCompositionSurface(this->context(), this->surface, 0));
+        ASSERT_EQ(STATUS_SUCCESS, this->bind(this->fence_nt));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), this->fence_nt));
+
+        utils::buffer_serializer bound{};
+        dxgk.serialize(bound);
+        bound.write(proc.composition_surfaces);
+        utils::buffer_deserializer restore_bound{bound};
+        dxgk.deserialize(restore_bound);
+        restore_bound.read(proc.composition_surfaces);
+
+        uint64_t blocked_cpu{}, gpu{};
+        const auto blocked = dxgk.create_monitored_fence(this->emu.memory, this->device, 0, blocked_cpu, gpu);
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_gpu(this->context_handle, {{blocked, 1}}));
+        constexpr uint64_t value = 0x100000002;
+        ASSERT_EQ(STATUS_SUCCESS, this->present(value));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), this->surface));
+
+        utils::buffer_serializer queued{};
+        dxgk.serialize(queued);
+        utils::buffer_deserializer restore_queued{queued};
+        dxgk.deserialize(restore_queued);
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint64_t>(this->fence_address));
+        const auto observer = dxgk.create_device();
+        uint64_t cpu{};
+        const auto shared = dxgk.open_shared_monitored_fence(this->fence, observer, cpu, gpu);
+        ASSERT_NE(0u, shared);
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_cpu(this->emu, {{blocked, 1}}, false));
+        dxgk.advance(this->emu);
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint64_t>(cpu));
+        this->emu.prepare_serialization();
+        EXPECT_EQ(value - 1, this->emu.memory.read_memory<uint64_t>(cpu));
+        this->ui->complete_present();
+        this->emu.synchronize([&] { this->emu.apply_pending_guest_completions(); });
+        EXPECT_EQ(value - 1, this->emu.memory.read_memory<uint64_t>(cpu));
+        ASSERT_TRUE(dxgk.destroy_monitored_fence(this->emu, shared));
+        uint64_t retired{};
+        EXPECT_FALSE(this->emu.memory.try_read_memory(cpu, &retired, sizeof(retired)));
+    }
+
+    TEST_F(DxgkFlipPresentTest, FenceValuesZeroAndOneDoNotSignalOrUnderflow)
+    {
+        this->emu.process.windows.get(this->window_handle)->host_surface_window = false;
+        for (const uint64_t value : {0, 1})
+        {
+            ASSERT_EQ(STATUS_SUCCESS, this->present(value));
+            EXPECT_EQ(0u, this->emu.memory.read_memory<uint64_t>(this->fence_address));
+        }
+        ASSERT_EQ(STATUS_SUCCESS, this->present(2));
+        EXPECT_EQ(1u, this->emu.memory.read_memory<uint64_t>(this->fence_address));
+    }
+
+    TEST_F(DxgkFlipPresentTest, StaleBindingAndMismatchedWindowCannotSignalReplacementFence)
+    {
+        auto& proc = this->emu.process;
+        auto& dxgk = proc.dxgk;
+        uint64_t blocked_cpu{}, blocked_gpu{};
+        const auto blocked = dxgk.create_monitored_fence(this->emu.memory, this->device, 0, blocked_cpu, blocked_gpu);
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.wait_from_gpu(this->context_handle, {{blocked, 1}}));
+        ASSERT_EQ(STATUS_SUCCESS, this->present(4));
+        proc.windows.get(this->window_handle)->host_surface_window = false;
+        const auto stale_binding = this->binding_id;
+        uint64_t replacement_cpu{}, gpu{};
+        const auto replacement = dxgk.create_monitored_fence(this->emu.memory, this->device, 0, replacement_cpu, gpu, true);
+        const auto replacement_nt = this->share(replacement);
+        ASSERT_EQ(STATUS_SUCCESS, this->bind(replacement_nt));
+        ASSERT_NE(stale_binding, this->binding_id);
+        ASSERT_EQ(STATUS_SUCCESS, this->present(7, this->fence_nt, stale_binding));
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint64_t>(replacement_cpu));
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint64_t>(this->fence_address));
+
+        const auto original_window = this->window_handle;
+        const auto [other_handle, other_window] = proc.windows.create(this->emu.memory);
+        other_window.handle = other_handle.bits;
+        this->window_handle = other_handle;
+        ASSERT_EQ(STATUS_SUCCESS, this->present(7));
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint64_t>(replacement_cpu));
+        this->window_handle = original_window;
+        ASSERT_EQ(STATUS_SUCCESS, this->present(7));
+        EXPECT_EQ(6u, this->emu.memory.read_memory<uint64_t>(replacement_cpu));
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_cpu(this->emu, {{blocked, 1}}, false));
+        dxgk.advance(this->emu);
+        EXPECT_EQ(3u, this->emu.memory.read_memory<uint64_t>(this->fence_address));
+        EXPECT_EQ(6u, this->emu.memory.read_memory<uint64_t>(replacement_cpu));
+    }
+
     TEST(DxgkSubmissionTest, ChildPresentPreservesSmallerRootFrameAndFillsExposedClient)
     {
         auto win_emu = make_emulator();
@@ -480,7 +803,6 @@ namespace sogen::test
             const auto expected = index == 5 ? pixels[0] : index == 6 ? pixels[1] : background;
             EXPECT_EQ(expected, surface->second.pixels[index]) << index;
         }
-        EXPECT_FALSE(proc.gdi_window_surfaces.contains(static_cast<uint32_t>(child_handle.bits)));
 
         child.x = -1;
         child.y = 2;
@@ -573,6 +895,26 @@ namespace sogen::test
         expected[10] = pixels[1];
         expected[13] = pixels[4];
         EXPECT_EQ(expected, surface.pixels);
+
+        const auto root_allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 8, .height = 3, .pitch = 32});
+        ASSERT_NE(0u, root_allocation);
+        const auto root_backing = dxgk.get_allocation(root_allocation)->backing_memory;
+        std::array<uint32_t, 24> next_frame{};
+        next_frame.fill(0xFF112233);
+        win_emu.memory.write_memory(root_backing, next_frame);
+        win_emu.memory.write_memory(dxgk.get_allocation(allocation)->backing_memory, std::array<uint32_t, 6>{});
+        const dxgk_state::present_request root_request{
+            .window_handle = root.handle, .source_handle = root_allocation, .flags = d3dkmt_present_redirected_flip};
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, root_request));
+        expected.assign(next_frame.begin(), next_frame.end());
+        expected[10] = pixels[1];
+        expected[13] = pixels[4];
+        EXPECT_EQ(expected, surface.pixels);
+
+        parent.style &= ~WS_VISIBLE;
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, root_request));
+        EXPECT_TRUE(std::ranges::equal(next_frame, surface.pixels));
     }
 
     TEST(DxgkSubmissionTest, FlipModelPresentReleasesBoundSemaphoreForSeparatePresentAllocation)
@@ -614,14 +956,14 @@ namespace sogen::test
         syscall.emu.write_memory(binding_info + 0x488, window_handle.bits);
         syscall.emu.write_memory(binding_info + 0x490, semaphore_handle);
         ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtBindCompositionSurface(syscall, composition, 1, 0, 0, binding_info, binding_id));
-        EXPECT_EQ(0u, binding_id.read());
         EXPECT_EQ(2u, syscall.emu.read_memory<uint32_t>(binding_info));
 
         constexpr uint32_t present_count_valid = 0x1000;
         const dxgk_state::present_request request{.window_handle = window_handle.bits,
                                                   .source_handle = present_allocation,
                                                   .vsync = true,
-                                                  .flags = d3dkmt_present_redirected_flip | present_count_valid};
+                                                  .flags = d3dkmt_present_redirected_flip | present_count_valid,
+                                                  .composition_binding_id = binding_id.read()};
 
         ASSERT_TRUE(proc.semaphores.erase(semaphore_handle));
         ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request, composition));

@@ -9,6 +9,9 @@ import 'package:path/path.dart' as p;
 import 'package:xterm/xterm.dart';
 
 import 'game_library.dart';
+import 'gog/gog_http.dart';
+import 'gog/gog_library.dart';
+import 'gog/install_script_registry.dart';
 import 'steam/install_script.dart';
 
 class GuestWindow {
@@ -212,22 +215,19 @@ class GameSession extends ChangeNotifier {
     return started;
   }
 
-  /// Writes the registry values the game's Steam install script sets, as Steam does when it installs the game. Later
+  /// Writes the registry values the game's install script sets, as its store does when it installs the game. Later
   /// sessions start from the registry state the game saved, so its own changes to these values are kept.
   Future<String?> _writeInstallScriptRegistry(Game game, Directory installed) async {
-    final script = File(p.join(installed.path, 'installscript.vdf'));
-    if (!script.existsSync() || (await registryStateFile(game)).existsSync()) {
+    if ((await registryStateFile(game)).existsSync()) {
       return null;
     }
 
     final String? registry;
     try {
-      registry = installScriptRegistry(
-        await script.readAsString(),
-        guestGameDirectory,
-        language: game.source?.language ?? 'english',
-      );
+      registry = await _readInstallScriptRegistry(game, installed);
     } on FormatException {
+      return null;
+    } on GogException {
       return null;
     }
     if (registry == null) {
@@ -238,6 +238,30 @@ class GameSession extends ChangeNotifier {
     await file.parent.create(recursive: true);
     await file.writeAsString(registry);
     return file.path;
+  }
+
+  Future<String?> _readInstallScriptRegistry(Game game, Directory installed) async {
+    final source = game.source;
+    if (source != null && source.store == GogLibrary.store) {
+      final script = File(p.join(installed.path, 'goggame-${source.productId}.script'));
+      return script.existsSync()
+          ? gogInstallScriptRegistry(
+              await script.readAsBytes(),
+              language: source.language,
+              productId: source.productId,
+              guestInstallDirectory: guestGameDirectory,
+            )
+          : null;
+    }
+
+    final script = File(p.join(installed.path, 'installscript.vdf'));
+    return script.existsSync()
+        ? installScriptRegistry(
+            await script.readAsString(),
+            guestGameDirectory,
+            language: source?.language ?? 'english',
+          )
+        : null;
   }
 
   Future<void> stop() {

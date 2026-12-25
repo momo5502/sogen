@@ -9,6 +9,7 @@ namespace sogen::syscalls
                                   emulator_object<CLIENT_ID64> client_id);
     NTSTATUS handle_NtQueryInformationProcess(const syscall_context& c, handle process_handle, uint32_t info_class, uint64_t information,
                                               uint32_t information_length, emulator_object<uint32_t> return_length);
+    DWORD handle_NtUserWaitForInputIdle(const syscall_context& c, uint32_t process_id, DWORD timeout, BOOL shared_wow);
 }
 
 namespace sogen::test
@@ -24,6 +25,8 @@ namespace sogen::test
             process_error open_error{process_error::none};
             mutable size_t explicit_queries{};
             bool ready{};
+            bool input_idle{};
+            bool console_process{};
             std::optional<process_debug_event> event{};
 
             process_open_result open_process(const uint32_t process_id) override
@@ -63,12 +66,20 @@ namespace sogen::test
             process_exit_status_result exit_status(managed_process) const override
             {
                 ++this->explicit_queries;
-                return {};
+                return this->poll_exit_status({});
             }
 
             process_exit_status_result poll_exit_status(managed_process) const override
             {
-                return {.status = this->ready ? std::optional{process_exit{.kind = process_exit_kind::exited, .code = 37}} : std::nullopt};
+                return {.status = this->ready ? std::optional{process_exit{.kind = process_exit_kind::exited, .code = 37}} : std::nullopt,
+                        .input_idle = this->input_idle,
+                        .console_process = this->console_process};
+            }
+
+            void notify_input_idle(bool console) override
+            {
+                this->console_process = console;
+                this->input_idle = !console;
             }
 
             process_memory_result allocate_memory(managed_process, uint64_t, uint64_t, memory_permission, bool, bool) override
@@ -138,6 +149,65 @@ namespace sogen::test
             std::unique_ptr<windows_emulator> emu{};
             uint64_t storage{};
         };
+    }
+
+    TEST_F(ProcessHandleTest, InputIdleDistinguishesConsoleExitAndUnknownPid)
+    {
+        const auto pid = this->manager.identity.process_id;
+        emulator_thread waiter{this->emu->memory};
+        waiter.teb64 = emulator_object<TEB64>{this->emu->memory, this->storage};
+        this->emu->vcpu(0).active_thread = &waiter;
+        const auto last_error = waiter.teb64->field<ULONG>(offsetof(TEB64, LastErrorValue));
+        const auto wait = [&](const uint32_t target, const ULONG expected_error) {
+            last_error.write(0xface);
+            EXPECT_EQ(0xffffffffu, syscalls::handle_NtUserWaitForInputIdle(this->context(), target, 0, FALSE));
+            EXPECT_EQ(expected_error, last_error.read());
+        };
+        wait(999, 0xface);
+        wait(this->emu->process.process_id, 0xface);
+        this->manager.console_process = true;
+        wait(pid, 1471);
+        this->manager.ready = true;
+        wait(pid, 0xface);
+        this->emu->vcpu(0).active_thread = nullptr;
+    }
+
+    TEST_F(ProcessHandleTest, InputIdleWaitRequiresTheFirstMessageWaitAndSurvivesClosingTheHandle)
+    {
+        const auto opened = this->open();
+        const auto pid = this->manager.identity.process_id;
+        auto& threads = this->emu->process.threads;
+        auto* waiter = threads.get(threads.store(emulator_thread{this->emu->memory, this->emu->process, 0, 0, 0x100000, 0, 8, true}));
+        this->emu->vcpu(0).active_thread = waiter;
+        this->emu->synchronize([&] {
+            const auto context = this->context();
+            EXPECT_EQ(0x102u, syscalls::handle_NtUserWaitForInputIdle(context, pid, 0, FALSE));
+            syscalls::handle_NtUserWaitForInputIdle(context, pid, 0xffffffff, FALSE);
+            EXPECT_FALSE(waiter->is_thread_ready(*this->emu));
+            ASSERT_TRUE(this->emu->process.processes.erase(opened));
+            emulator_thread receiver{this->emu->memory};
+            receiver.id = 12;
+            receiver.await_msg_mask = QS_ALLINPUT;
+            EXPECT_FALSE(receiver.is_thread_ready(*this->emu));
+            EXPECT_TRUE(waiter->is_thread_ready(*this->emu));
+            EXPECT_EQ(STATUS_SUCCESS, waiter->pending_status);
+            EXPECT_EQ(0u, syscalls::handle_NtUserWaitForInputIdle(context, pid, 0, FALSE));
+        });
+    }
+
+    TEST_F(ProcessHandleTest, InputIdleDeadlineDoesNotReportSuccessForABusyProcess)
+    {
+        auto& threads = this->emu->process.threads;
+        auto* waiter = threads.get(threads.store(emulator_thread{this->emu->memory, this->emu->process, 0, 0, 0x100000, 0, 8, true}));
+        this->emu->vcpu(0).active_thread = waiter;
+        const auto pid = this->manager.identity.process_id;
+        this->emu->synchronize([&] {
+            syscalls::handle_NtUserWaitForInputIdle(this->context(), pid, 60000, FALSE);
+            ASSERT_TRUE(waiter->await_time);
+            waiter->await_time = this->emu->clock().steady_now() - std::chrono::milliseconds{1};
+            EXPECT_TRUE(waiter->is_thread_ready(*this->emu));
+            EXPECT_EQ(STATUS_TIMEOUT, waiter->pending_status);
+        });
     }
 
     TEST_F(ProcessHandleTest, FirstOpenPreservesInheritance)

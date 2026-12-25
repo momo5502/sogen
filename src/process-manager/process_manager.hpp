@@ -258,6 +258,8 @@ namespace sogen
     {
         std::optional<process_exit> status{};
         process_error error{process_error::none};
+        bool input_idle{};
+        bool console_process{};
 
         explicit operator bool() const
         {
@@ -400,6 +402,10 @@ namespace sogen
         }
 
         virtual void notify_current_process_exit(uint64_t)
+        {
+        }
+
+        virtual void notify_input_idle(bool /*console_process*/ = false)
         {
         }
 
