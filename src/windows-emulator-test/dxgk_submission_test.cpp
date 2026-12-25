@@ -48,8 +48,10 @@ namespace sogen::test
                   offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hLogicalSurface));
     static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hCompSurf) ==
                   offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hCompSurf));
+#if defined(NTDDI_WIN11_GE) && WDK_NTDDI_VERSION >= NTDDI_WIN11_GE
     static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hSyncObject) ==
                   offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hSyncObject));
+#endif
 #endif
 
     namespace

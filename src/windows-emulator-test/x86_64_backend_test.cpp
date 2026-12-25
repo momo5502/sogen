@@ -314,9 +314,12 @@ namespace sogen::test
 
     TEST_F(X8664BackendTest, CpuidReportsBasicLeavesAndSse2)
     {
-        if (!host_is_x86_64 && get_x86_64_emulator_backend_from_environment() == backend_type::icicle)
+        if constexpr (!host_is_x86_64)
         {
-            GTEST_SKIP() << "The " << machine->get_name() << " backend only describes the host processor on x86-64 hosts";
+            if (get_x86_64_emulator_backend_from_environment() == backend_type::icicle)
+            {
+                GTEST_SKIP() << "The " << machine->get_name() << " backend only describes the host processor on x86-64 hosts";
+            }
         }
 
         constexpr uint32_t sse2 = 1u << 26;
