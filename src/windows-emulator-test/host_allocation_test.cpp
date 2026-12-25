@@ -32,6 +32,8 @@ namespace sogen::test
             std::vector<host_reserved_range> claimed_ranges{};
             std::vector<guest_address_range> released_ranges{};
             bool requires_host_identity{};
+            bool stays_in_place{};
+            bool maps_only_at_source{};
             std::optional<uint64_t> mapped_host_address{};
             void* mapped_host_pointer{};
             std::optional<uint64_t> placement_offset{};
@@ -118,6 +120,10 @@ namespace sogen::test
 
             bool map_host_memory(const uint64_t address, size_t, void* host_pointer, memory_permission) override
             {
+                if (this->maps_only_at_source && address != reinterpret_cast<uint64_t>(host_pointer))
+                {
+                    return false;
+                }
                 this->mapped_host_address = address;
                 this->mapped_host_pointer = host_pointer;
                 return true;
@@ -126,6 +132,11 @@ namespace sogen::test
             bool host_memory_mapping_requires_identity() const override
             {
                 return this->requires_host_identity;
+            }
+
+            bool host_memory_can_stay_in_place() const override
+            {
+                return this->stays_in_place;
             }
 
             uint64_t host_placement_address(const uint64_t address) const override
@@ -280,6 +291,65 @@ namespace sogen::test
         ASSERT_EQ(host.claimed_ranges.size(), 1u);
         ASSERT_EQ(host.claimed_ranges.front().address, address);
         ASSERT_EQ(host.claimed_ranges.front().size, size);
+    }
+
+    TEST(HostAllocationTest, InPlaceFallbackStaysWithinHighestAddress)
+    {
+        fake_host_memory host{};
+        host.maps_only_at_source = true;
+        host.stays_in_place = true;
+        memory_manager mm{host};
+
+        constexpr size_t size = 0x2000;
+        constexpr uint64_t highest = 0xFFFFFFFF;
+
+        void* const in_bounds = reinterpret_cast<void*>(0x10000000ull);
+        EXPECT_EQ(mm.allocate_host_memory(size, in_bounds, memory_permission::read_write, highest), reinterpret_cast<uint64_t>(in_bounds));
+
+        void* const above_highest = reinterpret_cast<void*>(0x100000000ull);
+        EXPECT_EQ(mm.allocate_host_memory(size, above_highest, memory_permission::read_write, highest), 0u);
+    }
+
+    TEST(HostAllocationTest, FailedPlaceholderReplacementPreservesTheSplitEntry)
+    {
+        fake_host_memory host{};
+        host.maps_only_at_source = true;
+        memory_manager mm{host};
+
+        // A 32-bit WASM host pointer cannot round-trip a >4 GiB guest address, so a default high base
+        // truncates and the fake's maps-only-at-source check would reject the in-place replace below.
+        constexpr uint64_t base = 0x10000000;
+        ASSERT_TRUE(mm.allocate_memory(base, 0x20000, memory_permission::read_write, true, memory_region_kind::placeholder));
+        ASSERT_EQ(mm.get_region_kind(base), memory_region_kind::placeholder);
+
+        constexpr uint64_t piece = 0x1000;
+        ASSERT_TRUE(mm.split_placeholder(base, piece));
+        const uint64_t tail = base + piece;
+        const auto tail_length = mm.get_region_info(tail).allocation_length;
+        ASSERT_EQ(mm.get_region_kind(tail), memory_region_kind::placeholder);
+
+        void* const unmappable = reinterpret_cast<void*>(tail + 0x40000000ull);
+        EXPECT_FALSE(mm.replace_placeholder_with_host_memory(tail, tail_length, unmappable, memory_permission::read_write));
+        EXPECT_EQ(mm.get_region_kind(tail), memory_region_kind::placeholder);
+        EXPECT_EQ(mm.get_region_info(tail).allocation_length, tail_length);
+
+        EXPECT_TRUE(mm.replace_placeholder_with_host_memory(base, piece, reinterpret_cast<void*>(base), memory_permission::read_write));
+        EXPECT_NE(mm.get_region_kind(base), memory_region_kind::placeholder);
+    }
+
+    TEST(HostAllocationTest, PlaceholderCommitReportsConflictWhenTheBackendLostTheRange)
+    {
+        fake_host_memory host{};
+        memory_manager mm{host};
+
+        constexpr uint64_t size = 0x10000;
+        const uint64_t base = mm.allocate_memory(size, memory_permission::read_write, true, 0, memory_region_kind::placeholder);
+        ASSERT_NE(base, 0u);
+        ASSERT_EQ(mm.get_region_kind(base), memory_region_kind::placeholder);
+
+        host.arriving_range = host_reserved_range{.address = base, .size = size};
+        EXPECT_FALSE(mm.replace_placeholder(base, size, memory_permission::read_write, true));
+        EXPECT_EQ(mm.get_region_kind(base), memory_region_kind::placeholder);
     }
 
     TEST(HostAllocationTest, PlacedHostMemoryNeedsBackendPlacement)

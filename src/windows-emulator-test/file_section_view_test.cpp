@@ -114,14 +114,7 @@ namespace sogen::test
 
                 write_host_file(this->directory / "data.bin", data_file_bytes(0, data_file_size));
 
-                emulator_interfaces interfaces{};
-                interfaces.audio = std::make_unique<null_audio_backend>();
-                interfaces.console = std::make_unique<null_console_backend>();
-                interfaces.ui = std::make_unique<null_ui_backend>();
-                this->emu = std::make_unique<windows_emulator>(
-                    create_x86_64_emulator_from_environment(),
-                    emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false},
-                    emulator_callbacks{}, std::move(interfaces));
+                this->emu = create_section_test_emulator();
                 this->emu->file_sys.map(windows_path{'x', {}}, this->directory, filesystem_mode::read_write);
                 this->storage = this->emu->memory.allocate_memory(0x1000, memory_permission::read_write);
             }

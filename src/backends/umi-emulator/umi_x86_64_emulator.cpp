@@ -7,6 +7,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <string>
 #include <map>
 #include <memory>
@@ -16,6 +17,8 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+
+#include <utils/shared_host_buffer.hpp>
 
 #ifdef _WIN32
 #include <intrin.h>
@@ -1347,6 +1350,13 @@ namespace sogen::umi
             hooks.reset();
 
             this->cpus_.clear();
+#ifdef _WIN32
+            for (const auto& entry : this->aliased_host_mappings_)
+            {
+                const auto address = entry.first;
+                utils::shared_host_buffer::unmap_alias(reinterpret_cast<void*>(address));
+            }
+#endif
             umi_engine_destroy(this->engine_);
         }
 
@@ -1530,7 +1540,11 @@ namespace sogen::umi
 
         bool host_memory_mapping_requires_identity() const override
         {
+#ifdef _WIN32
+            return false;
+#else
             return true;
+#endif
         }
 
         bool host_memory_can_stay_in_place() const override
@@ -1544,6 +1558,51 @@ namespace sogen::umi
                    umi_map_external(this->engine_, address, size, to_umi_permissions(permissions)) == result_ok;
         }
 
+#ifdef _WIN32
+        uint64_t shared_host_memory_conflict_end(const uint64_t address, const size_t size) const override
+        {
+            // Windows retains a whole reservation while any part is live. A guest-free hole inside it
+            // can be committed again, but cannot host the placeholder required by MapViewOfFile3.
+            uint64_t end{};
+            umi_owned_ranges(
+                this->engine_, address, address + size, [](void* user, uint64_t, const uint64_t hi) { *static_cast<uint64_t*>(user) = hi; },
+                &end);
+            return end;
+        }
+
+        bool map_shared_host_memory(const uint64_t address, const size_t size, const utils::shared_host_buffer& buffer, const size_t offset,
+                                    const memory_permission permissions) override
+        {
+            if (size == 0 || address > std::numeric_limits<uint64_t>::max() - size)
+            {
+                return false;
+            }
+            const std::scoped_lock lock(this->aliased_host_mappings_mutex_);
+            const auto [entry, inserted] =
+                this->aliased_host_mappings_.try_emplace(address, aliased_host_mapping{.size = size, .remaining = size});
+            if (!inserted)
+            {
+                return false;
+            }
+
+            umi_release(this->engine_, address, size);
+            if (!buffer.map_alias(reinterpret_cast<void*>(address), offset, size))
+            {
+                this->aliased_host_mappings_.erase(entry);
+                this->restore_released_range(address, size);
+                return false;
+            }
+            if (umi_map_external(this->engine_, address, size, to_umi_permissions(permissions)) != result_ok)
+            {
+                utils::shared_host_buffer::unmap_alias(reinterpret_cast<void*>(address));
+                this->aliased_host_mappings_.erase(entry);
+                this->restore_released_range(address, size);
+                return false;
+            }
+            return true;
+        }
+#endif
+
         void unmap_memory(const uint64_t address, const size_t size) override
         {
             if (inside_host_shared(address, size))
@@ -1555,6 +1614,9 @@ namespace sogen::umi
             {
                 throw std::runtime_error("Failed to unmap memory");
             }
+#ifdef _WIN32
+            this->release_aliased_host_mappings(address, size);
+#endif
         }
 
         void apply_memory_protection(const uint64_t address, const size_t size, const memory_permission permissions) override
@@ -1643,6 +1705,25 @@ namespace sogen::umi
                 throw host_memory_collision();
             }
         }
+
+        // map_shared_host_memory must answer bool, so reclaiming the range it released cannot throw the way
+        // reserve_guest_address_range does: a concurrent host allocation taking the freed range loses it, not the caller.
+        void restore_released_range(const uint64_t address, const size_t size) noexcept
+        {
+            (void)umi_reserve(this->engine_, address, size);
+        }
+
+#ifdef _WIN32
+        void reserve_guest_placeholder(const uint64_t address, const size_t size) override
+        {
+            // A guest can split a placeholder and replace either half. VirtualFree releases only whole reservations.
+            constexpr size_t granule = 0x10000;
+            for (size_t offset = 0; offset < size; offset += granule)
+            {
+                this->reserve_guest_address_range(address + offset, std::min(granule, size - offset));
+            }
+        }
+#endif
 
         void release_guest_address_range(const uint64_t address, const uint64_t size) override
         {
@@ -1777,6 +1858,47 @@ namespace sogen::umi
 
       private:
         umi_engine* engine_{};
+#ifdef _WIN32
+        struct aliased_host_mapping
+        {
+            size_t size{};
+            size_t remaining{};
+        };
+
+        std::mutex aliased_host_mappings_mutex_{};
+        std::map<uint64_t, aliased_host_mapping> aliased_host_mappings_{};
+
+        void release_aliased_host_mappings(const uint64_t address, const size_t size)
+        {
+            const std::scoped_lock lock(this->aliased_host_mappings_mutex_);
+            const auto end = range_end(address, size);
+            auto entry = this->aliased_host_mappings_.upper_bound(address);
+            if (entry != this->aliased_host_mappings_.begin())
+            {
+                --entry;
+            }
+            while (entry != this->aliased_host_mappings_.end() && entry->first < end)
+            {
+                const auto base = entry->first;
+                const auto stop = base + entry->second.size;
+                if (stop <= address)
+                {
+                    ++entry;
+                    continue;
+                }
+                entry->second.remaining -= std::min(stop, end) - std::max(base, address);
+                if (entry->second.remaining == 0)
+                {
+                    utils::shared_host_buffer::unmap_alias(reinterpret_cast<void*>(base));
+                    entry = this->aliased_host_mappings_.erase(entry);
+                }
+                else
+                {
+                    ++entry;
+                }
+            }
+        }
+#endif
         std::vector<std::unique_ptr<umi_cpu>> cpus_{};
 
         mutable std::mutex hooks_mutex_{};

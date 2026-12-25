@@ -967,6 +967,8 @@ namespace sogen
         uint32_t handle_NtGdiGetBoundsRect(const syscall_context& c, hdc dc, emulator_pointer rect, uint32_t flags);
         uint32_t handle_NtGdiComputeXformCoefficients(const syscall_context& c, hdc dc);
         BOOL handle_NtGdiFlush(const syscall_context& c);
+        BOOL handle_NtGdiBeginGdiRendering(const syscall_context& c, uint32_t bitmap, BOOL discard, uint32_t device);
+        BOOL handle_NtGdiEndGdiRendering(const syscall_context& c, uint32_t bitmap, BOOL discard, emulator_pointer output, uint32_t device);
         uint64_t handle_NtGdiCreateSolidBrush(const syscall_context& c, uint32_t color, uint64_t unused);
         uint64_t handle_NtGdiCreatePatternBrushInternal(const syscall_context& c, handle bitmap, uint32_t unused);
         uint64_t handle_NtGdiCreatePen(const syscall_context& c, uint32_t style, uint32_t width, uint32_t color);
@@ -1058,6 +1060,7 @@ namespace sogen
         int32_t handle_NtGdiCombineRgn(const syscall_context& c, handle destination, handle first_source, handle second_source,
                                        int32_t mode);
         int32_t handle_NtGdiGetRandomRgn(const syscall_context& c, hdc dc, uint64_t region, LONG index);
+        int32_t handle_NtGdiGetRgnBox(const syscall_context& c, handle region, emulator_pointer output);
         uint32_t handle_NtGdiGetRegionData(const syscall_context& c, handle hrgn, ULONG buffer_size, emulator_pointer region_data);
         int32_t handle_NtGdiGetAppClipBox(const syscall_context& c, hdc dc, emulator_object<RECT> rect);
         int32_t handle_NtGdiExcludeClipRect(const syscall_context& c, hdc dc, LONG x_left, LONG y_top, LONG x_right, LONG y_bottom);
@@ -1070,6 +1073,8 @@ namespace sogen
         uint32_t handle_NtGdiGetGlyphIndicesW(const syscall_context& c, hdc dc, emulator_pointer text, int32_t char_count,
                                               emulator_pointer glyph_indices, uint32_t flags);
         BOOL handle_NtGdiPolyPolyDraw();
+        BOOL handle_NtGdiGradientFill(const syscall_context& c, hdc dc, emulator_pointer vertices, ULONG vertex_count,
+                                      emulator_pointer mesh, ULONG mesh_count, ULONG mode);
         BOOL handle_NtGdiPatBlt(const syscall_context& c, hdc dc, LONG x, LONG y, LONG width, LONG height, DWORD rop);
         COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
         COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
@@ -1171,6 +1176,7 @@ namespace sogen
             const syscall_context& c, emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU> signal_desc);
 
         // syscalls/composition.cpp:
+        NTSTATUS handle_NtDCompositionGetFrameStatistics(const syscall_context& c, emulator_pointer statistics, emulator_pointer details);
         NTSTATUS handle_NtCreateCompositionSurfaceHandle(const syscall_context& c,
                                                          emulator_object<OBJECT_ATTRIBUTES<EmulatorTraits<Emu64>>> object_attributes,
                                                          ACCESS_MASK desired_access, emulator_object<handle> surface_handle);
@@ -2075,6 +2081,8 @@ namespace sogen
         add_handler(NtGdiGetBoundsRect);
         add_handler(NtGdiComputeXformCoefficients);
         add_handler(NtGdiFlush);
+        add_handler(NtGdiBeginGdiRendering);
+        add_handler(NtGdiEndGdiRendering);
         add_handler(NtGdiCreateSolidBrush);
         add_handler(NtGdiCreatePatternBrushInternal);
         add_handler(NtGdiCreatePen);
@@ -2123,6 +2131,7 @@ namespace sogen
         add_handler(NtGdiEqualRgn);
         add_handler(NtGdiCombineRgn);
         add_handler(NtGdiGetRandomRgn);
+        add_handler(NtGdiGetRgnBox);
         add_handler(NtGdiGetRegionData);
         add_handler(NtGdiGetAppClipBox);
         add_handler(NtGdiExcludeClipRect);
@@ -2133,6 +2142,7 @@ namespace sogen
         add_handler(NtGdiLineTo);
         add_handler(NtGdiRectangle);
         add_handler(NtGdiPolyPolyDraw);
+        add_handler(NtGdiGradientFill);
         add_handler(NtGdiPatBlt);
         add_handler(NtGdiBitBlt);
         add_handler(NtGdiStretchBlt);
@@ -2523,6 +2533,7 @@ namespace sogen
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromGpu);
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromGpu2);
         add_handler(NtGdiDdDDISignalSynchronizationObjectFromCpu);
+        add_handler(NtDCompositionGetFrameStatistics);
         add_handler(NtCreateCompositionSurfaceHandle);
         add_handler(NtBindCompositionSurface);
         add_handler(NtUnBindCompositionSurface);

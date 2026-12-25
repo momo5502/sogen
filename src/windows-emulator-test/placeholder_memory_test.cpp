@@ -32,14 +32,7 @@ namespace sogen::test
           protected:
             void SetUp() override
             {
-                emulator_interfaces interfaces{};
-                interfaces.ui = std::make_unique<null_ui_backend>();
-                interfaces.audio = std::make_unique<null_audio_backend>();
-                interfaces.console = std::make_unique<null_console_backend>();
-                this->emu = std::make_unique<windows_emulator>(
-                    create_x86_64_emulator_from_environment(),
-                    emulator_settings{.disable_logging = true, .emulation_root = get_emulator_root(), .load_registry = false},
-                    emulator_callbacks{}, std::move(interfaces));
+                this->emu = create_section_test_emulator();
                 this->storage = this->emu->memory.allocate_memory(0x10000, memory_permission::read_write);
             }
 

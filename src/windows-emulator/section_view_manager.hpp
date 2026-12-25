@@ -123,7 +123,7 @@ namespace sogen
         std::map<uint64_t, std::vector<basic_memory_region<nt_memory_permission>>> restored_protections_{};
 
         std::map<uint64_t, view>::const_iterator find_view(uint64_t address) const;
-        static void alias_view(memory_manager& memory, uint64_t address, const view& mapped, uint8_t* host_memory,
+        static void alias_view(memory_manager& memory, uint64_t address, const view& mapped, const utils::shared_host_buffer& host_memory,
                                const std::u16string& file_name, std::span<const basic_memory_region<nt_memory_permission>> protections);
 
         void drop_reference(std::map<uint64_t, storage>::iterator entry);
