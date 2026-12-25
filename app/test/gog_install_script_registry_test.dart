@@ -90,6 +90,20 @@ void main() {
     expect(registry, isNot(contains('Support')));
   });
 
+  test('escapes line breaks in value names and data', () {
+    final registry = _registry([
+      _setRegistry({
+        'root': 'HKEY_CURRENT_USER',
+        'subkey': r'Software\Example Game',
+        'valueName': 'Two\nlines',
+        'valueType': 'string',
+        'valueData': 'first\r\nsecond',
+      }),
+    ]);
+
+    expect(registry, contains(r'"Two\nlines"="first\r\nsecond"'));
+  });
+
   test('a script that changes only files sets nothing', () {
     expect(
       _registry([
