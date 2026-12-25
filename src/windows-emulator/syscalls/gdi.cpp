@@ -7082,7 +7082,8 @@ namespace sogen
             }
 
             (void)handle_NtGdiFlush(c);
-            int32_t ox{}, oy{};
+            int32_t ox{};
+            int32_t oy{};
             uint32_t present{};
             gdi::clip_region visible{};
             auto* surface = resolve_dc_draw_target(c, dc, ox, oy, present, visible);
