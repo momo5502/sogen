@@ -24,7 +24,7 @@ namespace sogen
                     return STATUS_NOT_SUPPORTED;
                 }
 
-                const auto read = [&](size_t offset, void* data, size_t size) {
+                const auto read = [&](uint64_t offset, void* data, size_t size) {
                     return offset <= c.send_buffer_length && size <= c.send_buffer_length - offset &&
                            win_emu.memory.try_read_memory(c.send_buffer + offset, data, size);
                 };
