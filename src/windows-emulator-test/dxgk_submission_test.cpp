@@ -404,6 +404,8 @@ namespace sogen::test
         std::array<uint8_t, 60> outputs{};
         outputs.fill(0xA5);
         win_emu.memory.write_memory(statistics, outputs);
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtDCompositionGetFrameStatistics(c, 0, details));
+        EXPECT_EQ(outputs, win_emu.memory.read_memory<decltype(outputs)>(statistics));
         EXPECT_EQ(STATUS_ACCESS_DENIED, syscalls::handle_NtDCompositionGetFrameStatistics(c, statistics, details));
         EXPECT_EQ(outputs, win_emu.memory.read_memory<decltype(outputs)>(statistics));
         EXPECT_EQ(STATUS_ACCESS_DENIED, syscalls::handle_NtDCompositionGetFrameStatistics(c, statistics, 0));
