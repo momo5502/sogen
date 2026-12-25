@@ -31,6 +31,7 @@ namespace sogen::syscalls
     NTSTATUS handle_NtDeleteValueKey(const syscall_context& c, handle key_handle,
                                      emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> value_name);
     NTSTATUS handle_NtDeleteKey(const syscall_context& c, handle key_handle);
+    NTSTATUS handle_NtFlushKey(const syscall_context& c, handle key_handle);
     NTSTATUS handle_NtEnumerateKey(const syscall_context& c, handle key_handle, ULONG index, KEY_INFORMATION_CLASS key_information_class,
                                    uint64_t key_information, ULONG length, emulator_object<ULONG> result_length);
     NTSTATUS handle_NtEnumerateValueKey(const syscall_context& c, handle key_handle, ULONG index,
@@ -1711,5 +1712,22 @@ namespace sogen::test
         EXPECT_EQ(full_class_offset, result_length);
         EXPECT_EQ(0xFFFFFFFFu, read_header<KEY_FULL_INFORMATION>(output).ClassOffset);
         EXPECT_EQ(0u, read_header<KEY_FULL_INFORMATION>(output).ClassLength);
+    }
+
+    TEST_F(RegistrySyscallTest, FlushKeyRejectsUnknownHandlesAndDeletedKeys)
+    {
+        constexpr std::u16string_view path = uR"(\Registry\Machine\Software\Vendor\Flushed)";
+        handle first{};
+        ULONG disposition{};
+        ASSERT_EQ(STATUS_SUCCESS, this->create_key(path, first, disposition));
+
+        handle second{};
+        ASSERT_EQ(STATUS_SUCCESS, this->open_key(path, second));
+
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtFlushKey(this->context(), first));
+        EXPECT_EQ(STATUS_INVALID_HANDLE, syscalls::handle_NtFlushKey(this->context(), handle{.bits = 0x1234}));
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDeleteKey(this->context(), first));
+        EXPECT_EQ(STATUS_KEY_DELETED, syscalls::handle_NtFlushKey(this->context(), second));
     }
 } // namespace sogen::test

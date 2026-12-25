@@ -371,6 +371,7 @@ namespace sogen
         NTSTATUS handle_NtDeleteValueKey(const syscall_context& c, handle key_handle,
                                          emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>> value_name);
         NTSTATUS handle_NtDeleteKey(const syscall_context& c, handle key_handle);
+        NTSTATUS handle_NtFlushKey(const syscall_context& c, handle key_handle);
         NTSTATUS handle_NtNotifyChangeKey(const syscall_context& c, handle key_handle, handle event, uint64_t apc_routine,
                                           uint64_t apc_context, uint64_t io_status_block, ULONG completion_filter, BOOLEAN watch_tree,
                                           uint64_t buffer, ULONG buffer_size, BOOLEAN asynchronous);
@@ -2198,6 +2199,7 @@ namespace sogen
         add_handler(NtSetValueKey);
         add_handler(NtDeleteValueKey);
         add_handler(NtDeleteKey);
+        add_handler(NtFlushKey);
         add_handler(NtNotifyChangeKey);
         add_handler(NtNotifyChangeMultipleKeys);
         add_handler(NtCreateRegistryTransaction);

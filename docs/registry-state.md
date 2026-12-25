@@ -30,7 +30,7 @@ locking; dangling or subsequently substituted symlinks are rejected.
 Saves use a newly created sibling temporary file, check all writes and flushing, then
 atomically replace the destination. A failed save preserves the previous state. This is
 clean-exit persistence; periodic checkpoints, power-loss recovery and concurrent-writer
-merging are not provided.
+merging are not provided. A guest `NtFlushKey` succeeds but does not save the state file.
 
 ## Guest code pages
 
