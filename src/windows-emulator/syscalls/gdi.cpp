@@ -7033,12 +7033,6 @@ namespace sogen
             constexpr ULONG horizontal = 0;
             constexpr ULONG vertical = 1;
             constexpr ULONG triangle = 2;
-            constexpr uint32_t max_vertices = 0x271000;
-            if (!dc || !vertices || !mesh || mode > triangle || !vertex_count || !mesh_count || vertex_count > max_vertices)
-            {
-                set_guest_last_error(c, k_error_invalid_parameter);
-                return FALSE;
-            }
 
             struct vertex
             {
@@ -7048,15 +7042,34 @@ namespace sogen
 
             static_assert(sizeof(vertex) == 16);
             const size_t stride = mode == triangle ? 3 : 2;
-            constexpr size_t max_bytes = max_vertices * sizeof(vertex);
-            if (mesh_count > (max_bytes - vertex_count * sizeof(vertex)) / (stride * sizeof(uint32_t)))
+            constexpr uint64_t max_bytes = 0x2710000;
+            const auto bytes =
+                static_cast<uint64_t>(vertex_count) * sizeof(vertex) + static_cast<uint64_t>(mesh_count) * stride * sizeof(uint32_t);
+            if (!dc || !vertices || !mesh || mode > triangle || !vertex_count || !mesh_count || bytes > max_bytes)
             {
-                constexpr DWORD k_error_not_enough_memory = 8;
+                set_guest_last_error(c, k_error_invalid_parameter);
+                return FALSE;
+            }
+
+            constexpr DWORD k_error_not_enough_memory = 8;
+            if (bytes == max_bytes)
+            {
+                // Win32k accepts this size during argument validation but rejects it at allocation.
                 set_guest_last_error(c, k_error_not_enough_memory);
                 return FALSE;
             }
-            std::vector<vertex> points(vertex_count);
-            std::vector<uint32_t> indices(mesh_count * stride);
+            std::vector<vertex> points;
+            std::vector<uint32_t> indices;
+            try
+            {
+                points.resize(vertex_count);
+                indices.resize(mesh_count * stride);
+            }
+            catch (const std::bad_alloc&)
+            {
+                set_guest_last_error(c, k_error_not_enough_memory);
+                return FALSE;
+            }
             if (!c.emu.try_read_memory(vertices, points.data(), points.size() * sizeof(vertex)) ||
                 !c.emu.try_read_memory(mesh, indices.data(), indices.size() * sizeof(uint32_t)))
             {

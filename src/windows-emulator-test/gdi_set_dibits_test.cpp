@@ -358,15 +358,24 @@ namespace sogen::test
         this->emu.memory.write_memory(vertices, std::array<uint32_t, 4>{0, 0, 0xff00, 0});
         this->emu.memory.write_memory(vertices + (count - 1) * 16, std::array<uint32_t, 4>{1, 1, 0xff00, 0});
         this->emu.memory.write_memory(this->bits, std::array<uint32_t, 2>{0, count - 1});
-        const auto draw = [&](const ULONG points, const ULONG rectangles) {
-            return syscalls::handle_NtGdiGradientFill(this->context(), this->dc, vertices, points, this->bits, rectangles, 0);
+        const auto draw = [&](const ULONG points, const ULONG meshes, const ULONG mode) {
+            return syscalls::handle_NtGdiGradientFill(this->context(), this->dc, vertices, points, this->bits, meshes, mode);
         };
-        ASSERT_TRUE(draw(count, 1));
+        ASSERT_TRUE(draw(count, 1, 0));
         EXPECT_EQ(0x0000ffu, syscalls::handle_NtGdiGetPixel(this->context(), this->dc, 0, 0));
-        EXPECT_FALSE(draw(0x271001, 1));
-        EXPECT_EQ(87u, this->emu.vcpu(0).active_thread->teb64->read().LastErrorValue);
-        EXPECT_FALSE(draw(0x271000, 1));
-        EXPECT_EQ(8u, this->emu.vcpu(0).active_thread->teb64->read().LastErrorValue);
+        const auto expect_error = [&](const ULONG points, const ULONG meshes, const ULONG mode, const DWORD error) {
+            this->emu.vcpu(0).active_thread->teb64->access([](TEB64& teb) { teb.LastErrorValue = 0; });
+            EXPECT_FALSE(draw(points, meshes, mode));
+            EXPECT_EQ(error, this->emu.vcpu(0).active_thread->teb64->read().LastErrorValue);
+        };
+        expect_error(0x270FFF, 2, 0, 8);
+        expect_error(0x270FFF, 3, 0, 87);
+        expect_error(0x270FFD, 4, 2, 8);
+        expect_error(0x270FFD, 5, 2, 87);
+        expect_error(0x271000, 1, 0, 87);
+        expect_error(0x271001, 1, 0, 87);
+        expect_error(0x80000000u, 1, 0, 87);
+        expect_error(2, 0x80000000u, 0, 87);
     }
 
     TEST_F(GdiSetDIBitsTest, GradientMeshesWriteOnlyCoveredPixelsToPitchedMemory)
