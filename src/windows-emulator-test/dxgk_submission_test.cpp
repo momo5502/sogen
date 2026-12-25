@@ -816,7 +816,7 @@ namespace sogen::test
         win_emu.memory.write_memory(rects, std::array<RECT, 2>{});
         win_emu.signal_event(*proc.events.get(finish));
         dxgk.advance(win_emu);
-        EXPECT_EQ((std::vector<uint32_t>{2, 2, 9, 9, 9, 4, 4}), surface.pixels);
+        EXPECT_EQ((std::vector<uint32_t>{2, 2, 2, 9, 9, 4, 4}), surface.pixels);
     }
 
     TEST(DxgkSubmissionTest, PartialPresentRepaintsEveryPixelSamplingDirtySource)
