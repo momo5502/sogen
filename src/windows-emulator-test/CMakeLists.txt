@@ -134,4 +134,8 @@ sogen_strip_target(windows-emulator-test)
 sogen_enable_hypervisor_entitlement(windows-emulator-test)
 sogen_target_skip_clang_tidy(windows-emulator-test)
 
+if(SOGEN_ENABLE_CLANG_TIDY)
+  set_property(TARGET windows-emulator-test PROPERTY EXCLUDE_FROM_ALL ON)
+endif()
+
 target_precompile_headers(windows-emulator-test PRIVATE std_include.hpp)
