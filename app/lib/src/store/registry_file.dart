@@ -46,7 +46,8 @@ class RegistryFileBuilder {
     return '${path.substring(0, machineSoftware.length)}WOW6432Node\\${path.substring(machineSoftware.length)}';
   }
 
-  static String _escape(String text) => text.replaceAll(r'\', r'\\').replaceAll('"', r'\"');
+  static String _escape(String text) =>
+      text.replaceAll(r'\', r'\\').replaceAll('"', r'\"').replaceAll('\r', r'\r').replaceAll('\n', r'\n');
 
   static String _hex(List<int> bytes) => bytes.map((byte) => byte.toRadixString(16).padLeft(2, '0')).join(',');
 }
