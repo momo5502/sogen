@@ -74,7 +74,7 @@ namespace sogen
                 const auto [previous_count, released] = entry->release(1);
                 if (released)
                 {
-                    win_emu.wake_idle_vcpus(release_semaphore_units(*entry, previous_count));
+                    win_emu.wake_idle_vcpus(release_semaphore_units(win_emu, *entry, previous_count));
                 }
             }
             proc.release_object(reference);

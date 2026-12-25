@@ -828,6 +828,38 @@ namespace sogen::test
         EXPECT_EQ(0x33u, this->key(0).read());
     }
 
+    TEST_F(IoCompletionWaiterTest, FinishedRequestDeliversThePacketOfItsClosedEvent)
+    {
+        struct event_closing_device : stateless_device
+        {
+            handle request_event{};
+
+            NTSTATUS io_control(windows_emulator& win_emu, const io_device_context&) override
+            {
+                return win_emu.process.events.erase(this->request_event) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
+            }
+        };
+
+        auto& waiter = this->new_thread();
+        auto& events = this->emu->process.events;
+        event_closing_device device{};
+        device.request_event = events.store(event{});
+        io_device_context request{this->emu->memory};
+        request.io_status_block.set_address(this->storage + 0x900);
+        request.event = events.reference_of(device.request_event).value();
+
+        const auto packet = this->emu->process.wait_completion_packets.store(wait_completion_packet{});
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtAssociateWaitCompletionPacket(this->context_of(waiter), packet, this->port, device.request_event, 0x33,
+                                                                   0x44, STATUS_SUCCESS, 0, {this->emu->memory}));
+        ASSERT_EQ(STATUS_SUCCESS, this->remove(waiter, 0));
+
+        EXPECT_EQ(STATUS_SUCCESS, this->emu->synchronize([&] { return device.execute_ioctl(*this->emu, request); }));
+        EXPECT_FALSE(waiter.await_io_completion.has_value());
+        EXPECT_EQ(0x33u, this->key(0).read());
+        EXPECT_EQ(nullptr, events.get_by_index(request.event.index));
+    }
+
     namespace
     {
         // One wait packet on the fixture's port that moves between two notification events (they stay signaled once set,
