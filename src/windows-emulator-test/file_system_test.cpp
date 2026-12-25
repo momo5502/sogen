@@ -281,6 +281,20 @@ namespace sogen::test
         EXPECT_EQ(STATUS_SUCCESS, fs.remove(writable));
     }
 
+    TEST_F(FileSystemTest, NestedDirectoriesRespectMountsAndRejectFileAncestors)
+    {
+        file_system fs{this->root, filesystem_mode::read_only};
+        fs.map(windows_path{u"C:\\mnt"}, this->root / "mapped", filesystem_mode::read_write);
+
+        const windows_path directory{u"C:\\mnt\\parent\\child"};
+        EXPECT_EQ(STATUS_SUCCESS, fs.create_directories(directory));
+        EXPECT_EQ(STATUS_SUCCESS, fs.create_directories(directory));
+        EXPECT_TRUE(std::filesystem::is_directory(this->root / "mapped" / "parent" / "child"));
+        EXPECT_EQ(STATUS_OBJECT_PATH_NOT_FOUND, fs.create_directories(windows_path{u"C:\\mnt\\x.txt\\child"}));
+        EXPECT_EQ(STATUS_ACCESS_DENIED, fs.create_directories(windows_path{u"C:\\parent\\child"}));
+        EXPECT_FALSE(std::filesystem::exists(this->root / "c" / "parent"));
+    }
+
     TEST_F(FileSystemTest, CopyOnWriteRootKeepsChangesInItsLayerAcrossInstances)
     {
         const auto layer = this->root / "layer";

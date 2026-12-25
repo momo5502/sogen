@@ -72,6 +72,7 @@ namespace sogen
         open_result open(const windows_path& path, const std::u16string& mode);
         open_result open_read(const windows_path& path) const;
         NTSTATUS create_directory(const windows_path& path);
+        NTSTATUS create_directories(const windows_path& path);
         NTSTATUS rename(const windows_path& from, const windows_path& to);
         NTSTATUS remove(const windows_path& path);
 
