@@ -700,6 +700,8 @@ namespace sogen
             std::vector<uint32_t> queue_families{};
             // The capabilities of every family of the physical device, by index.
             std::vector<VkQueueFlags> queue_family_flags{};
+            // The driver leaves it to the caller to keep viewports and scissors within this limit.
+            uint32_t max_viewports{};
             // The driver lacks these features although the guest was told otherwise; shaders are rewritten.
             bool strip_clip_distance{};
             bool strip_cull_distance{};
@@ -6191,6 +6193,12 @@ namespace sogen
         data.queue_family_index = primary_family;
         data.present_fences = present_fences;
         data.bc_emulation = bc_emulation;
+        if (instance->second.get_physical_device_properties)
+        {
+            VkPhysicalDeviceProperties properties{};
+            instance->second.get_physical_device_properties(pd->second.handle, &properties);
+            data.max_viewports = properties.limits.maxViewports;
+        }
         for (const auto& family : impl::get_queue_families(instance->second, pd->second.handle))
         {
             data.queue_family_flags.push_back(family.queueFlags);
@@ -12968,6 +12976,10 @@ namespace sogen
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
+        if (uint64_t{first} + viewports.size() > dev->second.max_viewports)
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
 
         std::vector<VkViewport> entries(viewports.size());
         for (size_t i = 0; i < viewports.size(); ++i)
@@ -13009,6 +13021,10 @@ namespace sogen
         }
         const auto dev = this->impl_->devices.find(cb->second.device_id);
         if (dev == this->impl_->devices.end())
+        {
+            return VK_ERROR_INITIALIZATION_FAILED;
+        }
+        if (uint64_t{first} + scissors.size() > dev->second.max_viewports)
         {
             return VK_ERROR_INITIALIZATION_FAILED;
         }
