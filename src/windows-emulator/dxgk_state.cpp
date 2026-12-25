@@ -4,6 +4,7 @@
 #include "windows_emulator.hpp"
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <utils/finally.hpp>
 
@@ -96,7 +97,7 @@ namespace sogen
                 if (other_size == 0)
                 {
                     other_size = 1;
-                    if (before >= after)
+                    if (before >= after || tail == 0)
                     {
                         --other_start;
                     }
@@ -184,31 +185,52 @@ namespace sogen
             }
         };
 
-        void blit_scaled_surface(gdi_bitmap_surface& surface, const std::span<const uint32_t> pixels, const present_axis& horizontal,
-                                 const present_axis& vertical, const RECT& dirty, const RECT& clip)
+        bool empty_rect(const RECT& rect)
         {
-            const auto [x0, x1] = horizontal.map_dirty(dirty.left, dirty.right);
-            const auto [y0, y1] = vertical.map_dirty(dirty.top, dirty.bottom);
-            const auto left = std::max<int64_t>(clip.left, x0);
-            const auto right = std::min<int64_t>(clip.right, x1);
-            const auto top = std::max<int64_t>(clip.top, y0);
-            const auto bottom = std::min<int64_t>(clip.bottom, y1);
-            if (left >= right)
+            return rect.left >= rect.right || rect.top >= rect.bottom;
+        }
+
+        RECT map_present_rect(const RECT& rect, const present_axis& horizontal, const present_axis& vertical)
+        {
+            const auto [left, right] = horizontal.map_dirty(rect.left, rect.right);
+            const auto [top, bottom] = vertical.map_dirty(rect.top, rect.bottom);
+            return {.left = static_cast<LONG>(left),
+                    .top = static_cast<LONG>(top),
+                    .right = static_cast<LONG>(right),
+                    .bottom = static_cast<LONG>(bottom)};
+        }
+
+        RECT translate_and_clip_rect(const RECT& rect, const POINT origin, const uint32_t width, const uint32_t height)
+        {
+            const auto edge = [](const LONG position, const LONG offset, const uint32_t limit) {
+                return static_cast<LONG>(std::clamp<int64_t>(static_cast<int64_t>(position) + offset, 0, limit));
+            };
+            return {.left = edge(rect.left, origin.x, width),
+                    .top = edge(rect.top, origin.y, height),
+                    .right = edge(rect.right, origin.x, width),
+                    .bottom = edge(rect.bottom, origin.y, height)};
+        }
+
+        void blit_scaled_surface(gdi_bitmap_surface& surface, const std::span<const uint32_t> pixels, const present_axis& horizontal,
+                                 const present_axis& vertical, const RECT& mapped)
+        {
+            const auto destination = translate_and_clip_rect(mapped, POINT{}, surface.width, surface.height);
+            if (empty_rect(destination))
             {
                 return;
             }
 
-            for (auto y = top; y < bottom; ++y)
+            for (auto y = destination.top; y < destination.bottom; ++y)
             {
                 const auto* src = pixels.data() + vertical.sample(y) * static_cast<size_t>(horizontal.source_size);
                 auto* dst = surface.pixels.data() + static_cast<size_t>(y) * surface.width;
                 if (horizontal.source_size == horizontal.destination_size)
                 {
-                    std::copy_n(src + horizontal.sample(left), right - left, dst + left);
+                    std::copy_n(src + horizontal.sample(destination.left), destination.right - destination.left, dst + destination.left);
                     continue;
                 }
 
-                for (auto x = left; x < right; ++x)
+                for (auto x = destination.left; x < destination.right; ++x)
                 {
                     dst[x] = src[horizontal.sample(x)];
                 }
@@ -1291,6 +1313,26 @@ namespace sogen
 
     namespace
     {
+        bool covers_surface(const RECT& rect, const uint32_t width, const uint32_t height)
+        {
+            return rect.left == 0 && rect.top == 0 && rect.right == static_cast<LONG>(width) && rect.bottom == static_cast<LONG>(height);
+        }
+
+        void record_presented_rects(gdi_window_surface& surface, const std::span<const RECT> dirty)
+        {
+            auto& presented = surface.presented_rects;
+            if (presented.size() == 1 && covers_surface(presented.front(), surface.width, surface.height))
+            {
+                return;
+            }
+            if (dirty.size() == 1 && (presented.empty() || covers_surface(dirty.front(), surface.width, surface.height)))
+            {
+                presented.assign(1, dirty.front());
+                return;
+            }
+            presented = gdi::union_regions(presented, dirty);
+        }
+
         void composite_frame(gdi_bitmap_surface& target, const gdi_bitmap_surface& frame, const POINT origin, gdi::clip_region visible)
         {
             visible.intersect(
@@ -1317,7 +1359,7 @@ namespace sogen
                 size_t depth;
                 POINT origin;
                 const window* child;
-                const gdi_bitmap_surface* frame;
+                const gdi_window_surface* frame;
             };
 
             const auto& proc = emu.process;
@@ -1325,7 +1367,7 @@ namespace sogen
             for (const auto& [handle, frame] : proc.gdi_window_surfaces)
             {
                 const auto* child = proc.windows.get(handle);
-                if (!child || child == &parent || &frame == &target)
+                if (!child || child == &parent || &frame == &target || frame.presented_rects.empty())
                 {
                     continue;
                 }
@@ -1347,8 +1389,13 @@ namespace sogen
             std::ranges::sort(layers, {}, &child_layer::depth);
             for (const auto& layer : layers)
             {
-                composite_frame(target, *layer.frame, layer.origin,
-                                gdi::window_clip(emu, *layer.child, layer.origin, gdi::window_clip_mode::child_present));
+                const auto visible = gdi::window_clip(emu, *layer.child, layer.origin, gdi::window_clip_mode::child_present);
+                for (const auto& rect : layer.frame->presented_rects)
+                {
+                    auto clip = visible;
+                    clip.intersect(translate_and_clip_rect(rect, layer.origin, target.width, target.height));
+                    composite_frame(target, *layer.frame, layer.origin, std::move(clip));
+                }
             }
         }
     }
@@ -1408,13 +1455,16 @@ namespace sogen
         const auto height = static_cast<uint32_t>(client_height);
         const auto root_width = root == win ? width : static_cast<uint32_t>(root->client_width());
         const auto root_height = root == win ? height : static_cast<uint32_t>(root->client_height());
-        const RECT surface_bounds{.left = 0, .top = 0, .right = static_cast<LONG>(width), .bottom = static_cast<LONG>(height)};
+        const RECT destination{.left = static_cast<LONG>(horizontal.destination_start),
+                               .top = static_cast<LONG>(vertical.destination_start),
+                               .right = static_cast<LONG>(horizontal.destination_start + horizontal.destination_size),
+                               .bottom = static_cast<LONG>(vertical.destination_start + vertical.destination_size)};
 
         gdi::clip_region visible;
         if (root != win)
         {
             visible = gdi::window_clip(win_emu, *win, origin, gdi::window_clip_mode::child_present);
-            visible.intersect({.left = 0, .top = 0, .right = static_cast<LONG>(root_width), .bottom = static_cast<LONG>(root_height)});
+            visible.intersect(translate_and_clip_rect(destination, origin, root_width, root_height));
             if (visible.rects().empty())
             {
                 return STATUS_SUCCESS;
@@ -1438,6 +1488,22 @@ namespace sogen
             return STATUS_INTEGER_OVERFLOW;
         }
 
+        auto mapped = std::move(present.request.source_rects);
+        std::span<const RECT> dirty{&destination, 1};
+        if (!mapped.empty())
+        {
+            for (auto& rect : mapped)
+            {
+                rect = map_present_rect(rect, horizontal, vertical);
+            }
+            std::erase_if(mapped, empty_rect);
+            if (mapped.empty())
+            {
+                return STATUS_SUCCESS;
+            }
+            dirty = mapped;
+        }
+
         // A failed guest read must leave the last complete frame available for repaints.
         auto& pixels = this->present_staging_pixels;
         pixels.resize(static_cast<size_t>(frame_pixels));
@@ -1455,50 +1521,66 @@ namespace sogen
         }
 
         auto& window_surface = proc.gdi_window_surfaces[static_cast<uint32_t>(win->handle)];
-        const auto dirty = request.source_rects.empty() ? std::span<const RECT>{&*source, 1} : std::span<const RECT>{request.source_rects};
-
-        const bool covers_surface = horizontal.destination_start == 0 && vertical.destination_start == 0 &&
-                                    horizontal.destination_size == width && vertical.destination_size == height;
         const bool matches_size = frame.width == width && frame.height == height;
 
-        if (request.source_rects.empty() && covers_surface && matches_size)
+        if (matches_size && dirty.size() == 1 && covers_surface(dirty.front(), width, height))
         {
-            auto previous_pixels = std::move(window_surface.pixels);
-            window_surface = {.width = width, .height = height, .pixels = std::move(pixels)};
-            pixels = std::move(previous_pixels);
+            window_surface.width = width;
+            window_surface.height = height;
+            window_surface.pixels.swap(pixels);
         }
         else
         {
             if (has_rect)
             {
+                const bool resized = window_surface.width != width || window_surface.height != height;
                 gdi::resize_window_surface(win_emu, *win, window_surface);
+                if (resized)
+                {
+                    for (auto& rect : window_surface.presented_rects)
+                    {
+                        rect = translate_and_clip_rect(rect, POINT{}, width, height);
+                    }
+                    std::erase_if(window_surface.presented_rects, empty_rect);
+                }
             }
             else if (window_surface.width != width || window_surface.height != height)
             {
-                window_surface = {
-                    .width = width, .height = height, .pixels = std::vector<uint32_t>(static_cast<size_t>(surface_pixels), 0xFF000000)};
+                window_surface.width = width;
+                window_surface.height = height;
+                window_surface.pixels.assign(static_cast<size_t>(surface_pixels), 0xFF000000);
+                window_surface.presented_rects.clear();
             }
 
             for (const auto& rect : dirty)
             {
-                blit_scaled_surface(window_surface, pixels, horizontal, vertical, rect, surface_bounds);
+                blit_scaled_surface(window_surface, pixels, horizontal, vertical, rect);
             }
         }
 
         auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(root->handle)];
         if (root != win)
         {
-            gdi::resize_window_surface(win_emu, *root, surface);
+            record_presented_rects(window_surface, dirty);
+            bool drew_to_root = false;
             for (const auto& rect : dirty)
             {
-                const auto [left, right] = horizontal.map_dirty(rect.left, rect.right);
-                const auto [top, bottom] = vertical.map_dirty(rect.top, rect.bottom);
                 auto dirty_clip = visible;
-                dirty_clip.intersect({.left = static_cast<LONG>(std::clamp<int64_t>(left + origin.x, 0, root_width)),
-                                      .top = static_cast<LONG>(std::clamp<int64_t>(top + origin.y, 0, root_height)),
-                                      .right = static_cast<LONG>(std::clamp<int64_t>(right + origin.x, 0, root_width)),
-                                      .bottom = static_cast<LONG>(std::clamp<int64_t>(bottom + origin.y, 0, root_height))});
+                dirty_clip.intersect(translate_and_clip_rect(rect, origin, root_width, root_height));
+                if (dirty_clip.rects().empty())
+                {
+                    continue;
+                }
+                if (!drew_to_root)
+                {
+                    gdi::resize_window_surface(win_emu, *root, surface);
+                    drew_to_root = true;
+                }
                 composite_frame(surface, window_surface, origin, std::move(dirty_clip));
+            }
+            if (!drew_to_root)
+            {
+                return STATUS_SUCCESS;
             }
         }
         composite_descendants(win_emu, *win, origin, surface);

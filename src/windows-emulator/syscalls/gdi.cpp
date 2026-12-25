@@ -1169,11 +1169,11 @@ namespace sogen
             }
 
             // GetRegionData exposes the y-x banded form Windows keeps regions in.
-            std::vector<RECT> combine_regions(const std::vector<RECT>& first, const std::vector<RECT>& second, const int32_t mode)
+            std::vector<RECT> combine_regions(const std::span<const RECT> first, const std::span<const RECT> second, const int32_t mode)
             {
                 std::vector<LONG> band_edges{};
                 std::vector<gdi_region_source_rect> pending{};
-                const auto add_source = [&](const std::vector<RECT>& rects, const bool from_second) {
+                const auto add_source = [&](const std::span<const RECT> rects, const bool from_second) {
                     for (const auto& rect : rects)
                     {
                         band_edges.insert(band_edges.end(), {rect.top, rect.bottom});
@@ -10303,6 +10303,11 @@ namespace sogen
         {
             return TRUE;
         }
+    }
+
+    std::vector<RECT> gdi::union_regions(const std::span<const RECT> first, const std::span<const RECT> second)
+    {
+        return syscalls::combine_regions(first, second, RGN_OR);
     }
 
     void gdi::resize_window_surface(windows_emulator& emu, const window& root, gdi_bitmap_surface& surface)

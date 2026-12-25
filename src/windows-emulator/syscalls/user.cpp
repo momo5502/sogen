@@ -1,6 +1,5 @@
 #include "../std_include.hpp"
 #include "../clipboard_messages.hpp"
-#include "../display_modes.hpp"
 #include "../emulated_display_adapter.hpp"
 #include "../emulator_utils.hpp"
 #include "../keyboard_layout.hpp"
@@ -11911,6 +11910,10 @@ namespace sogen
             surface.width = surface_width;
             surface.height = surface_height;
             surface.pixels.assign(static_cast<size_t>(surface_width) * surface_height, 0);
+            if (!c.proc.is_surface_root(*win))
+            {
+                surface.presented_rects = {{.left = 0, .top = 0, .right = win->client_width(), .bottom = win->client_height()}};
+            }
 
             for (uint32_t row = 0; row < surface_height; ++row)
             {
