@@ -84,7 +84,7 @@ namespace sogen::test
             ASSERT_EQ(result + sizeof(uint32_t), data.size());
             EXPECT_EQ(0, std::memcmp(data.data() + 36, expected.data(), expected.size() * sizeof(char16_t)));
             EXPECT_EQ(u'\0', read<char16_t>(data, terminator));
-            EXPECT_EQ(hresult, read<uint32_t>(data, result));
+            EXPECT_EQ(hresult, read<uint32_t>(data, static_cast<size_t>(result)));
         };
 
         constexpr std::u16string_view installed = u"SampleProduct";
