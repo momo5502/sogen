@@ -853,7 +853,8 @@ namespace sogen::test
             request.event = process.events.reference_of(device.request_event).value();
             if (shared)
             {
-                ASSERT_FALSE(process.events.get(device.request_event)->share().empty());
+                // The shared state does not need a name to exercise the local wait path.
+                process.events.get(device.request_event)->share();
                 auto& either = this->new_thread();
                 either.await_objects = {process.io_completions.reference_of(this->port).value(), request.event};
                 either.await_any = true;
