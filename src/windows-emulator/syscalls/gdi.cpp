@@ -11,6 +11,7 @@
 
 #include <array>
 #include <bit>
+#include <cmath>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -7057,6 +7058,155 @@ namespace sogen
 
             transfer_dib(c, *dst_surface, dst_area, dib_transfer::store);
             present_win_surface(c, present_handle, dst_surface);
+            return TRUE;
+        }
+
+        BOOL handle_NtGdiGradientFill(const syscall_context& c, const hdc dc, const emulator_pointer vertices, const ULONG vertex_count,
+                                      const emulator_pointer mesh, const ULONG mesh_count, const ULONG mode)
+        {
+            constexpr ULONG horizontal = 0;
+            constexpr ULONG vertical = 1;
+            constexpr ULONG triangle = 2;
+
+            struct vertex
+            {
+                LONG x, y;
+                uint16_t red, green, blue, alpha;
+            };
+
+            static_assert(sizeof(vertex) == 16);
+            const size_t stride = mode == triangle ? 3 : 2;
+            constexpr uint64_t max_bytes = 0x2710000;
+            const auto bytes =
+                static_cast<uint64_t>(vertex_count) * sizeof(vertex) + static_cast<uint64_t>(mesh_count) * stride * sizeof(uint32_t);
+            if (!dc || !vertices || !mesh || mode > triangle || !vertex_count || !mesh_count || bytes > max_bytes)
+            {
+                set_guest_last_error(c, k_error_invalid_parameter);
+                return FALSE;
+            }
+
+            constexpr DWORD k_error_not_enough_memory = 8;
+            if (bytes == max_bytes)
+            {
+                // Win32k accepts this size during argument validation but rejects it at allocation.
+                set_guest_last_error(c, k_error_not_enough_memory);
+                return FALSE;
+            }
+            std::vector<vertex> points;
+            std::vector<uint32_t> indices;
+            try
+            {
+                points.resize(vertex_count);
+                indices.resize(mesh_count * stride);
+            }
+            catch (const std::bad_alloc&)
+            {
+                set_guest_last_error(c, k_error_not_enough_memory);
+                return FALSE;
+            }
+            if (!c.emu.try_read_memory(vertices, points.data(), points.size() * sizeof(vertex)) ||
+                !c.emu.try_read_memory(mesh, indices.data(), indices.size() * sizeof(uint32_t)))
+            {
+                return FALSE;
+            }
+            if (std::ranges::any_of(indices, [&](const auto index) { return index >= vertex_count; }))
+            {
+                set_guest_last_error(c, k_error_invalid_parameter);
+                return FALSE;
+            }
+
+            (void)handle_NtGdiFlush(c);
+            int32_t ox{};
+            int32_t oy{};
+            uint32_t present{};
+            gdi::clip_region visible{};
+            auto* surface = resolve_dc_draw_target(c, dc, ox, oy, present, visible);
+            if (!surface)
+            {
+                return FALSE;
+            }
+
+            const auto origin = drawing_origin(c, drawing_dc_attr(c, dc));
+            const auto shift = origin.shifted({.x = ox, .y = oy});
+            for (size_t i = 0; i < indices.size(); i += stride)
+            {
+                const auto& a = points[indices[i]];
+                const auto& b = points[indices[i + 1]];
+                const auto& d = mode == triangle ? points[indices[i + 2]] : b;
+                const int64_t left = std::min({a.x, b.x, d.x});
+                const int64_t right = std::max({a.x, b.x, d.x});
+                const int64_t top = std::min({a.y, b.y, d.y});
+                const int64_t bottom = std::max({a.y, b.y, d.y});
+                const auto area = clamped_to_surface(*surface, left + shift.x, top + shift.y, right + shift.x, bottom + shift.y);
+                if (area.left >= area.right || area.top >= area.bottom)
+                {
+                    continue;
+                }
+
+                const double bx = static_cast<double>(b.x) - a.x;
+                const double by = static_cast<double>(b.y) - a.y;
+                const double dx = static_cast<double>(d.x) - a.x;
+                const double dy = static_cast<double>(d.y) - a.y;
+                const double determinant = bx * dy - by * dx;
+                if (mode == triangle && determinant == 0)
+                {
+                    continue;
+                }
+                accumulate_drawing_bounds(c, dc, left + origin.x, top + origin.y, right + origin.x, bottom + origin.y);
+                const auto pixel = [&](const double u, const double v) {
+                    const auto channel = [&](uint16_t vertex::* member) {
+                        const auto value = a.*member + u * (b.*member - a.*member) + v * (d.*member - a.*member);
+                        return static_cast<uint32_t>(std::clamp(value, 0.0, 65535.0)) >> 8;
+                    };
+                    return (channel(&vertex::alpha) << 24) | (channel(&vertex::red) << 16) | (channel(&vertex::green) << 8) |
+                           channel(&vertex::blue);
+                };
+                bool stored = true;
+                visible.for_each_span(area, [&](LONG begin, LONG end, const LONG y) {
+                    const double row = static_cast<double>(y) - static_cast<double>(shift.y);
+                    if (mode == triangle)
+                    {
+                        std::array<double, 2> crossings{};
+                        size_t count{};
+                        const auto edge = [&](const vertex& p, const vertex& q) {
+                            if ((p.y <= row) != (q.y <= row))
+                            {
+                                crossings[count++] =
+                                    p.x + (row - p.y) * (static_cast<double>(q.x) - p.x) / (static_cast<double>(q.y) - p.y);
+                            }
+                        };
+                        edge(a, b);
+                        edge(b, d);
+                        edge(d, a);
+                        const auto [first, last] = std::minmax(crossings[0], crossings[1]);
+                        begin = static_cast<LONG>(std::clamp(std::ceil(first) + static_cast<double>(shift.x), static_cast<double>(begin),
+                                                             static_cast<double>(end)));
+                        end = static_cast<LONG>(std::clamp(std::ceil(last) + static_cast<double>(shift.x), static_cast<double>(begin),
+                                                           static_cast<double>(end)));
+                    }
+                    auto* pixels = surface_row(*surface, y);
+                    if (mode == vertical)
+                    {
+                        std::fill(pixels + begin, pixels + end, pixel((row - a.y) / by, 0));
+                    }
+                    else
+                    {
+                        for (auto x = begin; x < end; ++x)
+                        {
+                            const auto px = static_cast<double>(x) - static_cast<double>(shift.x) - a.x;
+                            const auto py = row - a.y;
+                            pixels[x] = mode == horizontal ? pixel(px / bx, 0)
+                                                           : pixel((px * dy - py * dx) / determinant, (bx * py - by * px) / determinant);
+                        }
+                    }
+                    stored &= transfer_dib(c, *surface, RECT{.left = begin, .top = y, .right = end, .bottom = y + 1}, dib_transfer::store);
+                });
+                if (!stored)
+                {
+                    return FALSE;
+                }
+            }
+            present_win_surface(c, present, surface);
             return TRUE;
         }
 

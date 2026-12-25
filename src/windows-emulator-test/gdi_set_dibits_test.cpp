@@ -19,6 +19,8 @@ namespace sogen::syscalls
                                               uint32_t transform_coordinates, uint64_t color_transform);
     COLORREF handle_NtGdiSetPixel(const syscall_context& c, hdc dc, int x, int y, COLORREF color);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
+    BOOL handle_NtGdiGradientFill(const syscall_context& c, hdc dc, emulator_pointer vertices, ULONG vertex_count, emulator_pointer mesh,
+                                  ULONG mesh_count, ULONG mode);
     BOOL handle_NtGdiLineTo(const syscall_context& c, hdc dc, LONG x_end, LONG y_end);
     BOOL handle_NtGdiPatBlt(const syscall_context& c, hdc dc, LONG x, LONG y, LONG width, LONG height, DWORD rop);
     BOOL handle_NtGdiPolyPatBlt(const syscall_context& c, hdc dc, DWORD rop, emulator_pointer poly, DWORD count, DWORD mode);
@@ -347,6 +349,77 @@ namespace sogen::test
         EXPECT_EQ(0x0200u, raster & 0x0200u);
         EXPECT_EQ(0x0800u, raster & 0x0800u);
         EXPECT_EQ(0x2000u, raster & 0x2000u);
+    }
+
+    TEST_F(GdiSetDIBitsTest, GradientInputLimitAccountsForBothVerticesAndMeshIndices)
+    {
+        constexpr ULONG count = 0x10001;
+        const auto vertices = this->emu.memory.allocate_memory(0x101000, memory_permission::read_write);
+        this->emu.memory.write_memory(vertices, std::array<uint32_t, 4>{0, 0, 0xff00, 0});
+        this->emu.memory.write_memory(vertices + (count - 1) * 16, std::array<uint32_t, 4>{1, 1, 0xff00, 0});
+        this->emu.memory.write_memory(this->bits, std::array<uint32_t, 2>{0, count - 1});
+        const auto draw = [&](const ULONG points, const ULONG meshes, const ULONG mode) {
+            return syscalls::handle_NtGdiGradientFill(this->context(), this->dc, vertices, points, this->bits, meshes, mode);
+        };
+        ASSERT_TRUE(draw(count, 1, 0));
+        EXPECT_EQ(0x0000ffu, syscalls::handle_NtGdiGetPixel(this->context(), this->dc, 0, 0));
+        const auto expect_error = [&](const ULONG points, const ULONG meshes, const ULONG mode, const DWORD error) {
+            this->emu.vcpu(0).active_thread->teb64->access([](TEB64& teb) { teb.LastErrorValue = 0; });
+            EXPECT_FALSE(draw(points, meshes, mode));
+            EXPECT_EQ(error, this->emu.vcpu(0).active_thread->teb64->read().LastErrorValue);
+        };
+        expect_error(0x270FFF, 2, 0, 8);
+        expect_error(0x270FFF, 3, 0, 87);
+        expect_error(0x270FFD, 4, 2, 8);
+        expect_error(0x270FFD, 5, 2, 87);
+        expect_error(0x271000, 1, 0, 87);
+        expect_error(0x271001, 1, 0, 87);
+        expect_error(0x80000000u, 1, 0, 87);
+        expect_error(2, 0x80000000u, 0, 87);
+    }
+
+    TEST_F(GdiSetDIBitsTest, GradientMeshesWriteOnlyCoveredPixelsToPitchedMemory)
+    {
+        const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create{this->emu.memory, this->info + 0x200};
+        create.write({.pMemory = this->bits,
+                      .Format = 21,
+                      .Width = 4,
+                      .Height = 4,
+                      .Pitch = 24,
+                      .hDeviceDc = 0,
+                      .pColorTable = 0,
+                      .hDc = 0,
+                      .hBitmap = 0});
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
+        const auto target = static_cast<hdc>(create.read().hDc);
+        const auto vertices = this->info + 0x400;
+        const auto mesh = this->info + 0x500;
+        const std::array<uint32_t, 16> data{0, 0, 0xff00, 0, 4, 4, 0xff000000, 0, 0, 4, 0, 0xff00, 4, 0, 0xff000000, 0};
+        this->emu.memory.write_memory(vertices, data.data(), sizeof(data));
+        const auto draw = [&](ULONG mode, const std::array<uint32_t, 3>& indices) {
+            this->emu.memory.set_memory(this->bits, 0x77, 96);
+            this->emu.memory.write_memory(mesh, indices.data(), sizeof(indices));
+            return syscalls::handle_NtGdiGradientFill(this->context(), target, vertices, 4, mesh, 1, mode);
+        };
+        const auto pixel = [&](uint32_t x, uint32_t y) { return this->emu.memory.read_memory<uint32_t>(this->bits + y * 24 + x * 4); };
+        ASSERT_TRUE(draw(0, {0, 1}));
+        EXPECT_EQ(0xff0000u, pixel(0, 0));
+        EXPECT_EQ(0xbf3f00u, pixel(1, 2));
+        EXPECT_EQ(0x3fbf00u, pixel(3, 3));
+        EXPECT_EQ(0x77777777u, pixel(4, 0));
+        ASSERT_TRUE(draw(1, {1, 0}));
+        EXPECT_EQ(0x7f7f00u, pixel(3, 2));
+        ASSERT_TRUE(draw(2, {0, 3, 2}));
+        EXPECT_EQ(0x7f3f3fu, pixel(1, 1));
+        EXPECT_EQ(0x3f00bfu, pixel(0, 3));
+        EXPECT_EQ(0x77777777u, pixel(1, 3));
+        this->set_origins(target, {4, 6}, {5, 7});
+        ASSERT_TRUE(draw(2, {0, 3, 2}));
+        EXPECT_EQ(0x77777777u, pixel(0, 1));
+        EXPECT_EQ(0x77777777u, pixel(1, 0));
+        EXPECT_EQ(0x7f3f3fu, pixel(2, 2));
+        EXPECT_FALSE(draw(2, {0, 2, 9}));
+        EXPECT_EQ(0x77777777u, pixel(0, 0));
     }
 
     TEST_F(GdiSetDIBitsTest, MemoryDcSharesPitchedRowsAcrossRenderingPasses)
