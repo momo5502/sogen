@@ -315,9 +315,11 @@ table SessionProcess {
     exit_kind: ubyte;
     cycles: ulong;
     command_line: string;
+    input_idle: bool;
+    console_process: bool;
 }
 
-enum SessionOperation : ubyte { Lookup, Reserve, Publish, Discard, Exit, Refresh, AllocateThread }
+enum SessionOperation : ubyte { Lookup, Reserve, Publish, Discard, Exit, Refresh, AllocateThread, InputIdle, ConsoleProcess }
 
 table SessionRequest {
     token: string (required);

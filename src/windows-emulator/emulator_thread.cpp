@@ -1060,6 +1060,29 @@ namespace sogen
         abi.return_value(emu, return_register);
     }
 
+    std::optional<NTSTATUS> emulator_thread::input_idle_result(const process_exit_status_result& process)
+    {
+        if (!process || process.status)
+        {
+            return static_cast<NTSTATUS>(-1);
+        }
+        if (process.console_process)
+        {
+            constexpr ULONG not_gui_process = 1471;
+            this->teb64->field<ULONG>(offsetof(TEB64, LastErrorValue)).write(not_gui_process);
+            if (this->teb32)
+            {
+                this->teb32->field<ULONG>(offsetof(TEB32, LastErrorValue)).write(not_gui_process);
+            }
+            return static_cast<NTSTATUS>(-1);
+        }
+        if (process.input_idle)
+        {
+            return STATUS_SUCCESS;
+        }
+        return std::nullopt;
+    }
+
     void emulator_thread::mark_as_ready(const NTSTATUS status)
     {
         ++this->ended_waits;
@@ -1074,6 +1097,7 @@ namespace sogen
         this->await_msg_ready_status = {};
         this->await_io_completion = {};
         this->await_debug_event = {};
+        this->await_input_idle.reset();
         this->await_file_io = {};
         this->await_console_io = false;
         this->await_host_condition = {};
@@ -1791,6 +1815,19 @@ namespace sogen
             return complete_if_timed_out(STATUS_TIMEOUT);
         }
 
+        if (this->await_input_idle)
+        {
+            const auto* manager = win_emu.processes();
+            const auto status = manager ? manager->poll_exit_status(managed_process{*this->await_input_idle})
+                                        : process_exit_status_result{.error = process_error::invalid_process};
+            if (const auto result = this->input_idle_result(status))
+            {
+                this->mark_as_ready(*result);
+                return true;
+            }
+            return complete_if_timed_out(STATUS_TIMEOUT);
+        }
+
         if (this->await_msg_mask.has_value() || !this->await_objects.empty())
         {
             bool all_signaled = this->await_objects.empty();
@@ -1885,6 +1922,10 @@ namespace sogen
                 return true;
             }
 
+            if (this->await_msg_mask && !message_ready && win_emu.processes())
+            {
+                win_emu.processes()->notify_input_idle();
+            }
             this->link_object_wait(win_emu);
             return false;
         }
@@ -2065,6 +2106,10 @@ namespace sogen
                 return true;
             }
 
+            if (auto* manager = win_emu.processes())
+            {
+                manager->notify_input_idle();
+            }
             return false;
         }
 
@@ -2092,7 +2137,7 @@ namespace sogen
             return !this->alerted && !is_due(this->await_time);
         }
 
-        if (this->await_msg_mask.has_value() || this->await_file_io.has_value())
+        if (this->await_msg_mask.has_value() || this->await_file_io.has_value() || this->await_input_idle.has_value())
         {
             return false;
         }

@@ -1060,6 +1060,11 @@ namespace sogen
                  .native_environment = this->process.peb64.value(),
                  .compatibility_environment = this->process.peb32 ? this->process.peb32->value() : 0},
                 this->process.initial_thread_id);
+            constexpr uint16_t windows_cui_subsystem = 3;
+            if (this->mod_manager.executable && this->mod_manager.executable->subsystem == windows_cui_subsystem)
+            {
+                this->process_manager_->notify_input_idle(true);
+            }
             for (const auto& thread : this->process.threads | std::views::values)
             {
                 if (thread.id != this->process.initial_thread_id)

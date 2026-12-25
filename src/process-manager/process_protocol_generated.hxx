@@ -400,11 +400,13 @@ enum SessionOperation : uint8_t {
   SessionOperation_Exit = 4,
   SessionOperation_Refresh = 5,
   SessionOperation_AllocateThread = 6,
+  SessionOperation_InputIdle = 7,
+  SessionOperation_ConsoleProcess = 8,
   SessionOperation_MIN = SessionOperation_Lookup,
-  SessionOperation_MAX = SessionOperation_AllocateThread
+  SessionOperation_MAX = SessionOperation_ConsoleProcess
 };
 
-inline const SessionOperation (&EnumValuesSessionOperation())[7] {
+inline const SessionOperation (&EnumValuesSessionOperation())[9] {
   static const SessionOperation values[] = {
     SessionOperation_Lookup,
     SessionOperation_Reserve,
@@ -412,13 +414,15 @@ inline const SessionOperation (&EnumValuesSessionOperation())[7] {
     SessionOperation_Discard,
     SessionOperation_Exit,
     SessionOperation_Refresh,
-    SessionOperation_AllocateThread
+    SessionOperation_AllocateThread,
+    SessionOperation_InputIdle,
+    SessionOperation_ConsoleProcess
   };
   return values;
 }
 
 inline const char * const *EnumNamesSessionOperation() {
-  static const char * const names[8] = {
+  static const char * const names[10] = {
     "Lookup",
     "Reserve",
     "Publish",
@@ -426,13 +430,15 @@ inline const char * const *EnumNamesSessionOperation() {
     "Exit",
     "Refresh",
     "AllocateThread",
+    "InputIdle",
+    "ConsoleProcess",
     nullptr
   };
   return names;
 }
 
 inline const char *EnumNameSessionOperation(SessionOperation e) {
-  if (::flatbuffers::IsOutRange(e, SessionOperation_Lookup, SessionOperation_AllocateThread)) return "";
+  if (::flatbuffers::IsOutRange(e, SessionOperation_Lookup, SessionOperation_ConsoleProcess)) return "";
   const size_t index = static_cast<size_t>(e);
   return EnumNamesSessionOperation()[index];
 }
@@ -4749,6 +4755,8 @@ struct SessionProcessT : public ::flatbuffers::NativeTable {
   uint8_t exit_kind = 0;
   uint64_t cycles = 0;
   std::string command_line{};
+  bool input_idle = false;
+  bool console_process = false;
 };
 
 struct SessionProcess FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
@@ -4763,7 +4771,9 @@ struct SessionProcess FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
     VT_EXIT_CODE = 14,
     VT_EXIT_KIND = 16,
     VT_CYCLES = 18,
-    VT_COMMAND_LINE = 20
+    VT_COMMAND_LINE = 20,
+    VT_INPUT_IDLE = 22,
+    VT_CONSOLE_PROCESS = 24
   };
   uint32_t process_id() const {
     return GetField<uint32_t>(VT_PROCESS_ID, 0);
@@ -4792,6 +4802,12 @@ struct SessionProcess FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
   const ::flatbuffers::String *command_line() const {
     return GetPointer<const ::flatbuffers::String *>(VT_COMMAND_LINE);
   }
+  bool input_idle() const {
+    return GetField<uint8_t>(VT_INPUT_IDLE, 0) != 0;
+  }
+  bool console_process() const {
+    return GetField<uint8_t>(VT_CONSOLE_PROCESS, 0) != 0;
+  }
   template <bool B = false>
   bool Verify(::flatbuffers::VerifierTemplate<B> &verifier) const {
     return VerifyTableStart(verifier) &&
@@ -4805,6 +4821,8 @@ struct SessionProcess FLATBUFFERS_FINAL_CLASS : private ::flatbuffers::Table {
            VerifyField<uint64_t>(verifier, VT_CYCLES, 8) &&
            VerifyOffset(verifier, VT_COMMAND_LINE) &&
            verifier.VerifyString(command_line()) &&
+           VerifyField<uint8_t>(verifier, VT_INPUT_IDLE, 1) &&
+           VerifyField<uint8_t>(verifier, VT_CONSOLE_PROCESS, 1) &&
            verifier.EndTable();
   }
   SessionProcessT *UnPack(const ::flatbuffers::resolver_function_t *_resolver = nullptr) const;
@@ -4843,6 +4861,12 @@ struct SessionProcessBuilder {
   void add_command_line(::flatbuffers::Offset<::flatbuffers::String> command_line) {
     fbb_.AddOffset(SessionProcess::VT_COMMAND_LINE, command_line);
   }
+  void add_input_idle(bool input_idle) {
+    fbb_.AddElement<uint8_t>(SessionProcess::VT_INPUT_IDLE, static_cast<uint8_t>(input_idle), 0);
+  }
+  void add_console_process(bool console_process) {
+    fbb_.AddElement<uint8_t>(SessionProcess::VT_CONSOLE_PROCESS, static_cast<uint8_t>(console_process), 0);
+  }
   explicit SessionProcessBuilder(::flatbuffers::FlatBufferBuilder &_fbb)
         : fbb_(_fbb) {
     start_ = fbb_.StartTable();
@@ -4864,7 +4888,9 @@ inline ::flatbuffers::Offset<SessionProcess> CreateSessionProcess(
     uint64_t exit_code = 0,
     uint8_t exit_kind = 0,
     uint64_t cycles = 0,
-    ::flatbuffers::Offset<::flatbuffers::String> command_line = 0) {
+    ::flatbuffers::Offset<::flatbuffers::String> command_line = 0,
+    bool input_idle = false,
+    bool console_process = false) {
   SessionProcessBuilder builder_(_fbb);
   builder_.add_cycles(cycles);
   builder_.add_exit_code(exit_code);
@@ -4873,6 +4899,8 @@ inline ::flatbuffers::Offset<SessionProcess> CreateSessionProcess(
   builder_.add_command_line(command_line);
   builder_.add_parent_process_id(parent_process_id);
   builder_.add_process_id(process_id);
+  builder_.add_console_process(console_process);
+  builder_.add_input_idle(input_idle);
   builder_.add_exit_kind(exit_kind);
   builder_.add_exited(exited);
   return builder_.Finish();
@@ -4888,7 +4916,9 @@ inline ::flatbuffers::Offset<SessionProcess> CreateSessionProcessDirect(
     uint64_t exit_code = 0,
     uint8_t exit_kind = 0,
     uint64_t cycles = 0,
-    const char *command_line = nullptr) {
+    const char *command_line = nullptr,
+    bool input_idle = false,
+    bool console_process = false) {
   auto command_line__ = command_line ? _fbb.CreateString(command_line) : 0;
   return ProcessProtocol::CreateSessionProcess(
       _fbb,
@@ -4900,7 +4930,9 @@ inline ::flatbuffers::Offset<SessionProcess> CreateSessionProcessDirect(
       exit_code,
       exit_kind,
       cycles,
-      command_line__);
+      command_line__,
+      input_idle,
+      console_process);
 }
 
 ::flatbuffers::Offset<SessionProcess> CreateSessionProcess(::flatbuffers::FlatBufferBuilder &_fbb, const SessionProcessT *_o, const ::flatbuffers::rehasher_function_t *_rehasher = nullptr);
@@ -6943,6 +6975,8 @@ inline void SessionProcess::UnPackTo(SessionProcessT *_o, const ::flatbuffers::r
   { auto _e = exit_kind(); _o->exit_kind = _e; }
   { auto _e = cycles(); _o->cycles = _e; }
   { auto _e = command_line(); if (_e) _o->command_line = _e->str(); }
+  { auto _e = input_idle(); _o->input_idle = _e; }
+  { auto _e = console_process(); _o->console_process = _e; }
 }
 
 inline ::flatbuffers::Offset<SessionProcess> CreateSessionProcess(::flatbuffers::FlatBufferBuilder &_fbb, const SessionProcessT *_o, const ::flatbuffers::rehasher_function_t *_rehasher) {
@@ -6962,6 +6996,8 @@ inline ::flatbuffers::Offset<SessionProcess> SessionProcess::Pack(::flatbuffers:
   auto _exit_kind = _o->exit_kind;
   auto _cycles = _o->cycles;
   auto _command_line = _o->command_line.empty() ? 0 : _fbb.CreateString(_o->command_line);
+  auto _input_idle = _o->input_idle;
+  auto _console_process = _o->console_process;
   return ProcessProtocol::CreateSessionProcess(
       _fbb,
       _process_id,
@@ -6972,7 +7008,9 @@ inline ::flatbuffers::Offset<SessionProcess> SessionProcess::Pack(::flatbuffers:
       _exit_code,
       _exit_kind,
       _cycles,
-      _command_line);
+      _command_line,
+      _input_idle,
+      _console_process);
 }
 
 inline SessionRequestT::SessionRequestT(const SessionRequestT &o)
