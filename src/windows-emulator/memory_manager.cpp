@@ -387,7 +387,7 @@ namespace sogen
         }
     }
 
-    bool memory_manager::allocate_host_memory_at(const uint64_t address, const size_t size, void* host_pointer,
+    bool memory_manager::allocate_host_memory_at(const uint64_t address, const size_t size, const host_memory_view source,
                                                  const nt_memory_permission permissions)
     {
         if (size == 0 || address < MIN_ALLOCATION_ADDRESS || address >= MAX_ALLOCATION_END_EXCL || size > MAX_ALLOCATION_END_EXCL - address)
@@ -397,7 +397,7 @@ namespace sogen
 
         const bool uses_existing_host_mapping =
             this->memory_->host_memory_mapping_requires_identity() ||
-            (this->memory_->host_memory_can_stay_in_place() && address == get_untagged_pointer_address(host_pointer));
+            (this->memory_->host_memory_can_stay_in_place() && address == get_untagged_pointer_address(source.data));
         if (this->overlaps_reserved_region(address, size, uses_existing_host_mapping))
         {
             return false;
@@ -409,10 +409,17 @@ namespace sogen
         }
         else
         {
-            this->memory_->reserve_guest_address_range(address, size);
+            try
+            {
+                this->memory_->reserve_guest_address_range(address, size);
+            }
+            catch (const host_memory_collision&)
+            {
+                return false;
+            }
         }
 
-        if (!this->register_host_memory(address, size, host_pointer, permissions))
+        if (!this->register_host_memory(address, size, source, permissions))
         {
             if (!uses_existing_host_mapping)
             {
@@ -424,7 +431,7 @@ namespace sogen
         return true;
     }
 
-    bool memory_manager::replace_placeholder_with_host_memory(const uint64_t address, const size_t size, void* host_pointer,
+    bool memory_manager::replace_placeholder_with_host_memory(const uint64_t address, const size_t size, const host_memory_view source,
                                                               const nt_memory_permission permissions)
     {
         const auto entry = this->reserved_regions_.find(address);
@@ -434,7 +441,7 @@ namespace sogen
         }
 
         auto placeholder = this->reserved_regions_.extract(entry);
-        if (this->register_host_memory(address, size, host_pointer, permissions))
+        if (this->register_host_memory(address, size, source, permissions))
         {
             return true;
         }
@@ -444,10 +451,13 @@ namespace sogen
         return false;
     }
 
-    bool memory_manager::register_host_memory(const uint64_t address, const size_t size, void* host_pointer,
+    bool memory_manager::register_host_memory(const uint64_t address, const size_t size, const host_memory_view source,
                                               const nt_memory_permission permissions)
     {
-        if (!this->map_host_memory(address, size, host_pointer, this->get_effective_permissions(permissions)))
+        const auto effective = this->get_effective_permissions(permissions);
+        const bool mapped = source.buffer ? this->memory_->map_shared_host_memory(address, size, *source.buffer, source.offset, effective)
+                                          : this->map_host_memory(address, size, source.data, effective);
+        if (!mapped)
         {
             return false;
         }
@@ -470,30 +480,34 @@ namespace sogen
         return true;
     }
 
-    uint64_t memory_manager::allocate_host_memory(const size_t size, void* host_pointer, const nt_memory_permission permissions,
+    uint64_t memory_manager::allocate_host_memory(const size_t size, const host_memory_view source, const nt_memory_permission permissions,
                                                   const uint64_t highest_address)
     {
-        if (size == 0 || host_pointer == nullptr)
+        if (size == 0 || source.data == nullptr)
         {
             return 0;
         }
 
         const bool uses_existing_host_mapping = this->memory_->host_memory_mapping_requires_identity();
         const uint64_t address = uses_existing_host_mapping
-                                     ? get_untagged_pointer_address(host_pointer)
+                                     ? get_untagged_pointer_address(source.data)
                                      : this->find_free_host_allocation_base(size, host_memory_start(highest_address), highest_address);
 
-        if (address < MIN_ALLOCATION_ADDRESS || address >= MAX_ALLOCATION_END_EXCL || size > MAX_ALLOCATION_END_EXCL - address ||
-            address + size - 1 > highest_address)
+        const auto within_guest_bounds = [&](const uint64_t candidate) {
+            return candidate >= MIN_ALLOCATION_ADDRESS && candidate < MAX_ALLOCATION_END_EXCL &&
+                   size <= MAX_ALLOCATION_END_EXCL - candidate && candidate + size - 1 <= highest_address;
+        };
+
+        if (!within_guest_bounds(address))
         {
             return 0;
         }
 
-        if (!this->allocate_host_memory_at(address, size, host_pointer, permissions))
+        if (!this->allocate_host_memory_at(address, size, source, permissions))
         {
-            const uint64_t in_place = get_untagged_pointer_address(host_pointer);
-            if (uses_existing_host_mapping || !this->memory_->host_memory_can_stay_in_place() ||
-                !this->allocate_host_memory_at(in_place, size, host_pointer, permissions))
+            const uint64_t in_place = get_untagged_pointer_address(source.data);
+            if (source.buffer || uses_existing_host_mapping || !this->memory_->host_memory_can_stay_in_place() ||
+                !within_guest_bounds(in_place) || !this->allocate_host_memory_at(in_place, size, source, permissions))
             {
                 return 0;
             }
@@ -755,7 +769,14 @@ namespace sogen
             // commit's MAP_FIXED would then clobber whatever landed there.
             if (reserve_only)
             {
-                this->memory_->reserve_guest_address_range(address, size);
+                if (kind == memory_region_kind::placeholder)
+                {
+                    this->memory_->reserve_guest_placeholder(address, size);
+                }
+                else
+                {
+                    this->memory_->reserve_guest_address_range(address, size);
+                }
             }
         }
         catch (const host_memory_collision&)
@@ -1032,10 +1053,25 @@ namespace sogen
             return false;
         }
         entry->second.kind = memory_region_kind::placeholder_backed_allocation;
-        if (commit && !this->commit_memory(address, size, permissions))
+        if (commit)
         {
-            entry->second.kind = memory_region_kind::placeholder;
-            return false;
+            bool committed = false;
+            try
+            {
+                committed = this->commit_memory(address, size, permissions);
+            }
+            catch (const host_memory_collision&)
+            {
+                // The backend no longer holds this range - a host allocation reclaimed it after a shared-view
+                // alias failed to reserve it back - so the commit collides. Report it as a clean conflict.
+                committed = false;
+            }
+
+            if (!committed)
+            {
+                entry->second.kind = memory_region_kind::placeholder;
+                return false;
+            }
         }
         entry->second.initial_permission = permissions.flattened();
         this->update_layout_version();
@@ -1226,7 +1262,14 @@ namespace sogen
             // land between the confirm and this claim; the next pick's confirm then sees it and moves on.
             try
             {
-                this->memory_->reserve_guest_address_range(allocation_base, size);
+                if (kind == memory_region_kind::placeholder)
+                {
+                    this->memory_->reserve_guest_placeholder(allocation_base, size);
+                }
+                else
+                {
+                    this->memory_->reserve_guest_address_range(allocation_base, size);
+                }
             }
             catch (const host_memory_collision&)
             {
