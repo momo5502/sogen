@@ -41,7 +41,7 @@ namespace sogen
     constexpr size_t USER_SERVERINFO_BRUSH_SLOT_COUNT = 32;
     constexpr size_t USER_SERVERINFO_BRUSH_TRAILING_BYTES = 0x78;
     constexpr uint32_t USER_DEFAULT_DPI_CONTEXT = 18;
-    constexpr uint32_t USER_DEFAULT_WINDOW_DPI_CONTEXT = (96u << 8) | USER_DEFAULT_DPI_CONTEXT;
+    constexpr uint16_t USER_DEFAULT_WINDOW_DPI = 96;
 
     struct USER_SERVERINFO
     {
@@ -383,7 +383,9 @@ namespace sogen
         uint32_t windowBand;
         uint8_t pad_0F0[8];
         uint32_t wndExtraOffset;
-        uint8_t pad_0FC[0x24];
+        uint8_t pad_0FC[0x20];
+        uint16_t dpi;
+        uint16_t dpiOverride;
         uint32_t dpiContext;
         uint8_t pad_124[0x4];
         uint64_t pExtraBytes;
@@ -393,6 +395,7 @@ namespace sogen
         uint32_t processId;
     };
 
+    static_assert(offsetof(USER_WINDOW, dpi) == 0x11C);
     static_assert(offsetof(USER_WINDOW, dpiContext) == 0x120);
     static_assert(offsetof(USER_WINDOW, threadId) == 0x148);
     static_assert(offsetof(USER_WINDOW, processId) == 0x14C);

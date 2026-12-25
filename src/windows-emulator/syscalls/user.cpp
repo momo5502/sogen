@@ -5626,7 +5626,8 @@ namespace sogen
                     guest_win.spmenu = menu;
                 }
                 guest_win.windowBand = 1; // ZBID_DESKTOP
-                guest_win.dpiContext = USER_DEFAULT_WINDOW_DPI_CONTEXT;
+                guest_win.dpi = USER_DEFAULT_WINDOW_DPI;
+                guest_win.dpiContext = USER_DEFAULT_DPI_CONTEXT;
                 // user32's window procedures set the FNID themselves and refuse a window that carries another one, e.g. the
                 // list box procedure of a ComboLBox window rejects FNID_COMBOLBOX, so only a synthesised class presets it.
                 if (cls_it->second.synthesised)
