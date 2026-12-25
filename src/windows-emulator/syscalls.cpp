@@ -944,6 +944,8 @@ namespace sogen
         BOOL handle_NtUserSetLayeredWindowAttributes();
         BOOL handle_NtUserGetLayeredWindowAttributes();
         BOOL handle_NtUserSetWindowFeedbackSetting();
+        BOOL handle_NtUserSetGestureConfig(const syscall_context& c, hwnd window, DWORD reserved, DWORD count, emulator_pointer configs,
+                                           DWORD size);
         BOOL handle_NtUserUpdateLayeredWindow(const syscall_context& c, hwnd window, hdc destination_dc, emulator_object<POINT> destination,
                                               emulator_object<SIZE> size, hdc source_dc, emulator_object<POINT> source, COLORREF color_key,
                                               emulator_pointer blend, DWORD flags, emulator_pointer dirty_rect);
@@ -2684,6 +2686,7 @@ namespace sogen
         add_handler(NtUserSetLayeredWindowAttributes);
         add_handler(NtUserGetLayeredWindowAttributes);
         add_handler(NtUserSetWindowFeedbackSetting);
+        add_handler(NtUserSetGestureConfig);
         add_handler(NtUserUpdateLayeredWindow);
         add_handler(NtUserIsChildWindowDpiMessageEnabled);
 

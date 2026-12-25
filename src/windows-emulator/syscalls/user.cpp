@@ -11833,6 +11833,33 @@ namespace sogen
             return TRUE;
         }
 
+        BOOL handle_NtUserSetGestureConfig(const syscall_context& c, const hwnd window, DWORD, const DWORD count,
+                                           const emulator_pointer configs, const DWORD size)
+        {
+            if (!c.proc.windows.get(window))
+            {
+                set_guest_last_error(c, 1400); // ERROR_INVALID_WINDOW_HANDLE
+                return FALSE;
+            }
+
+            constexpr size_t config_size = 3 * sizeof(DWORD);
+            constexpr size_t max_configs = 256;
+            if (!configs || size != config_size || count == 0 || count > max_configs)
+            {
+                set_guest_last_error(c, 87); // ERROR_INVALID_PARAMETER
+                return FALSE;
+            }
+
+            std::array<uint8_t, max_configs * config_size> buffer{};
+            if (!c.win_emu.memory.try_read_memory(configs, buffer.data(), count * config_size))
+            {
+                set_guest_last_error(c, 998); // ERROR_NOACCESS
+                return FALSE;
+            }
+
+            return TRUE;
+        }
+
         BOOL handle_NtUserSetLayeredWindowAttributes()
         {
             return TRUE;
