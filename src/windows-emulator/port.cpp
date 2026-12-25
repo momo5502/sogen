@@ -4,6 +4,7 @@
 #include "io_completion_wait.hpp"
 #include "windows_emulator.hpp"
 #include "ports/api_port.hpp"
+#include "ports/app_virtualization.hpp"
 #include "ports/audio_service.hpp"
 #include "ports/core_messaging_registrar.hpp"
 #include "ports/crypt_service.hpp"
@@ -406,6 +407,11 @@ namespace sogen
             // User-Mode Power Orchestrator. The audio stack registers a power request here while starting a
             // stream; without a responder the render worker retries and then stalls.
             return std::make_unique<stub_rpc_port>();
+        }
+
+        if (auto service = create_app_virtualization_port(port))
+        {
+            return service;
         }
 
         if (const auto stream_id = parse_audio_endpoint_port_name(port))

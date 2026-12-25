@@ -514,6 +514,8 @@ namespace sogen
 
         void handle_ui_event(const ui_event& event);
         void handle_ui_event_locked(const ui_event& event);
+        void change_mouse_capture(hwnd window);
+        void update_caption_move(const window& moving, POINT cursor, bool cancel);
         void update_key_state(const ui_event& event);
         ui_event resolve_injected_event(const ui_event& event) const;
         void apply_cursor_capture();

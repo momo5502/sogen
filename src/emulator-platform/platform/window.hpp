@@ -479,6 +479,10 @@ namespace sogen
 #define WM_XBUTTONDBLCLK            0x020D
 #define WM_MOUSEHWHEEL              0x020E
 #define WM_COMMAND                  0x0111
+#define WM_SYSCOMMAND               0x0112
+#define WM_CAPTURECHANGED           0x0215
+#define WM_ENTERSIZEMOVE            0x0231
+#define WM_EXITSIZEMOVE             0x0232
 #define WM_TIMER                    0x0113
 #define WM_RENDERFORMAT             0x0305
 #define WM_RENDERALLFORMATS         0x0306
@@ -512,7 +516,10 @@ namespace sogen
 #define WM_INPUT_DEVICE_CHANGE      0x00FE
 #define WM_INPUT                    0x00FF
 
+#define HTTRANSPARENT               (-1)
 #define HTCLIENT                    1
+#define HTCAPTION                   2
+#define SC_MOVE                     0xF010
 
 #define RID_INPUT                   0x10000003
 #define RID_HEADER                  0x10000005

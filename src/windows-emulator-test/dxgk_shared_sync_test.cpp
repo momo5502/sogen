@@ -15,6 +15,8 @@ namespace sogen::syscalls
         const syscall_context& c, emulator_object<EMU_D3DKMT_SIGNALSYNCHRONIZATIONOBJECTFROMCPU> signal_desc);
     NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromCpu(
         const syscall_context& c, emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMCPU> wait_desc);
+    NTSTATUS handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu(
+        const syscall_context& c, emulator_object<EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU> wait_desc);
     NTSTATUS handle_NtClose(const syscall_context& c, handle object);
 }
 
@@ -45,7 +47,89 @@ namespace sogen::test
             uint64_t storage{};
             uint32_t source_device{};
             uint32_t target_device{};
+
+            NTSTATUS wait_from_gpu(const EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU& wait)
+            {
+                this->emu.memory.write_memory(this->storage, wait);
+                return syscalls::handle_NtGdiDdDDIWaitForSynchronizationObjectFromGpu(this->context(), {this->emu.memory, this->storage});
+            }
         };
+    }
+
+    TEST_F(DxgkSharedSyncTest, GpuWaitAcceptsScalarFenceValueOnlyForLegacyObjects)
+    {
+        EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2 create{};
+        create.hDevice = this->source_device;
+        create.Info.Type = 3;
+        this->emu.memory.write_memory(this->storage, create);
+        ASSERT_EQ(STATUS_SUCCESS,
+                  syscalls::handle_NtGdiDdDDICreateSynchronizationObject(this->context(), {this->emu.memory, this->storage}));
+        const auto legacy = this->emu.memory.read_memory<EMU_D3DKMT_CREATESYNCHRONIZATIONOBJECT2>(this->storage).hSyncObject;
+        ASSERT_NE(0u, legacy);
+
+        auto& dxgk = this->emu.process.dxgk;
+        EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait{};
+        wait.hContext = dxgk.create_context(this->emu.memory, this->source_device, false);
+        wait.ObjectCount = 1;
+        wait.ObjectHandleArray = this->storage + 0x100;
+        this->emu.memory.write_memory(wait.ObjectHandleArray, legacy);
+        wait.Value.FenceValue = 7;
+        EXPECT_EQ(STATUS_SUCCESS, this->wait_from_gpu(wait));
+        wait.ObjectCount = 0;
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->wait_from_gpu(wait));
+        wait.ObjectCount = 1;
+        wait.Value.FenceValue = 0;
+        EXPECT_EQ(STATUS_SUCCESS, this->wait_from_gpu(wait));
+
+        wait.ObjectCount = 2;
+        const auto second = wait.ObjectHandleArray + sizeof(legacy);
+        this->emu.memory.write_memory(second, legacy);
+        EXPECT_EQ(STATUS_SUCCESS, this->wait_from_gpu(wait));
+        this->emu.memory.write_memory(second, uint32_t{0xDEADBEEF});
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->wait_from_gpu(wait));
+        this->emu.memory.write_memory(wait.ObjectHandleArray, uint32_t{0xDEADBEEF});
+        wait.ObjectCount = 1;
+        wait.Value.MonitoredFenceValueArray = this->storage + 0x200;
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->wait_from_gpu(wait));
+    }
+
+    TEST_F(DxgkSharedSyncTest, GpuWaitValidatesGuestArraysAndQueuesMonitoredFence)
+    {
+        auto& dxgk = this->emu.process.dxgk;
+        uint64_t cpu_address{};
+        uint64_t gpu_address{};
+        const auto fence = dxgk.create_monitored_fence(this->emu.memory, this->source_device, 0, cpu_address, gpu_address);
+        ASSERT_NE(0u, fence);
+        EMU_D3DKMT_WAITFORSYNCHRONIZATIONOBJECTFROMGPU wait{};
+        wait.hContext = dxgk.create_context(this->emu.memory, this->source_device, false);
+        wait.ObjectCount = 2;
+        wait.ObjectHandleArray = this->storage + 0x100;
+        wait.Value.MonitoredFenceValueArray = this->storage + 0x200;
+        this->emu.memory.write_memory(wait.ObjectHandleArray, dxgk_state::legacy_sync_object_handle);
+        this->emu.memory.write_memory(wait.ObjectHandleArray + sizeof(fence), fence);
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->wait_from_gpu(wait));
+
+        wait.ObjectHandleArray = 0;
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->wait_from_gpu(wait));
+        wait.ObjectHandleArray = 7;
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->wait_from_gpu(wait));
+        wait.ObjectHandleArray = this->storage + 0x100;
+        this->emu.memory.write_memory(wait.ObjectHandleArray, fence);
+        wait.ObjectCount = 1;
+        wait.Value.FenceValue = 7;
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, this->wait_from_gpu(wait));
+        wait.Value.MonitoredFenceValueArray = this->storage + 0x200;
+        this->emu.memory.write_memory(wait.Value.MonitoredFenceValueArray, uint64_t{7});
+        ASSERT_EQ(STATUS_SUCCESS, this->wait_from_gpu(wait));
+
+        const auto notification = this->emu.process.events.store(event{});
+        const std::array contexts{wait.hContext};
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_gpu(this->emu, contexts, {}, notification, false, false));
+        dxgk.advance(this->emu);
+        EXPECT_FALSE(this->emu.process.events.get(notification)->is_signaled());
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.signal_from_cpu(this->emu, {{.handle = fence, .value = 7}}, false));
+        dxgk.advance(this->emu);
+        EXPECT_TRUE(this->emu.process.events.get(notification)->is_signaled());
     }
 
     TEST_F(DxgkSharedSyncTest, NtHandleOpenSharesMonitoredFenceValueThroughSourceAndHandleClose)
