@@ -752,6 +752,26 @@ namespace sogen
         }
         this->suspended = create_flags & THREAD_CREATE_FLAGS_CREATE_SUSPENDED;
 
+        const auto initialize_client_info = [&](TEB64& teb) {
+            const auto desktop = this->gs_segment->reserve<USER_DESKTOPINFO>();
+            desktop.access([&](USER_DESKTOPINFO& info) {
+                if (const auto* wnd = context.windows.get(context.default_desktop_window_handle))
+                {
+                    info.spwndDesktop = wnd->guest.value();
+                    info.flags = 0x1;
+                }
+            });
+            teb.Win32ClientInfo.arr[4] = desktop.value();
+            teb.Win32ClientInfo.arr[29] = USER_DEFAULT_DPI_CONTEXT;
+
+            // x64 user32 follows TEB+0x918 for a pointer, two nesting counters and another pointer at +0x10.
+            static_assert(offsetof(TEB64, Win32ClientInfo) + 35 * sizeof(uint64_t) == 0x918);
+            teb.Win32ClientInfo.arr[35] = this->gs_segment->reserve<std::array<uint64_t, 3>>().value();
+            this->client_thread_info = this->gs_segment->reserve<USER_CLIENTTHREADINFO>();
+            teb.Win32ClientInfo.arr[12] = this->client_thread_info->value();
+            this->publish_client_thread_info();
+        };
+
         // native 64-bit
         if (!context.is_wow64_process)
         {
@@ -784,20 +804,7 @@ namespace sogen
                 teb_obj.StaticUnicodeString.MaximumLength = sizeof(teb_obj.StaticUnicodeBuffer);
                 teb_obj.StaticUnicodeString.Buffer = this->teb64->value() + offsetof(TEB64, StaticUnicodeBuffer);
 
-                const auto desktop_info_obj = this->gs_segment->reserve<USER_DESKTOPINFO>();
-                desktop_info_obj.access([&](USER_DESKTOPINFO& info) {
-                    if (const auto* wnd = context.windows.get(context.default_desktop_window_handle))
-                    {
-                        info.spwndDesktop = wnd->guest.value();
-                        info.flags = 0x1;
-                    }
-                });
-                teb_obj.Win32ClientInfo.arr[4] = desktop_info_obj.value();
-                teb_obj.Win32ClientInfo.arr[29] = USER_DEFAULT_DPI_CONTEXT;
-
-                this->client_thread_info = this->gs_segment->reserve<USER_CLIENTTHREADINFO>();
-                teb_obj.Win32ClientInfo.arr[12] = this->client_thread_info->value();
-                this->publish_client_thread_info();
+                initialize_client_info(teb_obj);
             });
 
             return;
@@ -872,23 +879,8 @@ namespace sogen
 
             // Note: TLS slot [10] (WOW64_INFO_PTR) will be set by wow64.dll during initialization
 
-            // WoW64 32-bit user32 reads its CLIENTINFO from the 64-bit TEB (pci = TEB32 - WowTebOffset = TEB64),
-            // so it needs the desktop-info pointer published here just like the native path does. Without it,
-            // user32!GetDesktopWindow dereferences a null Win32ClientInfo[4] on the first UI call of every thread.
-            const auto desktop_info_obj = this->gs_segment->reserve<USER_DESKTOPINFO>();
-            desktop_info_obj.access([&](USER_DESKTOPINFO& info) {
-                if (const auto* wnd = context.windows.get(context.default_desktop_window_handle))
-                {
-                    info.spwndDesktop = wnd->guest.value();
-                    info.flags = 0x1;
-                }
-            });
-            teb_obj.Win32ClientInfo.arr[4] = desktop_info_obj.value();
-            teb_obj.Win32ClientInfo.arr[29] = USER_DEFAULT_DPI_CONTEXT;
-
-            this->client_thread_info = this->gs_segment->reserve<USER_CLIENTTHREADINFO>();
-            teb_obj.Win32ClientInfo.arr[12] = this->client_thread_info->value();
-            this->publish_client_thread_info();
+            // WoW64 user32 also reads CLIENTINFO through the native TEB.
+            initialize_client_info(teb_obj);
         });
 
         // Allocate dynamic 32-bit stack for WOW64 thread
