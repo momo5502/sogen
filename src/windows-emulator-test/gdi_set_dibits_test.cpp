@@ -4,6 +4,10 @@
 
 namespace sogen::syscalls
 {
+    NTSTATUS handle_NtGdiDdDDICreateDCFromMemory(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create_dc);
+    NTSTATUS handle_NtGdiDdDDIDestroyDCFromMemory(const syscall_context& c, emulator_object<EMU_D3DKMT_DESTROYDCFROMMEMORY> destroy_dc);
+    BOOL handle_NtGdiBeginGdiRendering(const syscall_context& c, uint32_t bitmap, BOOL discard, uint32_t device);
+    BOOL handle_NtGdiEndGdiRendering(const syscall_context& c, uint32_t bitmap, BOOL discard, emulator_pointer output, uint32_t device);
     NTSTATUS handle_NtGdiInit(const syscall_context& c);
     uint64_t handle_NtGdiCreateCompatibleDC(const syscall_context& c, hdc dc);
     uint64_t handle_NtGdiCreateBitmap(const syscall_context& c, uint32_t width, uint32_t height, uint32_t planes, uint32_t bits_pixel,
@@ -23,6 +27,7 @@ namespace sogen::syscalls
     uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, hdc dc, uint64_t section_app, uint32_t offset, emulator_pointer info,
                                           uint32_t usage, uint32_t header_size, uint32_t flags, uint64_t color_space,
                                           emulator_object<emulator_pointer> bits);
+    uint32_t handle_NtGdiExtGetObjectW(const syscall_context& c, uint32_t handle_value, uint32_t size, emulator_pointer buffer);
     uint32_t handle_NtGdiGetDeviceCaps(const syscall_context& c, hdc dc, uint32_t index);
     BOOL handle_NtGdiBitBlt(const syscall_context& c, hdc dst_dc, int x_dst, int y_dst, int width, int height, hdc src_dc, int x_src,
                             int y_src, DWORD rop, DWORD cr_back_color, FLONG fl);
@@ -342,5 +347,154 @@ namespace sogen::test
         EXPECT_EQ(0x0200u, raster & 0x0200u);
         EXPECT_EQ(0x0800u, raster & 0x0800u);
         EXPECT_EQ(0x2000u, raster & 0x2000u);
+    }
+
+    TEST_F(GdiSetDIBitsTest, MemoryDcSharesPitchedRowsAcrossRenderingPasses)
+    {
+        const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create{this->emu.memory, this->info + 0x200};
+        const emulator_object<EMU_D3DKMT_DESTROYDCFROMMEMORY> destroy{this->emu.memory, this->info + 0x300};
+        const auto output = this->info + 0x400;
+        for (const auto format : {21u, 22u})
+        {
+            create.write({.pMemory = this->bits,
+                          .Format = format,
+                          .Width = 4,
+                          .Height = 2,
+                          .Pitch = 32,
+                          .hDeviceDc = 0,
+                          .pColorTable = 0,
+                          .hDc = 0,
+                          .hBitmap = 0});
+            ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
+            const auto handles = create.read();
+            const auto memory_dc = static_cast<hdc>(handles.hDc);
+            const auto bitmap = static_cast<uint32_t>(handles.hBitmap);
+            this->set_origins(memory_dc, {5, 3}, {6, 4});
+            this->emu.memory.write_memory(this->bits, 0x7F445566u);
+            this->emu.memory.write_memory(this->bits + 16, 0x12345678u);
+            this->emu.memory.write_memory(this->bits + 36, 0x11223344u);
+            this->emu.memory.write_memory(output, 0xFFFFFFFFu);
+            EXPECT_EQ(0x102030u, syscalls::handle_NtGdiSetPixel(this->context(), memory_dc, 0, 0, 0x102030));
+            constexpr DWORD whiteness = 0x00FF0062;
+            ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), memory_dc, 1, 0, 1, 1, whiteness));
+            EXPECT_EQ(0xFFFFFFu, this->emu.memory.read_memory<uint32_t>(this->bits + 40) & 0xFFFFFFu);
+            this->emu.memory.write_memory(this->bits + 12, 0u);
+            this->emu.memory.write_memory(this->info + 0x500, RECT{.left = 2, .top = -1, .right = 3, .bottom = 0});
+            ASSERT_TRUE(syscalls::handle_NtGdiExtTextOutW(this->context(), memory_dc, 0, 0, 0x2, this->info + 0x500, 0, 0, 0, 0));
+            EXPECT_EQ(0xFFFFFFu, this->emu.memory.read_memory<uint32_t>(this->bits + 12) & 0xFFFFFFu);
+            EXPECT_EQ(0xFFFFFFu, syscalls::handle_NtGdiGetPixel(this->context(), memory_dc, 1, 0));
+            EXPECT_TRUE(syscalls::handle_NtGdiEndGdiRendering(this->context(), bitmap, FALSE, output, 0));
+            EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(output));
+            EXPECT_EQ(0x00302010u, this->emu.memory.read_memory<uint32_t>(this->bits + 36));
+            EXPECT_EQ(0x12345678u, this->emu.memory.read_memory<uint32_t>(this->bits + 16));
+            EXPECT_EQ(0x7F445566u, this->emu.memory.read_memory<uint32_t>(this->bits));
+            EXPECT_TRUE(syscalls::handle_NtGdiEndGdiRendering(this->context(), bitmap, FALSE, 0, 0));
+            this->emu.memory.write_memory(this->bits + 36, 0xAABBCCDDu);
+            EXPECT_TRUE(syscalls::handle_NtGdiBeginGdiRendering(this->context(), bitmap, FALSE, 0));
+            EXPECT_TRUE(syscalls::handle_NtGdiBeginGdiRendering(this->context(), bitmap, TRUE, 0));
+            EXPECT_EQ(0xDDCCBBu, syscalls::handle_NtGdiGetPixel(this->context(), memory_dc, 0, 0));
+            EXPECT_TRUE(syscalls::handle_NtGdiEndGdiRendering(this->context(), bitmap, TRUE, 0, 0));
+            EXPECT_FALSE(syscalls::handle_NtGdiEndGdiRendering(this->context(), bitmap, FALSE, 1, 0));
+            ASSERT_EQ(0x68u, syscalls::handle_NtGdiExtGetObjectW(this->context(), bitmap, 0x68, output));
+            EXPECT_EQ(16u, this->emu.memory.read_memory<uint32_t>(output + 12));
+            EXPECT_EQ(this->bits, this->emu.memory.read_memory<uint64_t>(output + 24));
+            destroy.write({.hDc = handles.hDc, .hBitmap = handles.hBitmap});
+            ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIDestroyDCFromMemory(this->context(), destroy));
+            EXPECT_EQ(0xAABBCCDDu, this->emu.memory.read_memory<uint32_t>(this->bits + 36));
+            EXPECT_FALSE(syscalls::handle_NtGdiBeginGdiRendering(this->context(), bitmap, FALSE, 0));
+        }
+    }
+
+    TEST_F(GdiSetDIBitsTest, PixelAccessDoesNotDependOnUnrelatedMemoryDcPages)
+    {
+        const auto pixels = this->emu.memory.allocate_memory(0x4000, memory_permission::read_write);
+        const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create{this->emu.memory, this->info + 0x200};
+        create.write({.pMemory = pixels,
+                      .Format = 21,
+                      .Width = 2048,
+                      .Height = 2,
+                      .Pitch = 8192,
+                      .hDeviceDc = 0,
+                      .pColorTable = 0,
+                      .hDc = 0,
+                      .hBitmap = 0});
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
+        const auto handles = create.read();
+        const auto memory_dc = static_cast<hdc>(handles.hDc);
+        ASSERT_TRUE(this->emu.memory.decommit_memory(pixels, 0x3000));
+        this->emu.memory.write_memory(pixels + 0x3000, 0x00112233u);
+        EXPECT_EQ(0x332211u, syscalls::handle_NtGdiGetPixel(this->context(), memory_dc, 1024, 1));
+        ASSERT_TRUE(syscalls::handle_NtGdiPatBlt(this->context(), memory_dc, 1024, 1, 1, 1, 0x00550009));
+        EXPECT_EQ(0xEEDDCCu, this->emu.memory.read_memory<uint32_t>(pixels + 0x3000) & 0xFFFFFFu);
+        const emulator_object<EMU_D3DKMT_DESTROYDCFROMMEMORY> destroy{this->emu.memory, this->info + 0x300};
+        destroy.write({.hDc = handles.hDc, .hBitmap = handles.hBitmap});
+        EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDIDestroyDCFromMemory(this->context(), destroy));
+    }
+
+    TEST_F(GdiSetDIBitsTest, MemoryDcRejectsIncompatiblePixelLayouts)
+    {
+        const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create{this->emu.memory, this->info + 0x200};
+        for (const auto format : {32u, 33u})
+        {
+            create.write({.pMemory = this->bits,
+                          .Format = format,
+                          .Width = 4,
+                          .Height = 2,
+                          .Pitch = 32,
+                          .hDeviceDc = 0,
+                          .pColorTable = 0,
+                          .hDc = 0,
+                          .hBitmap = 0});
+            EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
+        }
+        create.write({.pMemory = this->bits,
+                      .Format = 21,
+                      .Width = 4,
+                      .Height = 2,
+                      .Pitch = 12,
+                      .hDeviceDc = 0,
+                      .pColorTable = 0,
+                      .hDc = 0,
+                      .hBitmap = 0});
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, syscalls::handle_NtGdiDdDDICreateDCFromMemory(this->context(), create));
+    }
+
+    TEST_F(GdiSetDIBitsTest, OrdinaryBitmapCannotEnterSharedRendering)
+    {
+        const auto bitmap = static_cast<uint32_t>(syscalls::handle_NtGdiCreateBitmap(this->context(), 4, 4, 1, 32, 0));
+        ASSERT_NE(0u, bitmap);
+        const auto output = this->info + 0x200;
+        this->emu.memory.write_memory(output, 1u);
+        EXPECT_FALSE(syscalls::handle_NtGdiBeginGdiRendering(this->context(), bitmap, FALSE, 0));
+        EXPECT_FALSE(syscalls::handle_NtGdiEndGdiRendering(this->context(), bitmap, FALSE, output, 0));
+        EXPECT_EQ(0u, this->emu.memory.read_memory<uint32_t>(output));
+    }
+
+    TEST_F(GdiSetDIBitsTest, NativeGetObjectUsesTheDibSectionLayout)
+    {
+        constexpr uint64_t section = 0x1234567887654321;
+        constexpr uint32_t section_offset = 0x200;
+        constexpr uint32_t dibsection_size = 0x68;
+        const auto output = this->info + 0x200;
+        const auto bits_output = this->info + 0x300;
+
+        const auto bitmap = syscalls::handle_NtGdiCreateDIBSection(this->context(), this->dc, section, section_offset, this->info, 0,
+                                                                   sizeof(EMU_BITMAPINFOHEADER), 0, 0,
+                                                                   emulator_object<emulator_pointer>{this->emu.memory, bits_output});
+        ASSERT_NE(bitmap, 0u);
+        EXPECT_FALSE(syscalls::handle_NtGdiEndGdiRendering(this->context(), static_cast<uint32_t>(bitmap), FALSE, output, 0));
+
+        EXPECT_EQ(dibsection_size,
+                  syscalls::handle_NtGdiExtGetObjectW(this->context(), static_cast<uint32_t>(bitmap), dibsection_size, output));
+        EXPECT_EQ(this->emu.memory.read_memory<uint64_t>(bits_output), this->emu.memory.read_memory<uint64_t>(output + 0x18));
+        EXPECT_EQ(sizeof(EMU_BITMAPINFOHEADER), this->emu.memory.read_memory<uint32_t>(output + 0x20));
+        EXPECT_EQ(section, this->emu.memory.read_memory<uint64_t>(output + 0x58));
+        EXPECT_EQ(section_offset, this->emu.memory.read_memory<uint32_t>(output + 0x60));
+
+        const auto compatible_bitmap =
+            syscalls::handle_NtGdiCreateBitmap(this->context(), static_cast<uint32_t>(k_dib_row.size()), 1, 1, 32, 0);
+        ASSERT_NE(compatible_bitmap, 0u);
+        EXPECT_EQ(0x20u,
+                  syscalls::handle_NtGdiExtGetObjectW(this->context(), static_cast<uint32_t>(compatible_bitmap), dibsection_size, output));
     }
 }

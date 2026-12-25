@@ -250,7 +250,10 @@ namespace sogen
             constexpr uint32_t k_logbrush_size = 0x10;
             constexpr uint32_t k_logpen_size = 0x10;
             constexpr uint32_t k_extlogpen_size = 0x20;
-            constexpr uint32_t k_bitmap_size = 0x18;
+            constexpr uint32_t k_bitmap64_size = 0x20;
+            constexpr uint32_t k_dibsection64_size = 0x68;
+            constexpr uint32_t k_bi_rgb = 0;
+            constexpr uint32_t k_bi_bitfields = 3;
 
             constexpr uint32_t k_textmetric_size = 0x3C;
             constexpr uint32_t k_default_font_height = 16;
@@ -1214,6 +1217,17 @@ namespace sogen
                 }
 
                 return result;
+            }
+
+            bool is_memory_dc_bitmap(const gdi_bitmap_surface& surface)
+            {
+                return surface.is_dib_section && !surface.guest_owns_memory;
+            }
+
+            bool is_memory_dc_bitmap(const syscall_context& c, const uint32_t bitmap)
+            {
+                const auto it = c.proc.gdi_bitmap_surfaces.find(bitmap);
+                return it != c.proc.gdi_bitmap_surfaces.end() && is_memory_dc_bitmap(it->second);
             }
 
             RECT clamped_to_surface(const gdi_bitmap_surface& surface, const int64_t left, const int64_t top, const int64_t right,
@@ -3272,7 +3286,7 @@ namespace sogen
                 case k_gdi_font_type:
                     return k_logfontw_size;
                 case k_gdi_bitmap_type:
-                    return k_bitmap_size;
+                    return k_bitmap64_size;
                 case k_gdi_region_type:
                     return k_gdi_region_attr_size;
                 default:
@@ -4477,7 +4491,10 @@ namespace sogen
             }
 
             auto& surface = it->second;
-            sync_surface_from_guest_dib(c, surface);
+            if (!sync_surface_from_guest_dib(c, surface))
+            {
+                return 0;
+            }
 
             const uint32_t bpp = surface.guest_bpp;
 
@@ -4551,9 +4568,9 @@ namespace sogen
             return static_cast<int32_t>(copy_size);
         }
 
-        uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, const hdc /*dc*/, const uint64_t /*section_app*/,
-                                              const uint32_t /*offset*/, const emulator_pointer info, const uint32_t /*usage*/,
-                                              const uint32_t header_size, const uint32_t /*flags*/, const uint64_t /*color_space*/,
+        uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, const hdc /*dc*/, const uint64_t section_app, const uint32_t offset,
+                                              const emulator_pointer info, const uint32_t /*usage*/, const uint32_t header_size,
+                                              const uint32_t /*flags*/, const uint64_t /*color_space*/,
                                               const emulator_object<emulator_pointer> bits)
         {
             if (info == 0 || !bits || header_size < sizeof(EMU_BITMAPINFOHEADER))
@@ -4606,6 +4623,22 @@ namespace sogen
             surface->guest_bpp = header.biBitCount;
             surface->guest_top_down = header.biHeight < 0;
             surface->guest_owns_memory = true;
+            surface->is_dib_section = true;
+            surface->dib_header = header;
+            surface->dib_header.biSize = sizeof(EMU_BITMAPINFOHEADER);
+            surface->dib_header.biHeight = static_cast<LONG>(abs_height);
+            surface->dib_header.biSizeImage = static_cast<uint32_t>(allocation_bytes);
+            surface->dib_section = section_app;
+            surface->dib_offset = offset;
+            if (header.biCompression == k_bi_bitfields)
+            {
+                c.emu.read_memory(info + sizeof(EMU_BITMAPINFOHEADER), surface->dib_bitfields.data(), sizeof(surface->dib_bitfields));
+            }
+            else if (header.biCompression == k_bi_rgb && header.biBitCount == 16)
+            {
+                surface->dib_header.biCompression = k_bi_bitfields;
+                surface->dib_bitfields = {0x7C00, 0x03E0, 0x001F};
+            }
 
             bits.write(guest_bits);
             return handle_value;
@@ -5364,7 +5397,11 @@ namespace sogen
                 return get_pen_object(c, entry.Object, size, buffer);
             }
 
-            const uint32_t object_size = get_gdi_object_size(object_type);
+            const auto surface_it = c.proc.gdi_bitmap_surfaces.find(handle_value);
+            const auto is_bitmap = object_type == k_gdi_bitmap_type && surface_it != c.proc.gdi_bitmap_surfaces.end();
+            const auto is_dib_section = is_bitmap && surface_it->second.is_dib_section;
+
+            uint32_t object_size = get_gdi_object_size(object_type);
             if (object_size == 0)
             {
                 return 0;
@@ -5373,6 +5410,11 @@ namespace sogen
             if (buffer == 0)
             {
                 return object_size;
+            }
+
+            if (is_dib_section && size >= k_dibsection64_size)
+            {
+                object_size = k_dibsection64_size;
             }
 
             if (size < object_size)
@@ -5388,25 +5430,28 @@ namespace sogen
                 const auto entry_count = static_cast<uint16_t>(palette == c.proc.gdi_palettes.end() ? 0 : palette->second.size());
                 std::memcpy(object_data.data(), &entry_count, sizeof(entry_count));
             }
-            else if (object_type == k_gdi_bitmap_type)
+            else if (is_bitmap)
             {
-                const auto bmp_it = c.proc.gdi_bitmap_surfaces.find(handle_value);
-                if (bmp_it != c.proc.gdi_bitmap_surfaces.end())
-                {
-                    const auto& surface = bmp_it->second;
-                    const auto bpp = static_cast<uint16_t>(surface.guest_bpp != 0 ? surface.guest_bpp : 32u);
-                    const auto width_bytes =
-                        surface.guest_stride != 0 ? surface.guest_stride : static_cast<uint32_t>(dib_stride(surface.width, bpp));
+                const auto& surface = surface_it->second;
+                const auto bpp = static_cast<uint16_t>(surface.guest_bpp != 0 ? surface.guest_bpp : 32u);
+                // GetObject reports the packed scan line even when a memory DC uses a larger pitch.
+                const auto width_bytes = static_cast<uint32_t>(dib_stride(surface.width, bpp));
 
-                    // BITMAP (32-bit layout): bmType@0, bmWidth@4, bmHeight@8, bmWidthBytes@12,
-                    // bmPlanes@16 (WORD), bmBitsPixel@18 (WORD), bmBits@20 (PVOID32).
-                    const utils::safe_buffer_accessor<uint8_t> bitmap{object_data};
-                    bitmap.as<int32_t>(4).set(static_cast<int32_t>(surface.width));
-                    bitmap.as<int32_t>(8).set(static_cast<int32_t>(surface.height));
-                    bitmap.as<int32_t>(12).set(static_cast<int32_t>(width_bytes));
-                    bitmap.as<uint16_t>(16).set(1);
-                    bitmap.as<uint16_t>(18).set(bpp);
-                    bitmap.as<uint32_t>(20).set(static_cast<uint32_t>(surface.guest_bits));
+                const utils::safe_buffer_accessor<uint8_t> bitmap{object_data};
+                bitmap.as<int32_t>(4).set(static_cast<int32_t>(surface.width));
+                bitmap.as<int32_t>(8).set(static_cast<int32_t>(surface.height));
+                bitmap.as<int32_t>(12).set(static_cast<int32_t>(width_bytes));
+                bitmap.as<uint16_t>(16).set(1);
+                bitmap.as<uint16_t>(18).set(bpp);
+                bitmap.as<uint64_t>(24).set(surface.guest_bits);
+
+                if (object_size == k_dibsection64_size)
+                {
+                    std::memcpy(object_data.data() + k_bitmap64_size, &surface.dib_header, sizeof(surface.dib_header));
+                    std::memcpy(object_data.data() + k_bitmap64_size + sizeof(surface.dib_header), surface.dib_bitfields.data(),
+                                sizeof(surface.dib_bitfields));
+                    bitmap.as<uint64_t>(0x58).set(surface.dib_section);
+                    bitmap.as<uint32_t>(0x60).set(surface.dib_offset);
                 }
             }
             else if (object_type == k_gdi_font_type)
@@ -9313,6 +9358,23 @@ namespace sogen
             return device && c.proc.dxgk.destroy_device(c.win_emu, *device) ? STATUS_SUCCESS : STATUS_INVALID_HANDLE;
         }
 
+        BOOL handle_NtGdiBeginGdiRendering(const syscall_context& c, const uint32_t bitmap, BOOL /*discard*/, uint32_t /*device*/)
+        {
+            return is_memory_dc_bitmap(c, bitmap) ? TRUE : FALSE;
+        }
+
+        BOOL handle_NtGdiEndGdiRendering(const syscall_context& c, const uint32_t bitmap, BOOL /*discard*/, const emulator_pointer output,
+                                         uint32_t /*device*/)
+        {
+            constexpr uint32_t result = 0;
+            if (output && !write_guest_block(c, output, &result, sizeof(result)))
+            {
+                return FALSE;
+            }
+
+            return is_memory_dc_bitmap(c, bitmap) ? TRUE : FALSE;
+        }
+
         NTSTATUS handle_NtGdiDdDDICreateDCFromMemory(const syscall_context& c,
                                                      const emulator_object<EMU_D3DKMT_CREATEDCFROMMEMORY> create_dc)
         {
@@ -9322,12 +9384,23 @@ namespace sogen
             }
 
             const auto params = create_dc.read();
-            if (params.Width == 0 || params.Height == 0 || params.Pitch == 0 || params.pMemory == 0)
+            constexpr uint32_t d3dddifmt_a8r8g8b8 = 21;
+            constexpr uint32_t d3dddifmt_x8r8g8b8 = 22;
+            const auto row_bytes = static_cast<uint64_t>(params.Width) * sizeof(uint32_t);
+            if (params.Width == 0 || params.Height == 0 || params.Pitch < row_bytes || params.pMemory == 0 ||
+                params.Height > static_cast<uint32_t>(std::numeric_limits<LONG>::max()) ||
+                (params.Format != d3dddifmt_a8r8g8b8 && params.Format != d3dddifmt_x8r8g8b8))
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
             if (params.hDeviceDc != 0 && !c.proc.gdi_dc_states.contains(static_cast<uint32_t>(params.hDeviceDc)))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto extent = static_cast<uint64_t>(params.Height - 1) * params.Pitch + row_bytes;
+            if (!is_writable_range(c.win_emu, params.pMemory, extent))
             {
                 return STATUS_INVALID_PARAMETER;
             }
@@ -9339,64 +9412,21 @@ namespace sogen
                 return STATUS_NO_MEMORY;
             }
 
-            const auto initialize_surface = [&] {
-                constexpr uint32_t k_d3dddifmt_a8r8g8b8 = 21;
-                constexpr uint32_t k_d3dddifmt_x8r8g8b8 = 22;
-                constexpr uint32_t k_d3dddifmt_a8b8g8r8 = 32;
-                constexpr uint32_t k_d3dddifmt_x8b8g8r8 = 33;
-                constexpr size_t pixel_size = sizeof(uint32_t);
-
-                const auto width = static_cast<size_t>(params.Width);
-                const auto height = static_cast<size_t>(params.Height);
-                const auto pitch = static_cast<size_t>(params.Pitch);
-                const auto row_bytes = width * pixel_size;
-                if (pitch < row_bytes)
-                {
-                    return false;
-                }
-
-                std::vector<uint32_t> row(width);
-                for (size_t y = 0; y < height; ++y)
-                {
-                    c.emu.read_memory(params.pMemory + (y * pitch), row.data(), row_bytes);
-
-                    auto* dst = surface->pixels.data() + (y * width);
-                    switch (params.Format)
-                    {
-                    case k_d3dddifmt_a8r8g8b8:
-                        std::memcpy(dst, row.data(), row_bytes);
-                        break;
-
-                    case k_d3dddifmt_x8r8g8b8:
-                        for (size_t x = 0; x < width; ++x)
-                        {
-                            dst[x] = row[x] | 0xFF000000u;
-                        }
-                        break;
-
-                    case k_d3dddifmt_a8b8g8r8:
-                    case k_d3dddifmt_x8b8g8r8:
-                        for (size_t x = 0; x < width; ++x)
-                        {
-                            const auto src = row[x];
-                            const auto alpha = params.Format == k_d3dddifmt_x8b8g8r8 ? 0xFF000000u : (src & 0xFF000000u);
-                            dst[x] = alpha | ((src & 0x000000FFu) << 16) | (src & 0x0000FF00u) | ((src & 0x00FF0000u) >> 16);
-                        }
-                        break;
-
-                    default:
-                        return false;
-                    }
-                }
-
-                return true;
-            };
-
-            if (!initialize_surface())
-            {
-                handle_NtGdiDeleteObjectApp(c, bitmap_handle);
-                return STATUS_NOT_SUPPORTED;
-            }
+            surface->guest_bits = params.pMemory;
+            surface->guest_stride = params.Pitch;
+            surface->guest_top_down = true;
+            surface->is_dib_section = true;
+            surface->dib_header = {.biSize = sizeof(EMU_BITMAPINFOHEADER),
+                                   .biWidth = static_cast<LONG>(params.Width),
+                                   .biHeight = static_cast<LONG>(params.Height),
+                                   .biPlanes = 1,
+                                   .biBitCount = 32,
+                                   .biCompression = k_bi_rgb,
+                                   .biSizeImage = 0,
+                                   .biXPelsPerMeter = 0,
+                                   .biYPelsPerMeter = 0,
+                                   .biClrUsed = 0,
+                                   .biClrImportant = 0};
 
             uint64_t dc_attr = 0;
             const auto dc_handle = allocate_gdi_dc(c, dc_attr);
@@ -9692,7 +9722,7 @@ namespace sogen
             }
 
             const auto bgra = colorref_to_bgra(color);
-            set_surface_pixel(*surface, surface_x, surface_y, bgra);
+            set_surface_pixel(*surface, surface_x, surface_y, is_memory_dc_bitmap(*surface) ? bgra & 0x00FFFFFFu : bgra);
             accumulate_drawing_bounds(c, dc, position.x, position.y, position.x + 1, position.y + 1);
             transfer_dib(c, *surface, RECT{.left = surface_x, .top = surface_y, .right = surface_x + 1, .bottom = surface_y + 1},
                          dib_transfer::store);
