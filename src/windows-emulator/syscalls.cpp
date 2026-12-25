@@ -1013,6 +1013,7 @@ namespace sogen
         BOOL handle_NtGdiGetDCDword(const syscall_context& c, hdc dc, uint32_t index, emulator_pointer result);
         BOOL handle_NtGdiGetDCPoint(const syscall_context& c, hdc dc, uint32_t index, emulator_pointer result);
         BOOL handle_NtGdiGetAndSetDCDword(const syscall_context& c, hdc dc, uint32_t method, uint32_t value, emulator_pointer result);
+        BOOL handle_NtGdiGetTransform(const syscall_context& c, hdc dc, uint32_t transform, emulator_pointer result);
         BOOL handle_NtGdiTransformPoints(const syscall_context& c, hdc dc, emulator_pointer source, emulator_pointer destination,
                                          int32_t count, uint32_t mode);
         BOOL handle_NtGdiScaleWindowExtEx(const syscall_context& c, hdc dc, int32_t x_numerator, int32_t x_denominator, int32_t y_numerator,
@@ -2066,6 +2067,7 @@ namespace sogen
         add_handler(NtGdiGetDCDword);
         add_handler(NtGdiGetDCPoint);
         add_handler(NtGdiGetAndSetDCDword);
+        add_handler(NtGdiGetTransform);
         add_handler(NtGdiTransformPoints);
         add_handler(NtGdiScaleWindowExtEx);
         add_handler(NtGdiScaleViewportExtEx);
