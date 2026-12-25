@@ -91,6 +91,15 @@ if(SOGEN_ENABLE_SDL3 AND NOT EMSCRIPTEN AND NOT ANDROID)
     set(SDL_TESTS OFF CACHE BOOL "" FORCE)
     set(SDL_EXAMPLES OFF CACHE BOOL "" FORCE)
     set(SDL_INSTALL OFF CACHE BOOL "" FORCE)
+    foreach(subsystem CAMERA DIALOG HAPTIC HIDAPI JOYSTICK POWER SENSOR TRAY)
+      set(SDL_${subsystem} OFF CACHE BOOL "" FORCE)
+    endforeach()
+    if(APPLE)
+      # SDL's Cocoa mouse code uses GameController even when joystick support is disabled.
+      set(SDL_FRAMEWORK_GAMECONTROLLER ON)
+    else()
+      set(SDL_NOTIFICATION OFF CACHE BOOL "" FORCE)
+    endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND NOT SDL_UNIX_CONSOLE_BUILD)
       # Require both display backends on Linux: Wayland for desktop sessions, and X11 for environments
       # that only expose Xwayland (e.g. the Steam Deck's Gaming Mode under gamescope, which does not set

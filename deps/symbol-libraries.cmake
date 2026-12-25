@@ -49,6 +49,8 @@ function(sogen_add_symbol_curl)
     set(MBEDX509_LIBRARY sogen_mbedx509)
     set(MBEDCRYPTO_LIBRARY sogen_mbedcrypto)
   endif()
+  set(CMAKE_UNITY_BUILD ON)
+  set(CMAKE_UNITY_BUILD_BATCH_SIZE 16)
   add_subdirectory(curl EXCLUDE_FROM_ALL SYSTEM)
 endfunction()
 
