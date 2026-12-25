@@ -78,7 +78,8 @@ namespace sogen
         uint32_t captureCount;
         uint8_t pad_1b54[0x2];
         uint16_t systemDpi;
-        uint8_t pad_1b58[0x286];
+        uint8_t pad_1b58[0x1F8];
+        uint64_t clientWorkerNtDll[18];
         uint64_t foregroundWindow;
     };
 
@@ -98,6 +99,7 @@ namespace sogen
     static_assert(offsetof(USER_SERVERINFO, keyStateGeneration) == 0x1B48);
     static_assert(offsetof(USER_SERVERINFO, asyncKeyStateGeneration) == 0x1B4C);
     static_assert(offsetof(USER_SERVERINFO, systemDpi) == 0x1B56);
+    static_assert(offsetof(USER_SERVERINFO, clientWorkerNtDll) == 0x1D50);
     static_assert(offsetof(USER_SERVERINFO, foregroundWindow) == 0x1DE0);
     static_assert(sizeof(USER_SERVERINFO) == 0x1de8);
 
