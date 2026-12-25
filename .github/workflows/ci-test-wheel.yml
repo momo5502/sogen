@@ -1,0 +1,112 @@
+name: Test Python Wheel
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      display:
+        required: true
+        type: string
+      artifact:
+        required: true
+        type: string
+      verbose:
+        type: string
+        default: 'false'
+
+jobs:
+  test:
+    name: Test Python Wheel (${{ inputs.display }})
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.14"
+        env:
+          PIP_NO_CACHE_DIR: 1
+
+      - name: Download wheel artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: sogen-wheel-${{ inputs.artifact }}
+          path: dist
+
+      - name: Install wheel
+        shell: bash
+        run: python -m pip install --upgrade pip && python -m pip install --force-reinstall dist/*.whl
+
+      - name: Download Windows x86_64 Guest Samples
+        uses: actions/download-artifact@v8
+        with:
+          name: Guest Samples Windows x86_64
+          path: guest-samples/x86_64
+
+      - name: Download Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows 2025 Emulation Root
+          path: build/release/artifacts/root
+
+      - name: Copy Test Sample
+        run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/root/filesys/c/
+
+      - name: Run Python Test Script
+        run: python src/python-bindings/test.py
+        env:
+          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+          ANALYSIS_SAMPLE: ${{github.workspace}}/guest-samples/x86_64/test-sample.exe
+
+      - name: Download Windows arm64 Guest Samples
+        uses: actions/download-artifact@v8
+        with:
+          name: Guest Samples Windows arm64
+          path: guest-samples/arm64
+
+      - name: Download ARM64 Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows 11 arm64 Emulation Root
+          path: arm64-root
+
+      - name: Copy ARM64 Sample
+        run: cp guest-samples/arm64/hello_crt.exe arm64-root/filesys/c/
+
+      - name: Run Python ARM64 Test Script
+        run: python src/python-bindings/test_arm64.py
+        env:
+          EMULATOR_ARM64_ROOT: ${{github.workspace}}/arm64-root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+
+      - name: Run Python Linux Unicorn Test Script
+        if: ${{ startsWith(inputs.runner, 'ubuntu') }}
+        run: |
+          python src/python-bindings/test_linux.py
+          python src/python-bindings/test_linux_gc.py
+        env:
+          LINUX_PYTHON_TEST_BINARY: /bin/true
+          LINUX_PYTHON_TEST_ROOT: /
+          LINUX_PYTHON_TEST_BACKEND: unicorn
+
+      - name: Enable KVM
+        if: ${{ startsWith(inputs.runner, 'ubuntu') }}
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Run Python Linux KVM Test Script
+        if: ${{ startsWith(inputs.runner, 'ubuntu') }}
+        run: |
+          python src/python-bindings/test_linux.py
+          python src/python-bindings/test_linux_gc.py
+        env:
+          LINUX_PYTHON_TEST_BINARY: /bin/true
+          LINUX_PYTHON_TEST_ROOT: /
+          LINUX_PYTHON_TEST_BACKEND: kvm

@@ -1,0 +1,107 @@
+name: Test Host
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+      gcc-version:
+        type: string
+        default: ''
+      verbose:
+        type: string
+        default: 'false'
+
+jobs:
+  test:
+    name: Test
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup Environment Variables
+        shell: bash
+        run: |
+          echo "RUST_BACKTRACE=1" >> $GITHUB_ENV
+          echo "ASAN_OPTIONS=detect_odr_violation=0" >> $GITHUB_ENV
+
+      - name: Configure fast APT mirror
+        uses: vegardit/fast-apt-mirror.sh@1.4.5
+        if: "${{ inputs.gcc-version }}"
+        with:
+          exclude-current: true
+
+      # The sanitizer binaries need the runtime of the GCC that built them.
+      - name: Install GCC
+        uses: nick-fields/retry@v4.0.0
+        if: "${{ inputs.gcc-version }}"
+        with:
+          max_attempts: 5
+          timeout_minutes: 15
+          retry_wait_seconds: 60
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc-${{ inputs.gcc-version }} g++-${{ inputs.gcc-version }}
+            sudo update-alternatives --install /usr/bin/cc cc /usr/bin/gcc-${{ inputs.gcc-version }} 100
+            sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-${{ inputs.gcc-version }} 100
+            sudo update-alternatives --set cc /usr/bin/gcc-${{ inputs.gcc-version }}
+            sudo update-alternatives --set c++ /usr/bin/g++-${{ inputs.gcc-version }}
+
+      - name: Download Test Configuration
+        uses: actions/download-artifact@v8
+        with:
+          name: Temp ${{ inputs.platform }} Release Test Config
+          path: build/release
+
+      - name: Download Artifacts
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: ${{ inputs.platform }} Release Artifacts
+          path: build/release/artifacts
+
+      - name: Download Windows x86_64 Guest Sample
+        uses: actions/download-artifact@v8
+        with:
+          name: Guest Samples Windows x86_64
+          path: guest-samples/x86_64
+
+      - name: Download Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows 2025 Emulation Root
+          path: build/release/artifacts/root
+
+      - name: Copy Test Sample
+        run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/root/filesys/c/
+
+      # Built from the runner's own system files and kept out of the artifacts: it must never be published.
+      - name: Create macOS Emulation Root
+        if: ${{ runner.os == 'macOS' }}
+        run: src/tools/create-macos-root.sh "${{ runner.temp }}/macos-root"
+
+      - name: CMake Test
+        run: cd build/release && ctest --verbose -j
+        env:
+          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+          ANALYSIS_SAMPLE: ${{github.workspace}}/guest-samples/x86_64/test-sample.exe
+          LINUX_TEST_ROOT: ${{github.workspace}}/deps/sogen-linux-files/test/linux
+          MACOS_EMULATOR_ROOT: ${{ runner.temp }}/macos-root
+
+      - name: Upload Serialization Mismatch Dumps
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Serialization Mismatch ${{ inputs.platform }} Unicorn Release
+          path: |
+            build/release/artifacts/*.a.bin
+            build/release/artifacts/*.b.bin
+          if-no-files-found: ignore
+          retention-days: 7

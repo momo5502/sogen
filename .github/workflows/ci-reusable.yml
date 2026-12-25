@@ -204,63 +204,21 @@ jobs:
           path: "*"
           retention-days: 1
 
-  create-emulation-root:
-    name: Create Emulation Root
-    runs-on: ${{ matrix.runner }}
+  create-emulation-root-win2025:
+    name: Create Emulation Root (Windows 2025)
     needs: [build-root-tools]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - Windows 2025
-          - Windows 2022
-          #- Windows 2019
-        include:
-          - platform: Windows 2025
-            runner: windows-2025
-          - platform: Windows 2022
-            runner: windows-2022
-          #- platform: Windows 2019
-          #  runner: windows-2019
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v7
+    uses: ./.github/workflows/ci-create-windows-root.yml
+    with:
+      platform: "Windows 2025"
+      runner: "windows-2025"
 
-      - name: Download DirectX Runtime
-        run: curl --connect-timeout 20 --max-time 200 --retry 5 --retry-delay 2 --retry-max-time 200 -L -o directx_Jun2010_redist.exe https://download.microsoft.com/download/8/4/A/84A35BF1-DAFE-4AE8-82AF-AD2AE20B6B14/directx_Jun2010_redist.exe
-
-      - name: Extract DirectX Runtime
-        run: 'cmd /c "start /wait directx_Jun2010_redist.exe /Q /T:${{github.workspace}}/dxrt"'
-
-      - name: Install DirectX Runtime
-        run: "cmd /c \"start /wait .\\dxrt\\dxsetup.exe /silent\""
-
-      - name: Download Root Build Tools
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Temp Root Build Tools
-          path: build/release/artifacts
-
-      - name: Create Emulation Root
-        run: src/tools/create-root.bat
-
-      - name: Install DXVK, vkd3d-proton and Vulkan Shim
-        shell: pwsh
-        run: ./src/tools/install-gpu-runtime.ps1 -WindowsDir root/filesys/c/windows -Shim64 build/release/artifacts/vulkan-shim-x64.dll -Shim32 build/release/artifacts/vulkan-shim-x86.dll
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-
-      - name: Install Steam Shim
-        shell: pwsh
-        run: ./src/tools/install-steam-shim.ps1 -SteamDir root/filesys/c/steam -Shim64 build/release/artifacts/steamclient64.dll -Shim32 build/release/artifacts/steamclient.dll
-
-      - name: Upload Artifacts
-        uses: pyTooling/upload-artifact@v7
-        with:
-          name: ${{ matrix.platform }} Emulation Root
-          path: "*"
-          working-directory: root
-          retention-days: 1
+  create-emulation-root-win2022:
+    name: Create Emulation Root (Windows 2022)
+    needs: [build-root-tools]
+    uses: ./.github/workflows/ci-create-windows-root.yml
+    with:
+      platform: "Windows 2022"
+      runner: "windows-2022"
 
   create-arm64-emulation-root:
     name: Create ARM64 Emulation Root
@@ -280,579 +238,271 @@ jobs:
           working-directory: root
           retention-days: 1
 
-  build:
-    name: Build
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - Windows x86
-          - Windows x86_64
-          - Windows arm64
-          - MinGW x86_64
-          #- Linux x86_64 GCC
-          - Linux x86_64 GCC Sanitizer
-          - Linux x86_64 Clang
-          - Linux arm64 Clang
-          - macOS arm64
-          #- macOS x86_64
-          - iOS arm64
-          - Android x86_64
-          - Emscripten Web
-          - Emscripten Web Memory 64
-          - Emscripten Node.js
-        configuration:
-          #- Debug
-          - Release
-        include:
-          #- configuration: Debug
-          #  preset: debug
-          - configuration: Release
-            preset: release
-          - platform: Windows x86
-            runner: windows-latest
-            devcmd_arch: x86
-          - platform: Windows x86_64
-            runner: windows-latest
-            devcmd_arch: x64
-          - platform: Windows arm64
-            runner: windows-11-arm
-            devcmd_arch: arm64
-          - platform: MinGW x86_64
-            runner: ubuntu-24.04
-            rust-target: x86_64-pc-windows-gnu
-            cmake-options: "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/toolchain/mingw-w64.cmake"
-          - platform: Linux x86_64 GCC Sanitizer
-            runner: ubuntu-26.04
-            gcc-version: 16
-            cmake-options: "-DSOGEN_ENABLE_SANITIZER=On -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF"
-          #- platform: Linux x86_64 GCC
-          #  runner: ubuntu-24.04
-          - platform: Linux x86_64 Clang
-            runner: ubuntu-24.04
-            clang-version: 22
-          - platform: Linux arm64 Clang
-            runner: ubuntu-24.04-arm
-            clang-version: 22
-          - platform: iOS arm64
-            runner: macos-latest
-            rust-target: aarch64-apple-ios
-            cmake-options: "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/toolchain/ios.cmake"
-          - platform: macOS arm64
-            runner: macos-latest
-          #- platform: macOS x86_64
-          #  runner: macos-15-intel
-          - platform: Android x86_64
-            runner: ubuntu-24.04
-            abi: x86_64
-            rust-target: x86_64-linux-android
-            ndk-version: r26d
-            cmake-options: "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/toolchain/android-ndk.cmake"
-          - platform: Emscripten Web
-            runner: ubuntu-24.04
-            cmake-options: "-DSOGEN_ENABLE_RUST_CODE=Off -DCMAKE_TOOLCHAIN_FILE=$(dirname $(which emcc))/cmake/Modules/Platform/Emscripten.cmake"
-          - platform: Emscripten Web Memory 64
-            runner: ubuntu-24.04
-            cmake-options: "-DSOGEN_ENABLE_RUST_CODE=Off -DSOGEN_EMSCRIPTEN_MEMORY64=On -DCMAKE_TOOLCHAIN_FILE=$(dirname $(which emcc))/cmake/Modules/Platform/Emscripten.cmake"
-          - platform: Emscripten Node.js
-            runner: ubuntu-24.04
-            cmake-options: "-DSOGEN_EMSCRIPTEN_SUPPORT_NODEJS=On -DSOGEN_ENABLE_RUST_CODE=Off -DCMAKE_TOOLCHAIN_FILE=$(dirname $(which emcc))/cmake/Modules/Platform/Emscripten.cmake"
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
+  build-guest-samples-windows-x64:
+    name: Build Guest Samples (Windows x86_64)
+    uses: ./.github/workflows/ci-guest-samples.yml
+    with:
+      runner: "windows-latest"
+      arch: "x64"
+      artifact: "Guest Samples Windows x86_64"
 
-      - name: Configure fast APT mirror
-        uses: vegardit/fast-apt-mirror.sh@1.4.5
-        if: "${{ startsWith(matrix.platform, 'MinGW') || startsWith(matrix.platform, 'Linux') }}"
-        with:
-          exclude-current: true
+  build-guest-samples-windows-x86:
+    name: Build Guest Samples (Windows x86)
+    uses: ./.github/workflows/ci-guest-samples.yml
+    with:
+      runner: "windows-latest"
+      arch: "x86"
+      artifact: "Guest Samples Windows x86"
 
-      - name: Install Rust Target
-        if: "${{ matrix.rust-target }}"
-        run: rustup target add ${{ matrix.rust-target }}
+  build-guest-samples-windows-arm64:
+    name: Build Guest Samples (Windows arm64)
+    uses: ./.github/workflows/ci-guest-samples.yml
+    with:
+      runner: "windows-11-arm"
+      arch: "arm64"
+      artifact: "Guest Samples Windows arm64"
 
-      - name: Install Emscripten
-        if: "${{ startsWith(matrix.platform, 'Emscripten') }}"
-        uses: mymindstorm/setup-emsdk@v16
+  build-windows-x86:
+    name: Build (Windows x86, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Windows x86"
+      runner: "windows-latest"
+      devcmd_arch: "x86"
 
-      - name: Install GCC
-        uses: nick-fields/retry@v4.0.0
-        if: "${{ matrix.gcc-version }}"
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends gcc-${{ matrix.gcc-version }} g++-${{ matrix.gcc-version }}
-            sudo update-alternatives --install /usr/bin/cc cc /usr/bin/gcc-${{ matrix.gcc-version }} 100
-            sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-${{ matrix.gcc-version }} 100
-            sudo update-alternatives --set cc /usr/bin/gcc-${{ matrix.gcc-version }}
-            sudo update-alternatives --set c++ /usr/bin/g++-${{ matrix.gcc-version }}
+  build-windows-x64:
+    name: Build (Windows x86_64, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Windows x86_64"
+      runner: "windows-latest"
+      devcmd_arch: "x64"
 
-      - name: Install Clang
-        uses: nick-fields/retry@v4.0.0
-        if: "${{ matrix.clang-version }}"
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            wget https://apt.llvm.org/llvm.sh
-            chmod +x llvm.sh
-            sudo ./llvm.sh ${{ matrix.clang-version }}
-            sudo apt install -y clang-${{ matrix.clang-version }} lld-${{ matrix.clang-version }}
-            sudo update-alternatives --install /usr/bin/cc cc /usr/bin/clang-${{ matrix.clang-version }} 100
-            sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/clang++-${{ matrix.clang-version }} 100
-            sudo update-alternatives --set cc /usr/bin/clang-${{ matrix.clang-version }}
-            sudo update-alternatives --set c++ /usr/bin/clang++-${{ matrix.clang-version }}
+  build-windows-arm64:
+    name: Build (Windows arm64, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Windows arm64"
+      runner: "windows-11-arm"
+      devcmd_arch: "arm64"
 
-      # ubuntu-24.04-arm doesn't ship ninja-build preinstalled the way ubuntu-24.04 (x86_64) does,
-      # and every preset here requires the Ninja generator.
-      - name: Install Ninja
-        if: "${{ matrix.platform == 'Linux arm64 Clang' }}"
-        uses: nick-fields/retry@v4.0.0
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ninja-build
+  build-mingw:
+    name: Build (MinGW x86_64, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "MinGW x86_64"
+      runner: "ubuntu-24.04"
+      rust-target: "x86_64-pc-windows-gnu"
+      cmake-options: "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/toolchain/mingw-w64.cmake"
 
-      - name: Set up MinGW
-        uses: egor-tensin/setup-mingw@v3
-        if: "${{ startsWith(matrix.platform, 'MinGW') }}"
-        with:
-          platform: x64
+  build-linux-sanitizer:
+    name: Build (Linux x86_64 GCC Sanitizer, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Linux x86_64 GCC Sanitizer"
+      runner: "ubuntu-26.04"
+      gcc-version: "16"
+      cmake-options: "-DSOGEN_ENABLE_SANITIZER=On -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF"
 
-      - name: Enable Developer Command Prompt
-        uses: ilammy/msvc-dev-cmd@v1.13.0
-        if: ${{ startsWith(matrix.platform, 'Windows') }}
-        with:
-          arch: ${{ matrix.devcmd_arch }}
+  build-linux-clang:
+    name: Build (Linux x86_64 Clang, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Linux x86_64 Clang"
+      runner: "ubuntu-24.04"
+      clang-version: "22"
 
-      - uses: nttld/setup-ndk@v1
-        id: setup-ndk
-        if: ${{ startsWith(matrix.platform, 'Android') }}
-        with:
-          ndk-version: ${{ matrix.ndk-version }}
-          add-to-path: false
+  build-linux-arm64:
+    name: Build (Linux arm64 Clang, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Linux arm64 Clang"
+      runner: "ubuntu-24.04-arm"
+      clang-version: "22"
 
-      - name: Setup Android Environment Variables
-        shell: bash
-        if: ${{ startsWith(matrix.platform, 'Android') }}
-        run: |
-          echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> $GITHUB_ENV
-          echo "ANDROID_ABI=${{ matrix.abi }}" >> $GITHUB_ENV
+  build-macos-arm64:
+    name: Build (macOS arm64, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "macOS arm64"
+      runner: "macos-latest"
 
-      - name: Install Linux UI Dependencies
-        if: "${{ startsWith(matrix.platform, 'Linux') }}"
-        uses: nick-fields/retry@v4.0.0
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              libasound2-dev libpulse-dev libjack-jackd2-dev libsndio-dev \
-              libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
-              libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
-              libdrm-dev libgbm-dev libgl1-mesa-dev libegl-dev libgles-dev \
-              libdbus-1-dev libudev-dev \
-              libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
+  build-ios:
+    name: Build (iOS arm64, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "iOS arm64"
+      runner: "macos-latest"
+      rust-target: "aarch64-apple-ios"
+      cmake-options: "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/toolchain/ios.cmake"
 
-      # libclang lets the Steam-bridge generator run at configure time. Installed in every build job (cheap,
-      # and where the bridge isn't built the WIN32/host-platform gate just skips it). The root CMakeLists
-      # resolves the PATH interpreter, so this and pip agree.
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
+  build-android:
+    name: Build (Android x86_64, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Android x86_64"
+      runner: "ubuntu-24.04"
+      abi: "x86_64"
+      rust-target: "x86_64-linux-android"
+      ndk-version: "r26d"
+      cmake-options: "-DCMAKE_TOOLCHAIN_FILE=$GITHUB_WORKSPACE/cmake/toolchain/android-ndk.cmake"
 
-      - name: Install libclang (Steam bridge codegen)
-        run: python -m pip install --disable-pip-version-check libclang
+  build-web:
+    name: Build (Emscripten Web, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Emscripten Web"
+      runner: "ubuntu-24.04"
+      cmake-options: "-DSOGEN_ENABLE_RUST_CODE=Off -DCMAKE_TOOLCHAIN_FILE=$(dirname $(which emcc))/cmake/Modules/Platform/Emscripten.cmake"
 
-      # deps/FEX/CMakeLists.txt invokes aarch64_fit_native.py via execute_process(COMMAND python3 ...),
-      # which resolves through PATH - the interpreter Set up Python just configured, not a system one.
-      # Needed on every platform where this workflow enables FEX: Linux arm64 Clang and macOS arm64.
-      - name: Install FEXCore Build Prerequisites (Python)
-        if: "${{ matrix.platform == 'Linux arm64 Clang' || matrix.platform == 'macOS arm64' }}"
-        run: python -m pip install --disable-pip-version-check packaging
+  build-web64:
+    name: Build (Emscripten Web Memory 64, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Emscripten Web Memory 64"
+      runner: "ubuntu-24.04"
+      cmake-options: "-DSOGEN_EMSCRIPTEN_MEMORY64=On -DSOGEN_ENABLE_RUST_CODE=Off -DCMAKE_TOOLCHAIN_FILE=$(dirname $(which emcc))/cmake/Modules/Platform/Emscripten.cmake"
 
-      - name: CMake Build
-        run: cmake --preset=${{matrix.preset}} ${{matrix.cmake-options}} && cmake --build --preset=${{matrix.preset}}
+  build-node:
+    name: Build (Emscripten Node.js, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Emscripten Node.js"
+      runner: "ubuntu-24.04"
+      cmake-options: "-DSOGEN_EMSCRIPTEN_SUPPORT_NODEJS=On -DSOGEN_ENABLE_RUST_CODE=Off -DCMAKE_TOOLCHAIN_FILE=$(dirname $(which emcc))/cmake/Modules/Platform/Emscripten.cmake"
 
-      - name: Upload Artifacts
-        uses: pyTooling/upload-artifact@v7
-        with:
-          name: ${{ matrix.platform }} ${{matrix.configuration}} Artifacts
-          working-directory: build/${{matrix.preset}}/artifacts/
-          path: "*"
-          retention-days: 1
+  build-isolate-debug:
+    name: Build Isolate (Windows x86_64, Debug)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Windows x86_64"
+      runner: "windows-latest"
+      preset: "debug"
+      configuration: "Debug"
+      devcmd_arch: "x64"
+      isolate: true
+      cmake-options: "-DSOGEN_ENABLE_LTO=Off -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF"
 
-      - name: Upload Test Configuration
-        uses: actions/upload-artifact@v7
-        with:
-          name: Temp ${{ matrix.platform }} ${{matrix.configuration}} Test Config
-          path: "build/${{matrix.preset}}/**/CTestTestfile.cmake"
-          retention-days: 1
+  build-isolate-release:
+    name: Build Isolate (Windows x86_64, Release)
+    uses: ./.github/workflows/ci-platform-build.yml
+    with:
+      platform: "Windows x86_64"
+      runner: "windows-latest"
+      preset: "release"
+      configuration: "Release"
+      devcmd_arch: "x64"
+      isolate: true
+      cmake-options: "-DSOGEN_ENABLE_LTO=Off -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF"
 
-  # Release is the same as Release from build step
-  # However, that way the win tests can start without
-  # waiting for other platforms
-  build-isolate:
-    name: Build Isolate
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - Windows x86_64
-        configuration:
-          - Debug
-          - Release
-        include:
-          - configuration: Debug
-            preset: debug
-          - configuration: Release
-            preset: release
-          - platform: Windows x86_64
-            runner: windows-latest
-            devcmd_arch: x64
-            cmake-options: "-DSOGEN_ENABLE_LTO=Off -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF"
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
+  test-windows-x86:
+    name: Test (Windows x86, Unicorn, Windows 2025, Release)
+    needs: [create-emulation-root-win2025, build-windows-x86, build-guest-samples-windows-x64]
+    uses: ./.github/workflows/ci-test-host.yml
+    with:
+      platform: "Windows x86"
+      runner: "windows-latest"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Enable Developer Command Prompt
-        uses: ilammy/msvc-dev-cmd@v1.13.0
-        if: ${{ startsWith(matrix.platform, 'Windows') }}
-        with:
-          arch: ${{ matrix.devcmd_arch }}
+  test-linux-sanitizer:
+    name: Test (Linux x86_64 GCC Sanitizer, Unicorn, Windows 2025, Release)
+    needs: [create-emulation-root-win2025, build-linux-sanitizer, build-guest-samples-windows-x64]
+    uses: ./.github/workflows/ci-test-host.yml
+    with:
+      platform: "Linux x86_64 GCC Sanitizer"
+      runner: "ubuntu-26.04"
+      verbose: ${{ inputs.verbose }}
+      gcc-version: "16"
 
-      - name: CMake Build
-        run: cmake --preset=${{matrix.preset}} ${{matrix.cmake-options}} && cmake --build --preset=${{matrix.preset}}
+  test-linux-clang:
+    name: Test (Linux x86_64 Clang, Unicorn, Windows 2025, Release)
+    needs: [create-emulation-root-win2025, build-linux-clang, build-guest-samples-windows-x64]
+    uses: ./.github/workflows/ci-test-host.yml
+    with:
+      platform: "Linux x86_64 Clang"
+      runner: "ubuntu-24.04"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Upload Artifacts
-        uses: pyTooling/upload-artifact@v7
-        with:
-          name: Temp Isolate ${{ matrix.platform }} ${{matrix.configuration}} Artifacts
-          working-directory: build/${{matrix.preset}}/artifacts/
-          path: "*"
-          retention-days: 1
+  test-macos-arm64:
+    name: Test (macOS arm64, Unicorn, Windows 2025, Release)
+    needs: [create-emulation-root-win2025, build-macos-arm64, build-guest-samples-windows-x64]
+    uses: ./.github/workflows/ci-test-host.yml
+    with:
+      platform: "macOS arm64"
+      runner: "macos-latest"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Upload Test Configuration
-        uses: actions/upload-artifact@v7
-        with:
-          name: Temp Isolate ${{ matrix.platform }} ${{matrix.configuration}} Test Config
-          path: "build/${{matrix.preset}}/**/CTestTestfile.cmake"
-          retention-days: 1
+  win-test-debug-2025:
+    name: Windows Test (Debug, Unicorn, Windows 2025)
+    needs: [build-isolate-debug, create-emulation-root-win2025]
+    uses: ./.github/workflows/ci-test-windows-isolate.yml
+    with:
+      configuration: "Debug"
+      preset: "debug"
+      verbose: ${{ inputs.verbose }}
+      emulation-root: "Windows 2025"
 
-  test:
-    name: Test
-    runs-on: ${{ matrix.runner }}
-    needs: [create-emulation-root, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - Windows x86
-          #- Windows x86_64
-          #- Linux x86_64 GCC
-          - Linux x86_64 GCC Sanitizer
-          - Linux x86_64 Clang
-          - macOS arm64
-          #- macOS x86_64
-        emulator:
-          - Unicorn
-        emulation-root:
-          - Windows 2025
-          #- Windows 2022
-          #- Windows 2019
-        configuration:
-          #- Debug
-          - Release
-        include:
-          #- configuration: Debug
-          #  preset: debug
-          - configuration: Release
-            preset: release
-          - platform: Windows x86
-            runner: windows-latest
-          #- platform: Windows x86_64
-          #  runner: windows-latest
-          #- platform: Linux x86_64 GCC
-          #  runner: ubuntu-24.04
-          - platform: Linux x86_64 GCC Sanitizer
-            runner: ubuntu-26.04
-            gcc-version: 16
-          - platform: Linux x86_64 Clang
-            runner: ubuntu-24.04
-          - platform: macOS arm64
-            runner: macos-latest
-          #- platform: macOS x86_64
-          #  runner: macos-15-intel
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
+  win-test-release-2025:
+    name: Windows Test (Release, Unicorn, Windows 2025)
+    needs: [build-isolate-release, create-emulation-root-win2025]
+    uses: ./.github/workflows/ci-test-windows-isolate.yml
+    with:
+      configuration: "Release"
+      preset: "release"
+      verbose: ${{ inputs.verbose }}
+      emulation-root: "Windows 2025"
 
-      - name: Setup Environment Variables
-        shell: bash
-        run: |
-          echo "RUST_BACKTRACE=1" >> $GITHUB_ENV
-          echo "ASAN_OPTIONS=detect_odr_violation=0" >> $GITHUB_ENV
+  win-test-release-2022:
+    name: Windows Test (Release, Unicorn, Windows 2022)
+    needs: [build-isolate-release, create-emulation-root-win2022]
+    uses: ./.github/workflows/ci-test-windows-isolate.yml
+    with:
+      configuration: "Release"
+      preset: "release"
+      verbose: ${{ inputs.verbose }}
+      emulation-root: "Windows 2022"
 
-      - name: Configure fast APT mirror
-        uses: vegardit/fast-apt-mirror.sh@1.4.5
-        if: "${{ matrix.gcc-version }}"
-        with:
-          exclude-current: true
+  test-arm64-on-linux-sanitizer:
+    name: Test ARM64 Guest (Linux x86_64 GCC Sanitizer)
+    needs: [create-arm64-emulation-root, build-linux-sanitizer, build-guest-samples-windows-arm64]
+    uses: ./.github/workflows/ci-test-arm64-guest.yml
+    with:
+      platform: "Linux x86_64 GCC Sanitizer"
+      runner: "ubuntu-26.04"
+      verbose: ${{ inputs.verbose }}
+      gcc-version: "16"
 
-      # The sanitizer binaries need the runtime of the GCC that built them.
-      - name: Install GCC
-        uses: nick-fields/retry@v4.0.0
-        if: "${{ matrix.gcc-version }}"
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends gcc-${{ matrix.gcc-version }} g++-${{ matrix.gcc-version }}
-            sudo update-alternatives --install /usr/bin/cc cc /usr/bin/gcc-${{ matrix.gcc-version }} 100
-            sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-${{ matrix.gcc-version }} 100
-            sudo update-alternatives --set cc /usr/bin/gcc-${{ matrix.gcc-version }}
-            sudo update-alternatives --set c++ /usr/bin/g++-${{ matrix.gcc-version }}
+  test-arm64-on-linux-clang:
+    name: Test ARM64 Guest (Linux x86_64 Clang)
+    needs: [create-arm64-emulation-root, build-linux-clang, build-guest-samples-windows-arm64]
+    uses: ./.github/workflows/ci-test-arm64-guest.yml
+    with:
+      platform: "Linux x86_64 Clang"
+      runner: "ubuntu-24.04"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Download Test Configuration
-        uses: actions/download-artifact@v8
-        with:
-          name: Temp ${{ matrix.platform }} ${{matrix.configuration}} Test Config
-          path: build/${{matrix.preset}}
-
-      - name: Download Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: ${{ matrix.platform }} ${{matrix.configuration}} Artifacts
-          path: build/${{matrix.preset}}/artifacts
-
-      - name: Download Windows Artifacts
-        uses: pyTooling/download-artifact@v8
-        if: "${{ matrix.platform != 'Windows x86_64' }}"
-        with:
-          name: Windows x86_64 Release Artifacts
-          path: build/${{matrix.preset}}/artifacts
-
-      - name: Download Emulation Root
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: ${{ matrix.emulation-root }} Emulation Root
-          path: build/${{matrix.preset}}/artifacts/root
-
-      - name: Copy Test Sample
-        run: cp build/${{matrix.preset}}/artifacts/test-sample.exe build/${{matrix.preset}}/artifacts/root/filesys/c/
-
-      # Built from the runner's own system files and kept out of the artifacts: it must never be published.
-      - name: Create macOS Emulation Root
-        if: ${{ runner.os == 'macOS' }}
-        run: src/tools/create-macos-root.sh "${{ runner.temp }}/macos-root"
-
-      - name: CMake Test
-        run: cd build/${{matrix.preset}} && ctest --verbose -j
-        env:
-          EMULATOR_ROOT: ${{github.workspace}}/build/${{matrix.preset}}/artifacts/root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
-          ANALYSIS_SAMPLE: ${{github.workspace}}/build/${{matrix.preset}}/artifacts/test-sample.exe
-          LINUX_TEST_ROOT: ${{github.workspace}}/deps/sogen-linux-files/test/linux
-          MACOS_EMULATOR_ROOT: ${{ runner.temp }}/macos-root
-
-      - name: Upload Serialization Mismatch Dumps
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: Serialization Mismatch ${{ matrix.platform }} ${{ matrix.emulator }} ${{ matrix.configuration }}
-          path: |
-            build/${{matrix.preset}}/artifacts/*.a.bin
-            build/${{matrix.preset}}/artifacts/*.b.bin
-          if-no-files-found: ignore
-          retention-days: 7
-
-  win-test:
-    name: Windows Test
-    runs-on: windows-latest
-    needs: [create-emulation-root, build-isolate]
-    strategy:
-      fail-fast: false
-      matrix:
-        configuration:
-          - Debug
-          - Release
-        emulator:
-          - Unicorn
-          #- WHP
-        emulation-root:
-          - Windows 2025
-          - Windows 2022
-          #- Windows 2019
-        exclude:
-          # The old root exists to prove the pre-Windows-11 guest DLL set still emulates.
-          # That is a guest-side property, so Release alone covers it.
-          - emulation-root: Windows 2022
-            configuration: Debug
-        include:
-          - configuration: Debug
-            preset: debug
-          - configuration: Release
-            preset: release
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v7
-        with:
-          submodules: recursive
-
-      - name: Setup Environment Variables
-        shell: bash
-        run: |
-          echo "RUST_BACKTRACE=1" >> $GITHUB_ENV
-          echo "ASAN_OPTIONS=detect_odr_violation=0" >> $GITHUB_ENV
-          echo "EMULATOR_WHP=${{ matrix.emulator == 'WHP' }}" >> $GITHUB_ENV
-
-      - name: Download Test Configuration
-        uses: actions/download-artifact@v8
-        with:
-          name: Temp Isolate Windows x86_64 ${{ matrix.configuration}} Test Config
-          path: build/${{ matrix.preset }}
-
-      - name: Download Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Temp Isolate Windows x86_64 ${{ matrix.configuration}} Artifacts
-          path: build/${{ matrix.preset }}/artifacts
-
-      - name: Download Emulation Root
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: ${{ matrix.emulation-root }} Emulation Root
-          path: build/${{ matrix.preset }}/artifacts/root
-
-      - name: Copy Test Sample
-        run: cp build/${{ matrix.preset }}/artifacts/test-sample.exe build/${{ matrix.preset }}/artifacts/root/filesys/c/
-
-      - name: CMake Test
-        run: cd build/${{ matrix.preset }} && ctest --verbose -j
-        env:
-          EMULATOR_ROOT: ${{github.workspace}}/build/${{ matrix.preset }}/artifacts/root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
-          ANALYSIS_SAMPLE: ${{github.workspace}}/build/${{ matrix.preset }}/artifacts/test-sample.exe
-
-      - name: Upload Serialization Mismatch Dumps
-        if: always()
-        uses: actions/upload-artifact@v7
-        with:
-          name: Serialization Mismatch Windows ${{ matrix.configuration }} ${{ matrix.emulator }} ${{ matrix.emulation-root }}
-          path: |
-            build/${{ matrix.preset }}/artifacts/*.a.bin
-            build/${{ matrix.preset }}/artifacts/*.b.bin
-          if-no-files-found: ignore
-          retention-days: 7
-
-  test-arm64-guest:
-    name: Test ARM64 Guest
-    runs-on: ${{ matrix.runner }}
-    needs: [create-arm64-emulation-root, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        platform:
-          - Linux x86_64 GCC Sanitizer
-          - Linux x86_64 Clang
-          - macOS arm64
-        include:
-          - platform: Linux x86_64 GCC Sanitizer
-            runner: ubuntu-26.04
-            gcc-version: 16
-          - platform: Linux x86_64 Clang
-            runner: ubuntu-24.04
-          - platform: macOS arm64
-            runner: macos-latest
-    steps:
-      - name: Setup Environment Variables
-        shell: bash
-        run: echo "ASAN_OPTIONS=detect_odr_violation=0" >> $GITHUB_ENV
-
-      - name: Configure fast APT mirror
-        uses: vegardit/fast-apt-mirror.sh@1.4.5
-        if: "${{ matrix.gcc-version }}"
-        with:
-          exclude-current: true
-
-      # The sanitizer binaries need the runtime of the GCC that built them.
-      - name: Install GCC
-        uses: nick-fields/retry@v4.0.0
-        if: "${{ matrix.gcc-version }}"
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends gcc-${{ matrix.gcc-version }} g++-${{ matrix.gcc-version }}
-
-      - name: Download Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: ${{ matrix.platform }} Release Artifacts
-          path: build/release/artifacts
-
-      - name: Download Windows arm64 Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows arm64 Release Artifacts
-          path: arm64-artifacts
-
-      - name: Download ARM64 Emulation Root
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows 11 arm64 Emulation Root
-          path: arm64-root
-
-      - name: Copy ARM64 Samples
-        run: cp arm64-artifacts/test-sample.exe arm64-artifacts/hello_world.exe arm64-artifacts/hello_crt.exe arm64-artifacts/crt_static.exe arm64-artifacts/instrumentation_callback.exe arm64-root/filesys/c/
-
-      - name: Test
-        working-directory: build/release/artifacts
-        run: |
-          chmod +x ./analyzer ./windows-emulator-test ./windows-architecture-test ./arm64-backend-test
-          ./arm64-backend-test
-          ./windows-architecture-test
-          ./windows-emulator-test --gtest_filter='Arm64*'
-          ./analyzer --network live --root-mode rw -e "$EMULATOR_ARM64_ROOT" c:/test-sample.exe
-        env:
-          EMULATOR_ARM64_ROOT: ${{github.workspace}}/arm64-root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+  test-arm64-on-macos-arm64:
+    name: Test ARM64 Guest (macOS arm64)
+    needs: [create-arm64-emulation-root, build-macos-arm64, build-guest-samples-windows-arm64]
+    uses: ./.github/workflows/ci-test-arm64-guest.yml
+    with:
+      platform: "macOS arm64"
+      runner: "macos-latest"
+      verbose: ${{ inputs.verbose }}
 
   test-arm64-native:
     name: Test ARM64 Samples Natively
     runs-on: windows-11-arm
-    needs: [build]
+    needs: [build-guest-samples-windows-arm64]
     steps:
       - name: Download Artifacts
-        uses: pyTooling/download-artifact@v8
+        uses: actions/download-artifact@v8
         with:
-          name: Windows arm64 Release Artifacts
-          path: build/release/artifacts
+          name: Guest Samples Windows arm64
+          path: guest-samples/arm64
 
       - name: Run Samples
-        working-directory: build/release/artifacts
+        working-directory: guest-samples/arm64
         shell: pwsh
         run: |
           foreach ($sample in 'hello_world.exe', 'hello_crt.exe', 'crt_static.exe', 'instrumentation_callback.exe') {
@@ -863,7 +513,7 @@ jobs:
   smoke-test-node:
     name: Smoke Test Node.js
     runs-on: ubuntu-24.04
-    needs: [create-emulation-root, build]
+    needs: [create-emulation-root-win2025, build-node, build-guest-samples-windows-x64]
     steps:
       - name: Download Artifacts
         uses: pyTooling/download-artifact@v8
@@ -872,10 +522,10 @@ jobs:
           path: build/release/artifacts
 
       - name: Download Windows Artifacts
-        uses: pyTooling/download-artifact@v8
+        uses: actions/download-artifact@v8
         with:
-          name: Windows x86_64 Release Artifacts
-          path: build/release/artifacts
+          name: Guest Samples Windows x86_64
+          path: guest-samples/x86_64
 
       - name: Download Emulation Root
         uses: pyTooling/download-artifact@v8
@@ -884,7 +534,7 @@ jobs:
           path: build/release/artifacts/root
 
       - name: Copy Test Sample
-        run: cp build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
+        run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/root/filesys/c/
 
       - name: CMake Test
         run: cd build/release/artifacts && node ./windows-emulator-test.js
@@ -906,7 +556,7 @@ jobs:
   smoke-test-whp:
     name: Smoke Test WHP x86_64
     runs-on: windows-latest
-    needs: [create-emulation-root, build]
+    needs: [create-emulation-root-win2025, build-windows-x64]
     steps:
       - name: Download Artifacts
         uses: pyTooling/download-artifact@v8
@@ -954,7 +604,7 @@ jobs:
   smoke-test-icicle:
     name: Smoke Test Icicle x86_64
     runs-on: windows-latest
-    needs: [create-emulation-root, build]
+    needs: [create-emulation-root-win2025, build-windows-x64]
     steps:
       - name: Download Artifacts
         uses: pyTooling/download-artifact@v8
@@ -978,127 +628,45 @@ jobs:
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
 
-  smoke-test-umi:
-    name: Smoke Test Umi (${{ matrix.host }})
-    runs-on: ${{ matrix.runner }}
-    needs: [create-emulation-root, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - host: Windows x86_64
-            runner: windows-latest
-            artifacts: Windows x86_64 Release Artifacts
-            suffix: .exe
-          - host: Linux x86_64
-            runner: ubuntu-24.04
-            artifacts: Linux x86_64 Clang Release Artifacts
-            suffix: ""
-    defaults:
-      run:
-        shell: bash
-    steps:
-      - name: Download Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: ${{ matrix.artifacts }}
-          path: build/release/artifacts
+  smoke-test-umi-windows:
+    name: Smoke Test Umi (Windows x86_64)
+    needs: [create-emulation-root-win2025, build-windows-x64]
+    uses: ./.github/workflows/ci-smoke-umi.yml
+    with:
+      runner: "windows-latest"
+      artifacts: "Windows x86_64 Release Artifacts"
+      suffix: ".exe"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Download Test Sample
-        if: ${{ matrix.suffix == '' }}
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows x86_64 Release Artifacts
-          path: windows-artifacts
+  smoke-test-umi-linux:
+    name: Smoke Test Umi (Linux x86_64)
+    needs: [create-emulation-root-win2025, build-linux-clang, build-guest-samples-windows-x64]
+    uses: ./.github/workflows/ci-smoke-umi.yml
+    with:
+      runner: "ubuntu-24.04"
+      artifacts: "Linux x86_64 Clang Release Artifacts"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Download Emulation Root
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows 2025 Emulation Root
-          path: build/release/artifacts/root
+  smoke-test-kvm-x64:
+    name: Smoke Test KVM (x86_64)
+    needs: [create-emulation-root-win2025, build-linux-clang, build-guest-samples-windows-x64]
+    uses: ./.github/workflows/ci-smoke-kvm.yml
+    with:
+      sample: "x86_64"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Copy Test Sample
-        run: |
-          sample=build/release/artifacts/test-sample.exe
-          if [ -d windows-artifacts ]; then sample=windows-artifacts/test-sample.exe; fi
-          cp "$sample" build/release/artifacts/root/filesys/c/
-          chmod +x build/release/artifacts/analyzer${{ matrix.suffix }} build/release/artifacts/x86-64-backend-test${{ matrix.suffix }}
-
-      - name: Backend Test
-        run: cd build/release/artifacts && ./x86-64-backend-test${{ matrix.suffix }}
-        env:
-          EMULATOR_UMI: "1"
-
-      - name: Smoke Test
-        run: cd build/release/artifacts && ./analyzer${{ matrix.suffix }} --network live -e root --root-mode rw c:/test-sample.exe
-        env:
-          EMULATOR_UMI: "1"
-          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
-
-      - name: Smoke Test (4 vCPUs)
-        run: cd build/release/artifacts && ./analyzer${{ matrix.suffix }} --vcpus 4 --network live -e root --root-mode rw c:/test-sample.exe
-        env:
-          EMULATOR_UMI: "1"
-          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
-
-  smoke-test-kvm:
-    name: Smoke Test KVM (${{ matrix.sample }})
-    runs-on: ubuntu-24.04
-    needs: [create-emulation-root, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        sample:
-          - x86_64
-          - x86
-    steps:
-      - name: Enable KVM
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      - name: Download Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Linux x86_64 Clang Release Artifacts
-          path: build/release/artifacts
-
-      - name: Download Test Sample
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows ${{ matrix.sample }} Release Artifacts
-          path: windows-artifacts
-
-      - name: Download Emulation Root
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows 2025 Emulation Root
-          path: build/release/artifacts/root
-
-      - name: Copy Test Sample
-        run: cp windows-artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
-
-      - name: Print KVM Diagnostics
-        run: |
-          echo "KVM diagnostics"
-          ls -l /dev/kvm || true
-          lscpu | grep -iE 'Virtualization|Hypervisor|Model name' || true
-          grep -m1 -oE 'vmx|svm' /proc/cpuinfo || true
-
-      - name: CMake Test
-        run: cd build/release/artifacts && chmod +x ./analyzer && ./analyzer --network live -e root --root-mode rw c:/test-sample.exe
-        env:
-          EMULATOR_KVM: "1"
-          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+  smoke-test-kvm-x86:
+    name: Smoke Test KVM (x86)
+    needs: [create-emulation-root-win2025, build-linux-clang, build-guest-samples-windows-x86]
+    uses: ./.github/workflows/ci-smoke-kvm.yml
+    with:
+      sample: "x86"
+      verbose: ${{ inputs.verbose }}
 
   smoke-test-win32:
     name: Smoke Test Windows x86
     runs-on: windows-latest
-    needs: [create-emulation-root, build]
+    needs: [create-emulation-root-win2025, build-windows-x86]
     steps:
       - name: Download Artifacts
         uses: pyTooling/download-artifact@v8
@@ -1124,7 +692,7 @@ jobs:
   smoke-test-fex:
     name: Smoke Test FEX (macOS arm64)
     runs-on: macos-latest
-    needs: [create-emulation-root, build]
+    needs: [create-emulation-root-win2025, build-macos-arm64, build-guest-samples-windows-x64]
     steps:
       - name: Download Artifacts
         uses: pyTooling/download-artifact@v8
@@ -1133,10 +701,10 @@ jobs:
           path: build/release/artifacts
 
       - name: Download Windows Artifacts
-        uses: pyTooling/download-artifact@v8
+        uses: actions/download-artifact@v8
         with:
-          name: Windows x86_64 Release Artifacts
-          path: build/release/artifacts
+          name: Guest Samples Windows x86_64
+          path: guest-samples/x86_64
 
       - name: Download Emulation Root
         uses: pyTooling/download-artifact@v8
@@ -1145,7 +713,7 @@ jobs:
           path: build/release/artifacts/root
 
       - name: Copy Test Sample
-        run: cp build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
+        run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/root/filesys/c/
 
       # FEX shares the guest address space directly with the host process (unlike Unicorn/Icicle's own
       # simulated address space), so its free-region search competes with whatever the host's own ASLR
@@ -1165,49 +733,26 @@ jobs:
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
 
-  smoke-test-fex-linux:
-    name: Smoke Test FEX (Linux arm64, ${{ matrix.sample }})
-    runs-on: ubuntu-24.04-arm
-    needs: [create-emulation-root, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        sample:
-          - x86_64
-          - x86
-    steps:
-      - name: Download Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Linux arm64 Clang Release Artifacts
-          path: build/release/artifacts
+  smoke-test-fex-linux-x64:
+    name: Smoke Test FEX Linux (x86_64)
+    needs: [create-emulation-root-win2025, build-linux-arm64, build-guest-samples-windows-x64]
+    uses: ./.github/workflows/ci-smoke-fex-linux.yml
+    with:
+      sample: "x86_64"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Download Test Sample
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows ${{ matrix.sample }} Release Artifacts
-          path: windows-artifacts
-
-      - name: Download Emulation Root
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows 2025 Emulation Root
-          path: build/release/artifacts/root
-
-      - name: Copy Test Sample
-        run: cp windows-artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
-
-      - name: CMake Test
-        run: cd build/release/artifacts && chmod +x ./analyzer && ./analyzer --network live -e root --root-mode rw c:/test-sample.exe
-        env:
-          EMULATOR_FEX: "1"
-          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+  smoke-test-fex-linux-x86:
+    name: Smoke Test FEX Linux (x86)
+    needs: [create-emulation-root-win2025, build-linux-arm64, build-guest-samples-windows-x86]
+    uses: ./.github/workflows/ci-smoke-fex-linux.yml
+    with:
+      sample: "x86"
+      verbose: ${{ inputs.verbose }}
 
   smoke-test-seccomp:
     name: Smoke Test Seccomp (Linux arm64)
     runs-on: ubuntu-24.04-arm
-    needs: [create-arm64-emulation-root, build]
+    needs: [create-arm64-emulation-root, build-linux-arm64, build-guest-samples-windows-arm64]
     steps:
       - name: Download Artifacts
         uses: pyTooling/download-artifact@v8
@@ -1216,10 +761,10 @@ jobs:
           path: build/release/artifacts
 
       - name: Download Test Sample
-        uses: pyTooling/download-artifact@v8
+        uses: actions/download-artifact@v8
         with:
-          name: Windows arm64 Release Artifacts
-          path: arm64-artifacts
+          name: Guest Samples Windows arm64
+          path: guest-samples/arm64
 
       - name: Download ARM64 Emulation Root
         uses: pyTooling/download-artifact@v8
@@ -1228,7 +773,7 @@ jobs:
           path: build/release/artifacts/root
 
       - name: Copy Test Sample
-        run: cp arm64-artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
+        run: cp guest-samples/arm64/test-sample.exe build/release/artifacts/root/filesys/c/
 
       - name: Smoke Test
         working-directory: build/release/artifacts
@@ -1240,7 +785,7 @@ jobs:
   smoke-test-mingw:
     name: Smoke Test MinGW x86_64
     runs-on: windows-latest
-    needs: [create-emulation-root, build]
+    needs: [create-emulation-root-win2025, build-mingw]
     steps:
       - name: Download Artifacts
         uses: pyTooling/download-artifact@v8
@@ -1277,7 +822,7 @@ jobs:
   smoke-test-android:
     name: Smoke Test Android
     runs-on: ${{ matrix.runner }}
-    needs: [create-emulation-root, build]
+    needs: [create-emulation-root-win2025, build-android, build-guest-samples-windows-x64]
     strategy:
       fail-fast: false
       matrix:
@@ -1322,10 +867,10 @@ jobs:
           path: build/${{matrix.preset}}/artifacts
 
       - name: Download Windows Artifacts
-        uses: pyTooling/download-artifact@v8
+        uses: actions/download-artifact@v8
         with:
-          name: Windows x86_64 Release Artifacts
-          path: build/windows-artifacts
+          name: Guest Samples Windows x86_64
+          path: guest-samples/x86_64
 
       - name: Download Emulation Root
         uses: pyTooling/download-artifact@v8
@@ -1334,9 +879,7 @@ jobs:
           path: build/${{matrix.preset}}/artifacts/root
 
       - name: Copy Test Sample
-        run: |
-          cp build/windows-artifacts/test-sample.exe build/${{matrix.preset}}/artifacts/root/filesys/c/
-          rm -rf build/windows-artifacts
+        run: cp guest-samples/x86_64/test-sample.exe build/${{matrix.preset}}/artifacts/root/filesys/c/
 
       - name: Run Test
         uses: reactivecircus/android-emulator-runner@v2.38.0
@@ -1352,7 +895,7 @@ jobs:
   build-page:
     name: Build Page
     runs-on: ubuntu-latest
-    needs: [create-emulation-root, build]
+    needs: [create-emulation-root-win2025, build-web, build-web64, build-guest-samples-windows-x64]
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
@@ -1372,10 +915,10 @@ jobs:
           path: build/release/artifacts/64
 
       - name: Download Windows Artifacts
-        uses: pyTooling/download-artifact@v8
+        uses: actions/download-artifact@v8
         with:
-          name: Windows x86_64 Release Artifacts
-          path: build/release/artifacts
+          name: Guest Samples Windows x86_64
+          path: guest-samples/x86_64
 
       - name: Download Emulation Root
         uses: pyTooling/download-artifact@v8
@@ -1384,7 +927,7 @@ jobs:
           path: build/release/artifacts/root
 
       - name: Copy Sample
-        run: cp ./build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
+        run: cp guest-samples/x86_64/test-sample.exe build/release/artifacts/root/filesys/c/
 
       # The manifest names the commit a root was built for, which the app compares with its own and with the published
       # one to find out when to update its root. It downloads only the files that changed, from the blobs; root.zip
@@ -1424,6 +967,7 @@ jobs:
           retention-days: 1
 
   # Builds the app's native libraries itself instead of waiting for the whole build matrix.
+
   build-android-app:
     name: Build Android App
     runs-on: ubuntu-24.04
@@ -1638,195 +1182,83 @@ jobs:
           name: Sogen Android App Bundle
           path: app/build/app/outputs/bundle/release/app-release.aab
 
-  build-python-wheel:
-    name: Build Python Stable ABI Wheel (${{ matrix.display }})
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            display: Linux x86_64
-            artifact: linux-x86_64
-          - runner: windows-latest
-            display: Windows x86_64
-            artifact: windows-x86_64
-          - runner: macos-latest
-            display: macOS arm64
-            artifact: macos-arm64
-            macos-deployment-target: "11.0"
-          - runner: macos-15-intel
-            display: macOS x86_64
-            artifact: macos-x86_64
-            macos-deployment-target: "10.14"
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          submodules: recursive
+  build-wheel-linux-x64:
+    name: Build Python Stable ABI Wheel (Linux x86_64)
+    uses: ./.github/workflows/ci-build-wheel.yml
+    with:
+      runner: "ubuntu-24.04"
+      display: "Linux x86_64"
+      artifact: "linux-x86_64"
+      enable-deploy: ${{ inputs.enable_deploy }}
 
-      - name: Configure fast APT mirror
-        uses: vegardit/fast-apt-mirror.sh@1.4.5
-        if: "${{ startsWith(matrix.runner, 'ubuntu') }}"
-        with:
-          exclude-current: true
+  build-wheel-windows-x64:
+    name: Build Python Stable ABI Wheel (Windows x86_64)
+    uses: ./.github/workflows/ci-build-wheel.yml
+    with:
+      runner: "windows-latest"
+      display: "Windows x86_64"
+      artifact: "windows-x86_64"
+      enable-deploy: ${{ inputs.enable_deploy }}
 
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.10"
-        env:
-          PIP_NO_CACHE_DIR: 1
+  build-wheel-macos-arm64:
+    name: Build Python Stable ABI Wheel (macOS arm64)
+    uses: ./.github/workflows/ci-build-wheel.yml
+    with:
+      runner: "macos-latest"
+      display: "macOS arm64"
+      artifact: "macos-arm64"
+      enable-deploy: ${{ inputs.enable_deploy }}
+      macos-deployment-target: "11.0"
 
-      - name: Install build tools
-        run: python -m pip install --upgrade pip build setuptools-scm
+  build-wheel-macos-x64:
+    name: Build Python Stable ABI Wheel (macOS x86_64)
+    uses: ./.github/workflows/ci-build-wheel.yml
+    with:
+      runner: "macos-15-intel"
+      display: "macOS x86_64"
+      artifact: "macos-x86_64"
+      enable-deploy: ${{ inputs.enable_deploy }}
+      macos-deployment-target: "10.14"
 
-      - name: Install Linux UI Dependencies
-        if: "${{ startsWith(matrix.runner, 'ubuntu') }}"
-        uses: nick-fields/retry@v4.0.0
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              libasound2-dev libpulse-dev libjack-jackd2-dev libsndio-dev \
-              libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
-              libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
-              libdrm-dev libgbm-dev libgl1-mesa-dev libegl-dev libgles-dev \
-              libdbus-1-dev libudev-dev \
-              libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
+  test-wheel-linux-x64:
+    name: Test Python Wheel (Linux x86_64)
+    needs: [build-wheel-linux-x64, create-emulation-root-win2025, create-arm64-emulation-root, build-guest-samples-windows-x64, build-guest-samples-windows-arm64]
+    uses: ./.github/workflows/ci-test-wheel.yml
+    with:
+      runner: "ubuntu-24.04"
+      display: "Linux x86_64"
+      artifact: "linux-x86_64"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Build wheel
-        run: python -m build "${{ github.workspace }}" --wheel --outdir dist
-        env:
-          CMAKE_ARGS: ${{ inputs.enable_deploy && '-DSOGEN_DISABLE_NANOBIND_LEAK_WARNINGS=ON' || '' }}
-          # Pin the macOS platform tag so it doesn't float with the runner OS
-          # version. Without this the wheel is tagged with whatever macOS the
-          # build runner happens to be on (e.g. macosx_26_0 during the
-          # macos-latest migration), which the test job then can't install if it
-          # lands on an older runner.
-          MACOSX_DEPLOYMENT_TARGET: ${{ matrix.macos-deployment-target }}
+  test-wheel-windows-x64:
+    name: Test Python Wheel (Windows x86_64)
+    needs: [build-wheel-windows-x64, create-emulation-root-win2025, create-arm64-emulation-root, build-guest-samples-windows-x64, build-guest-samples-windows-arm64]
+    uses: ./.github/workflows/ci-test-wheel.yml
+    with:
+      runner: "windows-latest"
+      display: "Windows x86_64"
+      artifact: "windows-x86_64"
+      verbose: ${{ inputs.verbose }}
 
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@v7
-        with:
-          name: sogen-wheel-${{ matrix.artifact }}
-          path: dist/*.whl
-          retention-days: 1
+  test-wheel-macos-arm64:
+    name: Test Python Wheel (macOS arm64)
+    needs: [build-wheel-macos-arm64, create-emulation-root-win2025, create-arm64-emulation-root, build-guest-samples-windows-x64, build-guest-samples-windows-arm64]
+    uses: ./.github/workflows/ci-test-wheel.yml
+    with:
+      runner: "macos-latest"
+      display: "macOS arm64"
+      artifact: "macos-arm64"
+      verbose: ${{ inputs.verbose }}
 
-  test-python-wheel:
-    name: Test Python Wheel (${{ matrix.display }})
-    runs-on: ${{ matrix.runner }}
-    needs: [build-python-wheel, build-isolate, create-emulation-root, create-arm64-emulation-root, build]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: ubuntu-24.04
-            display: Linux x86_64
-            artifact: linux-x86_64
-          - runner: windows-latest
-            display: Windows x86_64
-            artifact: windows-x86_64
-          - runner: macos-latest
-            display: macOS arm64
-            artifact: macos-arm64
-          - runner: macos-15-intel
-            display: macOS x86_64
-            artifact: macos-x86_64
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.14"
-        env:
-          PIP_NO_CACHE_DIR: 1
-
-      - name: Download wheel artifact
-        uses: actions/download-artifact@v8
-        with:
-          name: sogen-wheel-${{ matrix.artifact }}
-          path: dist
-
-      - name: Install wheel
-        shell: bash
-        run: python -m pip install --upgrade pip && python -m pip install --force-reinstall dist/*.whl
-
-      - name: Download Release Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Temp Isolate Windows x86_64 Release Artifacts
-          path: build/release/artifacts
-
-      - name: Download Emulation Root
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows 2025 Emulation Root
-          path: build/release/artifacts/root
-
-      - name: Copy Test Sample
-        run: cp build/release/artifacts/test-sample.exe build/release/artifacts/root/filesys/c/
-
-      - name: Run Python Test Script
-        run: python src/python-bindings/test.py
-        env:
-          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
-          ANALYSIS_SAMPLE: ${{github.workspace}}/build/release/artifacts/test-sample.exe
-
-      - name: Download Windows arm64 Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows arm64 Release Artifacts
-          path: arm64-artifacts
-
-      - name: Download ARM64 Emulation Root
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Windows 11 arm64 Emulation Root
-          path: arm64-root
-
-      - name: Copy ARM64 Sample
-        run: cp arm64-artifacts/hello_crt.exe arm64-root/filesys/c/
-
-      - name: Run Python ARM64 Test Script
-        run: python src/python-bindings/test_arm64.py
-        env:
-          EMULATOR_ARM64_ROOT: ${{github.workspace}}/arm64-root
-          EMULATOR_VERBOSE: ${{ inputs.verbose }}
-
-      - name: Run Python Linux Unicorn Test Script
-        if: ${{ startsWith(matrix.runner, 'ubuntu') }}
-        run: |
-          python src/python-bindings/test_linux.py
-          python src/python-bindings/test_linux_gc.py
-        env:
-          LINUX_PYTHON_TEST_BINARY: /bin/true
-          LINUX_PYTHON_TEST_ROOT: /
-          LINUX_PYTHON_TEST_BACKEND: unicorn
-
-      - name: Enable KVM
-        if: ${{ startsWith(matrix.runner, 'ubuntu') }}
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
-
-      - name: Run Python Linux KVM Test Script
-        if: ${{ startsWith(matrix.runner, 'ubuntu') }}
-        run: |
-          python src/python-bindings/test_linux.py
-          python src/python-bindings/test_linux_gc.py
-        env:
-          LINUX_PYTHON_TEST_BINARY: /bin/true
-          LINUX_PYTHON_TEST_ROOT: /
-          LINUX_PYTHON_TEST_BACKEND: kvm
+  test-wheel-macos-x64:
+    name: Test Python Wheel (macOS x86_64)
+    needs: [build-wheel-macos-x64, create-emulation-root-win2025, create-arm64-emulation-root, build-guest-samples-windows-x64, build-guest-samples-windows-arm64]
+    uses: ./.github/workflows/ci-test-wheel.yml
+    with:
+      runner: "macos-15-intel"
+      display: "macOS x86_64"
+      artifact: "macos-x86_64"
+      verbose: ${{ inputs.verbose }}
 
   build-python-sdist:
     name: Build Python Sdist
@@ -1909,35 +1341,68 @@ jobs:
     runs-on: ubuntu-24.04
     needs:
       [
-        build-page,
-        build-android-app,
-        build-python-wheel,
-        test-python-wheel,
-        build-python-sdist,
-        test-python-sdist,
+        workflow_metadata,
         clang-tidy,
+        verify-formatting,
         build-root-tools,
+        create-emulation-root-win2025,
+        create-emulation-root-win2022,
+        create-arm64-emulation-root,
+        build-guest-samples-windows-x64,
+        build-guest-samples-windows-x86,
+        build-guest-samples-windows-arm64,
+        build-windows-x86,
+        build-windows-x64,
+        build-windows-arm64,
+        build-mingw,
+        build-linux-sanitizer,
+        build-linux-clang,
+        build-linux-arm64,
+        build-macos-arm64,
+        build-ios,
+        build-android,
+        build-web,
+        build-web64,
+        build-node,
+        build-isolate-debug,
+        build-isolate-release,
+        test-windows-x86,
+        test-linux-sanitizer,
+        test-linux-clang,
+        test-macos-arm64,
+        win-test-debug-2025,
+        win-test-release-2025,
+        win-test-release-2022,
+        test-arm64-on-linux-sanitizer,
+        test-arm64-on-linux-clang,
+        test-arm64-on-macos-arm64,
+        test-arm64-native,
+        smoke-test-node,
         smoke-test-whp,
         smoke-test-icicle,
-        smoke-test-umi,
-        smoke-test-kvm,
-        smoke-test-fex,
-        smoke-test-fex-linux,
-        smoke-test-seccomp,
-        smoke-test-node,
-        smoke-test-mingw,
+        smoke-test-umi-windows,
+        smoke-test-umi-linux,
+        smoke-test-kvm-x64,
+        smoke-test-kvm-x86,
         smoke-test-win32,
+        smoke-test-fex,
+        smoke-test-fex-linux-x64,
+        smoke-test-fex-linux-x86,
+        smoke-test-seccomp,
+        smoke-test-mingw,
         smoke-test-android,
-        create-emulation-root,
-        create-arm64-emulation-root,
-        build,
-        build-isolate,
-        test,
-        test-arm64-guest,
-        test-arm64-native,
-        win-test,
-        verify-formatting,
-        workflow_metadata,
+        build-page,
+        build-android-app,
+        build-wheel-linux-x64,
+        build-wheel-windows-x64,
+        build-wheel-macos-arm64,
+        build-wheel-macos-x64,
+        test-wheel-linux-x64,
+        test-wheel-windows-x64,
+        test-wheel-macos-arm64,
+        test-wheel-macos-x64,
+        build-python-sdist,
+        test-python-sdist,
       ]
     steps:
       - uses: geekyeggo/delete-artifact@v6

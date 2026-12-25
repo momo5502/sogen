@@ -1,0 +1,77 @@
+name: Test ARM64 Guest
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+      gcc-version:
+        type: string
+        default: ''
+      verbose:
+        type: string
+        default: 'false'
+
+jobs:
+  test-arm64-guest:
+    name: Test ARM64 Guest
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Setup Environment Variables
+        shell: bash
+        run: echo "ASAN_OPTIONS=detect_odr_violation=0" >> $GITHUB_ENV
+
+      - name: Configure fast APT mirror
+        uses: vegardit/fast-apt-mirror.sh@1.4.5
+        if: "${{ inputs.gcc-version }}"
+        with:
+          exclude-current: true
+
+      # The sanitizer binaries need the runtime of the GCC that built them.
+      - name: Install GCC
+        uses: nick-fields/retry@v4.0.0
+        if: "${{ inputs.gcc-version }}"
+        with:
+          max_attempts: 5
+          timeout_minutes: 15
+          retry_wait_seconds: 60
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc-${{ inputs.gcc-version }} g++-${{ inputs.gcc-version }}
+
+      - name: Download Artifacts
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: ${{ inputs.platform }} Release Artifacts
+          path: build/release/artifacts
+
+      - name: Download Windows arm64 Guest Samples
+        uses: actions/download-artifact@v8
+        with:
+          name: Guest Samples Windows arm64
+          path: guest-samples/arm64
+
+      - name: Download ARM64 Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows 11 arm64 Emulation Root
+          path: arm64-root
+
+      - name: Copy ARM64 Samples
+        run: cp guest-samples/arm64/test-sample.exe guest-samples/arm64/hello_world.exe guest-samples/arm64/hello_crt.exe guest-samples/arm64/crt_static.exe guest-samples/arm64/instrumentation_callback.exe arm64-root/filesys/c/
+
+      - name: Test
+        working-directory: build/release/artifacts
+        run: |
+          chmod +x ./analyzer ./windows-emulator-test ./windows-architecture-test ./arm64-backend-test
+          ./arm64-backend-test
+          ./windows-architecture-test
+          ./windows-emulator-test --gtest_filter='Arm64*'
+          ./analyzer --network live --root-mode rw -e "$EMULATOR_ARM64_ROOT" c:/test-sample.exe
+        env:
+          EMULATOR_ARM64_ROOT: ${{github.workspace}}/arm64-root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}

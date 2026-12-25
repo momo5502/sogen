@@ -1,0 +1,37 @@
+name: Build Windows Guest Samples
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      arch:
+        type: string
+        required: true
+      artifact:
+        type: string
+        required: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v7
+
+      - name: Enable Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: ${{ inputs.arch }}
+
+      - name: Build Guest Samples
+        run: cmake --preset=release -DSOGEN_BUILD_GUEST_SAMPLES_ONLY=ON && cmake --build --preset=release
+
+      - name: Upload Guest Samples
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.artifact }}
+          path: build/release/artifacts/*.exe
+          if-no-files-found: error
+          retention-days: 1
