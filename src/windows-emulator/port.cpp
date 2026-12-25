@@ -16,6 +16,7 @@
 #include "ports/protected_storage.hpp"
 #include "ports/service_control.hpp"
 #include "ports/sspi_rpc.hpp"
+#include "ports/umpo.hpp"
 #include "binary_writer.hpp"
 
 #include <platform/unicode.hpp>
@@ -136,20 +137,6 @@ namespace sogen
           private:
             std::optional<uint32_t> stream_id_{};
         };
-
-        // Minimal RPC stub: completes the LRPC bind and answers every call with an S_OK return and no [out]
-        // data. Enough for fire-and-forget power/notification registrations (e.g. \RPC Control\umpo) that the
-        // audio stack performs during stream setup and only checks for success.
-        struct stub_rpc_port : rpc_port
-        {
-            NTSTATUS handle_rpc(windows_emulator& /*win_emu*/, uint32_t /*procedure_id*/, const lpc_request_context& /*c*/,
-                                utils::aligned_binary_writer& writer, std::vector<alpc_reply_handle>& /*reply_handles*/) override
-            {
-                writer.write<uint32_t>(0); // return HRESULT S_OK
-                return STATUS_SUCCESS;
-            }
-        };
-
     }
 
     NTSTATUS port::create_section(const uint64_t size, uint64_t& section_handle, uint64_t& actual_size)
@@ -402,11 +389,9 @@ namespace sogen
             return create_crypt_service_port();
         }
 
-        if (port == u"\\RPC Control\\umpo")
+        if (port == u"\\RPC Control\\" + std::u16string(umpo_endpoint))
         {
-            // User-Mode Power Orchestrator. The audio stack registers a power request here while starting a
-            // stream; without a responder the render worker retries and then stalls.
-            return std::make_unique<stub_rpc_port>();
+            return create_umpo_port();
         }
 
         if (auto service = create_app_virtualization_port(port))
