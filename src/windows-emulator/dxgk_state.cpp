@@ -161,22 +161,11 @@ namespace sogen
                     return {};
                 }
 
-                const auto scale = destination_size * unit / source_size;
-                auto left = ((first - source_start) * scale + unit / 2) / unit;
-                auto right = ((last - source_start) * scale + unit / 2) / unit;
-                if (left == right)
-                {
-                    if (right == destination_size)
-                    {
-                        --left;
-                    }
-                    else
-                    {
-                        ++right;
-                    }
-                }
-
-                return {destination_start + left, destination_start + right};
+                const auto map_edge = [&](const int64_t edge) {
+                    const auto product = (edge - source_start) * destination_size;
+                    return destination_start + product / source_size + (product % source_size != 0);
+                };
+                return {map_edge(first), map_edge(last)};
             }
 
             size_t sample(const int64_t position) const

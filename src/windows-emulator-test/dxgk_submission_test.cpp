@@ -819,6 +819,39 @@ namespace sogen::test
         EXPECT_EQ((std::vector<uint32_t>{2, 2, 9, 9, 9, 4, 4}), surface.pixels);
     }
 
+    TEST(DxgkSubmissionTest, PartialPresentRepaintsEveryPixelSamplingDirtySource)
+    {
+        auto win_emu = make_emulator();
+        auto& proc = win_emu.process;
+        auto& dxgk = proc.dxgk;
+        const auto device = dxgk.create_device();
+        const auto context = dxgk.create_context(win_emu.memory, device, false);
+        const auto allocation =
+            dxgk.create_allocation(win_emu.memory, device, dxgk.create_resource(), 0x1000, {.width = 3, .height = 3, .pitch = 12});
+        ASSERT_NE(0u, allocation);
+        win_emu.memory.write_memory(dxgk.get_allocation(allocation)->backing_memory, std::array<uint32_t, 9>{1, 2, 3, 4, 5, 6, 7, 8, 9});
+
+        proc.user_handles.setup(false);
+        const auto [window_handle, win] = proc.windows.create(win_emu.memory);
+        win.handle = static_cast<hwnd>(window_handle.bits);
+        win.host_surface_window = true;
+        win.width = 4;
+        win.height = 4;
+        auto& surface = proc.gdi_window_surfaces[static_cast<uint32_t>(win.handle)];
+        surface.width = 4;
+        surface.height = 4;
+        surface.pixels.assign(16, 9);
+
+        const dxgk_state::present_request request{.window_handle = win.handle,
+                                                  .source_handle = allocation,
+                                                  .flags = d3dkmt_present_redirected_flip | 0x40,
+                                                  .destination_right = 4,
+                                                  .destination_bottom = 4,
+                                                  .source_rects = {{.left = 0, .top = 0, .right = 1, .bottom = 1}}};
+        ASSERT_EQ(STATUS_SUCCESS, dxgk.present(win_emu, context, request));
+        EXPECT_EQ((std::vector<uint32_t>{1, 1, 9, 9, 1, 1, 9, 9, 9, 9, 9, 9, 9, 9, 9, 9}), surface.pixels);
+    }
+
     TEST(DxgkSubmissionTest, ParentPresentReplaysOnlyPixelsPresentedByChild)
     {
         auto win_emu = make_emulator();
