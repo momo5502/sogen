@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - "**"
+      - "!ci-kvm-events-validation"
   workflow_dispatch:
     inputs:
       verbose:

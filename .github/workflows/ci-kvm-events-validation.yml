@@ -6,102 +6,20 @@ on:
 
 permissions:
   actions: read
-  contents: read
 
 concurrency:
   group: kvm-events-validation-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  build-analyzer:
-    name: Build analyzer (${{ matrix.variant }})
-    runs-on: ubuntu-24.04
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - variant: fix
-            ref: kvm-vcpu-events-snapshot
-          - variant: baseline
-            ref: 21a423c4e0336f269dcf162be8005f6e3cc8a3ea
-    steps:
-      - name: Checkout Source
-        uses: actions/checkout@v7
-        with:
-          ref: ${{ matrix.ref }}
-          submodules: recursive
-
-      - name: Install Clang
-        uses: nick-fields/retry@v4.0.0
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            wget https://apt.llvm.org/llvm.sh
-            chmod +x llvm.sh
-            sudo ./llvm.sh 22
-            sudo apt install -y clang-22 lld-22
-            sudo update-alternatives --install /usr/bin/cc cc /usr/bin/clang-22 100
-            sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/clang++-22 100
-            sudo update-alternatives --set cc /usr/bin/clang-22
-            sudo update-alternatives --set c++ /usr/bin/clang++-22
-
-      - name: Install Linux UI Dependencies
-        uses: nick-fields/retry@v4.0.0
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends \
-              libasound2-dev libpulse-dev libjack-jackd2-dev libsndio-dev \
-              libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
-              libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
-              libdrm-dev libgbm-dev libgl1-mesa-dev libegl-dev libgles-dev \
-              libdbus-1-dev libudev-dev \
-              libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
-
-      - name: Set up Python
-        uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - name: Install libclang (Steam bridge codegen)
-        run: python -m pip install --disable-pip-version-check libclang
-
-      - name: CMake Build
-        run: cmake --preset=release && cmake --build --preset=release --target analyzer
-
-      - name: Pack the analyzer
-        run: tar -C build/release/artifacts -cf analyzer.tar .
-
-      - name: Upload the analyzer
-        uses: actions/upload-artifact@v7
-        with:
-          name: KVM events analyzer ${{ matrix.variant }}
-          path: analyzer.tar
-          retention-days: 3
-
   repeat-x86:
-    name: KVM x86 ${{ matrix.variant }} (${{ matrix.worker }})
-    needs: build-analyzer
+    name: KVM x86 paired comparison (${{ matrix.worker }})
     runs-on: ubuntu-24.04
     timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        variant: [fix, baseline]
-        worker: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
-        exclude:
-          - { variant: baseline, worker: 7 }
-          - { variant: baseline, worker: 8 }
-          - { variant: baseline, worker: 9 }
-          - { variant: baseline, worker: 10 }
-          - { variant: baseline, worker: 11 }
-          - { variant: baseline, worker: 12 }
+        worker: [1, 2, 3, 4, 5, 6, 7, 8]
     steps:
       - name: Record host and enable KVM
         shell: bash
@@ -119,82 +37,91 @@ jobs:
           sudo chmod a+rw /dev/kvm
           test -r /dev/kvm && test -w /dev/kvm
 
-      - name: Download pinned artifacts from the failing run
+      - name: Download control analyzer and shared Windows artifacts from main
         uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
           run-id: 51917309716
-          artifact-ids: 17901436176,17900277801
+          artifact-ids: 17900184494,17901436176,17900277801
           path: archives
 
-      - name: Download the analyzer
+      # Linux Clang Release built fedfab08f66a30dadc2fedb155afb0aeefc8467f in the fix branch's CI.
+      - name: Download the patched analyzer
         uses: actions/download-artifact@v8
         with:
-          name: KVM events analyzer ${{ matrix.variant }}
+          github-token: ${{ github.token }}
+          run-id: 51931370110
+          artifact-ids: 17906127972
           path: built
 
       - name: Prepare the analyzer and Windows root
         shell: bash
         run: |
-          mkdir -p analyzer root guest sandbox/{merged,upper,work}
-          tar -xf built/analyzer.tar -C analyzer
+          mkdir -p fix baseline root guest sandbox/{merged,upper,work}
+          tar -xf built/__pyTooling_upload_artifact__.tar -C fix
+          tar -xf 'archives/Linux x86_64 Clang Release Artifacts/__pyTooling_upload_artifact__.tar' -C baseline
           tar -xf 'archives/Windows x86 Release Artifacts/__pyTooling_upload_artifact__.tar' -C guest
           tar -xf 'archives/Windows 2025 Emulation Root/__pyTooling_upload_artifact__.tar' -C root
-          chmod +x analyzer/analyzer
+          chmod +x fix/analyzer baseline/analyzer
           cp guest/test-sample.exe root/filesys/c/
-          sha256sum analyzer/analyzer guest/test-sample.exe > report/inputs.sha256
+          sha256sum fix/analyzer baseline/analyzer guest/test-sample.exe > report/inputs.sha256
+          find root -type f \( -iname 'wow64cpu.dll' -o -iname 'wow64.dll' -o -iname 'ntdll.dll' \) -print0 \
+            | sort -z | xargs -0 -r sha256sum >> report/inputs.sha256
           rm -rf archives guest built
 
-      - name: Run 40 independent guest processes
+      - name: Compare 60 patched runs and 30 control runs on the same host
         shell: bash
         env:
           EMULATOR_KVM: "1"
           EMULATOR_VERBOSE: "false"
           SOGEN_KVM_TRACE_EVENTS: "1"
+          WORKER: ${{ matrix.worker }}
         run: |
           work=$PWD/sandbox
           merged=$work/merged
           root=$PWD/root
           report=$PWD/report
           trap 'if mountpoint -q "$merged"; then sudo umount "$merged"; fi' EXIT
-          cd analyzer
-          failures=0
           timeouts=0
-          completed=0
-          queued_events=0
-          printf 'attempt\texit\tseconds\tqueued_events\n' > "$report/results.tsv"
-          for attempt in {1..40}; do
+          printf 'variant\tattempt\texit\tseconds\tqueued_events\n' > "$report/results.tsv"
+          for attempt in {1..90}; do
+            variant=fix
+            if (((attempt + WORKER) % 3 == 0)); then variant=baseline; fi
             sudo mount -t overlay overlay -o "lowerdir=$root,upperdir=$work/upper,workdir=$work/work" "$merged"
             start=$SECONDS
             rc=0
-            EMULATOR_ROOT="$merged" timeout -k 3s 30s ./analyzer --network live -e "$merged" --root-mode rw c:/test-sample.exe > "$report/current.log" 2>&1 || rc=$?
+            (
+              cd "$variant"
+              EMULATOR_ROOT="$merged" timeout -k 3s 30s ./analyzer --network live -e "$merged" --root-mode rw c:/test-sample.exe
+            ) > "$report/current.log" 2>&1 || rc=$?
             elapsed=$((SECONDS - start))
             sudo umount "$merged"
             sudo rm -rf "$work/upper" "$work/work"
             mkdir "$work/upper" "$work/work"
             events=$(grep -c 'KVM saved queued event' "$report/current.log" || true)
-            queued_events=$((queued_events + events))
-            printf '%d\t%d\t%d\t%d\n' "$attempt" "$rc" "$elapsed" "$events" | tee -a "$report/results.tsv"
-            completed=$attempt
+            printf '%s\t%d\t%d\t%d\t%d\n' "$variant" "$attempt" "$rc" "$elapsed" "$events" | tee -a "$report/results.tsv"
             if ((events > 0)); then
+              printf '%s attempt %d:\n' "$variant" "$attempt" >> "$report/queued-events.log"
               grep 'KVM saved queued event' "$report/current.log" | head -20 >> "$report/queued-events.log" || true
             fi
             if ((rc != 0)); then
-              failures=$((failures + 1))
               if ((rc == 124 || rc == 137)); then timeouts=$((timeouts + 1)); fi
-              grep -E 'Running test|Null-pointer call|Mapping violation|Emulation terminated' "$report/current.log" | tail -10 || true
-              mv "$report/current.log" "$report/failure-$attempt.log"
+              grep -E 'Running test|Null-pointer call|Mapping violation|Emulation terminated|KVM_(GET|SET)_VCPU_EVENTS' \
+                "$report/current.log" | tail -10 || true
+              mv "$report/current.log" "$report/failure-$variant-$attempt.log"
             fi
             if ((timeouts >= 3)); then break; fi
           done
           rm -f "$report/current.log"
-          printf '%s worker %s: attempts %d, failed %d, timed out %d, saved queued events %d\n' "${{ matrix.variant }}" "${{ matrix.worker }}" "$completed" "$failures" "$timeouts" "$queued_events" | tee -a "$GITHUB_STEP_SUMMARY"
+          awk 'NR > 1 {n[$1]++; fail[$1] += ($3 != 0); events[$1] += $5}
+               END {for (v in n) printf "%s: attempts %d, failed %d, saved queued events %d\n", v, n[v], fail[v], events[v]}' \
+            "$report/results.tsv" | tee -a "$GITHUB_STEP_SUMMARY"
           grep -E '^(Vendor ID|Model name|Hypervisor vendor):' "$report/host.txt" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload results and failing traces
         if: ${{ always() }}
         uses: actions/upload-artifact@v7
         with:
-          name: KVM events ${{ matrix.variant }} ${{ matrix.worker }}
+          name: KVM events paired ${{ matrix.worker }}
           path: report
           retention-days: 7
