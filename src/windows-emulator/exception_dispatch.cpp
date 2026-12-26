@@ -584,42 +584,93 @@ namespace sogen
                    (entry.modrm_rm == 0xFF || entry.modrm_rm == (modrm & 7)) &&
                    (entry.modrm_mod == 0xFF || (entry.modrm_mod == 3) == is_register_form);
         }
+
+        struct decoded_prefixes
+        {
+            size_t length{};
+            uint16_t flags{};
+        };
+
+        std::optional<decoded_prefixes> read_instruction_prefixes(const std::span<const uint8_t> instruction, const bool is_32bit)
+        {
+            decoded_prefixes prefixes{};
+            uint8_t groups{};
+            for (; prefixes.length < instruction.size(); ++prefixes.length)
+            {
+                const auto value = instruction[prefixes.length];
+                uint16_t flag{};
+                uint8_t group{};
+                if (!is_32bit && (value & 0xF0) == 0x40)
+                {
+                    flag = rex_prefix_flag;
+                }
+                else if (const auto* const prefix = find_instruction_prefix(value))
+                {
+                    flag = prefix->flag;
+                    group = prefix->group;
+                }
+                else
+                {
+                    break;
+                }
+                if ((prefixes.flags & flag) != 0 || (groups & group) != 0)
+                {
+                    return std::nullopt;
+                }
+                prefixes.flags |= flag;
+                groups |= group;
+            }
+            return prefixes;
+        }
+
+        bool fix_aligned_vector_move(windows_emulator& win_emu, x86_64_cpu& cpu, const uint64_t rip,
+                                     const std::span<const uint8_t> instruction, const bool is_32bit)
+        {
+            const auto prefixes = read_instruction_prefixes(instruction, is_32bit);
+            constexpr uint16_t lock_or_repeat_prefixes = 0x700;
+            constexpr uint16_t operand_size_prefix = 0x040;
+            if (!prefixes || (prefixes->flags & lock_or_repeat_prefixes) != 0 || instruction.size() - prefixes->length < 3)
+            {
+                return false;
+            }
+            const auto opcode = instruction.subspan(prefixes->length);
+            if (opcode[0] != 0x0F || (opcode[2] & 0xC0) == 0xC0)
+            {
+                return false;
+            }
+
+            size_t patch_offset{};
+            uint8_t replacement{};
+            if (opcode[1] == 0x28 || opcode[1] == 0x29)
+            {
+                patch_offset = prefixes->length + 1;
+                replacement = opcode[1] == 0x28 ? 0x10 : 0x11;
+            }
+            else if ((opcode[1] == 0x6F || opcode[1] == 0x7F) && (prefixes->flags & operand_size_prefix) != 0)
+            {
+                // KiOp_MOVDQA patches the first byte even when another prefix precedes 0x66.
+                replacement = 0xF3;
+            }
+            else
+            {
+                return false;
+            }
+
+            // Windows persistently rewrites aligned SSE moves even in execute-read code pages.
+            win_emu.memory.write_memory(rip + patch_offset, &replacement, sizeof(replacement));
+            cpu.reg(x86_register::rip, rip);
+            return true;
+        }
     }
 
     NTSTATUS get_general_protection_fault_status(const std::span<const uint8_t> instruction, const bool is_32bit)
     {
-        size_t offset = 0;
-        uint16_t prefix_flags = 0;
-        uint8_t prefix_groups = 0;
-
-        for (; offset < instruction.size(); ++offset)
+        const auto prefixes = read_instruction_prefixes(instruction, is_32bit);
+        if (!prefixes)
         {
-            const auto value = instruction[offset];
-            uint16_t flag = 0;
-            uint8_t group = 0;
-
-            if (!is_32bit && (value & 0xF0) == 0x40)
-            {
-                flag = rex_prefix_flag;
-            }
-            else if (const auto* const prefix = find_instruction_prefix(value))
-            {
-                flag = prefix->flag;
-                group = prefix->group;
-            }
-            else
-            {
-                break;
-            }
-
-            if ((prefix_flags & flag) != 0 || (prefix_groups & group) != 0)
-            {
-                return STATUS_ACCESS_VIOLATION;
-            }
-
-            prefix_flags |= flag;
-            prefix_groups |= group;
+            return STATUS_ACCESS_VIOLATION;
         }
+        auto offset = prefixes->length;
 
         const auto byte_at = [&](const size_t index) -> std::optional<uint8_t> {
             return index < instruction.size() ? std::optional{instruction[index]} : std::nullopt;
@@ -680,6 +731,11 @@ namespace sogen
 
         // KiOpDecode only treats 0x40-0x4F as REX outside the 32-bit user code segment.
         const auto is_32bit = cpu.reg<uint16_t>(x86_register::cs) == 0x23;
+        if (!is_32bit && (win_emu.process.alignment_fault_fixup || vcpu.thread().alignment_fault_fixup) &&
+            fix_aligned_vector_move(win_emu, cpu, rip, {instruction.data(), length}, is_32bit))
+        {
+            return;
+        }
         const auto status = get_general_protection_fault_status({instruction.data(), length}, is_32bit);
         if (status == STATUS_ACCESS_VIOLATION)
         {

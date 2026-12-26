@@ -24,6 +24,7 @@ namespace sogen
             constexpr ULONG windows_cui_subsystem = 3;
             constexpr USHORT executable_large_address_aware_image = 0x0022;
             constexpr ULONG process_create_flags_inherit_handles = 4;
+            constexpr ULONG hard_error_mode_alignment_fault_fixup = 4;
 
             struct process_io_counters
             {
@@ -993,9 +994,7 @@ namespace sogen
             }
 
             case ProcessEnableAlignmentFaultFixup:
-                return handle_query<BOOLEAN>(c.emu, process_information, process_information_length, return_length, [](BOOLEAN& b) {
-                    b = FALSE; //
-                });
+                return STATUS_INVALID_INFO_CLASS;
 
             case ProcessPriorityClass:
                 return handle_query<PROCESS_PRIORITY_CLASS>(c.emu, process_information, process_information_length, return_length,
@@ -1329,6 +1328,23 @@ namespace sogen
                 return STATUS_SUCCESS;
             }
 
+            if (info_class == ProcessEnableAlignmentFaultFixup)
+            {
+                BOOLEAN enabled{};
+                if (process_information_length != sizeof(enabled))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                if (!c.emu.try_read_memory(process_information, &enabled, sizeof(enabled)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                c.proc.hard_error_mode = enabled != FALSE ? c.proc.hard_error_mode | hard_error_mode_alignment_fault_fixup
+                                                          : c.proc.hard_error_mode & ~hard_error_mode_alignment_fault_fixup;
+                c.proc.alignment_fault_fixup = enabled != FALSE || c.proc.is_wow64_process;
+                return STATUS_SUCCESS;
+            }
+
             if (info_class == ProcessDefaultHardErrorMode)
             {
                 if (process_information_length < sizeof(ULONG))
@@ -1338,7 +1354,11 @@ namespace sogen
 
                 ULONG mode{};
                 c.emu.read_memory(process_information, &mode, sizeof(mode));
-                c.proc.hard_error_mode = mode;
+                if (c.proc.hard_error_mode != mode)
+                {
+                    c.proc.hard_error_mode = mode;
+                    c.proc.alignment_fault_fixup = c.proc.is_wow64_process || (mode & hard_error_mode_alignment_fault_fixup) != 0;
+                }
                 return STATUS_SUCCESS;
             }
 

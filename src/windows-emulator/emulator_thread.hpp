@@ -777,6 +777,7 @@ namespace sogen
         std::optional<stepped_instruction> next_branch_step{};
 
         bool debugger_hide{false};
+        bool alignment_fault_fixup{};
 
         // Threads are not scheduled by processor, so this only answers SetThreadIdealProcessor.
         uint32_t ideal_processor{};
@@ -1072,6 +1073,7 @@ namespace sogen
             buffer.write_optional(this->next_branch_step);
 
             buffer.write(this->debugger_hide);
+            buffer.write(this->alignment_fault_fixup);
 
             buffer.write_vector(this->callback_stack);
             buffer.write_optional(this->callback_return_rax);
@@ -1178,6 +1180,7 @@ namespace sogen
             buffer.read_optional(this->next_branch_step);
 
             buffer.read(this->debugger_hide);
+            buffer.read(this->alignment_fault_fixup);
 
             buffer.read_vector(this->callback_stack);
             buffer.read_optional(this->callback_return_rax);
