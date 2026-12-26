@@ -1,0 +1,204 @@
+name: Platform Build
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      runner:
+        required: true
+        type: string
+      preset:
+        required: false
+        type: string
+        default: release
+      configuration:
+        required: false
+        type: string
+        default: Release
+      devcmd_arch:
+        required: false
+        type: string
+        default: ""
+      rust-target:
+        required: false
+        type: string
+        default: ""
+      cmake-options:
+        required: false
+        type: string
+        default: ""
+      gcc-version:
+        required: false
+        type: string
+        default: ""
+      clang-version:
+        required: false
+        type: string
+        default: ""
+      abi:
+        required: false
+        type: string
+        default: ""
+      ndk-version:
+        required: false
+        type: string
+        default: ""
+      isolate:
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ inputs.isolate && 'Build Isolate' || 'Build' }} (${{ inputs.platform }}, ${{ inputs.configuration }})
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Configure fast APT mirror
+        uses: vegardit/fast-apt-mirror.sh@1.4.5
+        if: "${{ startsWith(inputs.platform, 'MinGW') || startsWith(inputs.platform, 'Linux') }}"
+        with:
+          exclude-current: true
+
+      - name: Install Rust Target
+        if: "${{ inputs.rust-target }}"
+        run: rustup target add ${{ inputs.rust-target }}
+
+      - name: Install Emscripten
+        if: "${{ startsWith(inputs.platform, 'Emscripten') }}"
+        uses: mymindstorm/setup-emsdk@v16
+
+      - name: Install GCC
+        uses: nick-fields/retry@v4.0.0
+        if: "${{ inputs.gcc-version }}"
+        with:
+          max_attempts: 5
+          timeout_minutes: 15
+          retry_wait_seconds: 60
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends gcc-${{ inputs.gcc-version }} g++-${{ inputs.gcc-version }}
+            sudo update-alternatives --install /usr/bin/cc cc /usr/bin/gcc-${{ inputs.gcc-version }} 100
+            sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-${{ inputs.gcc-version }} 100
+            sudo update-alternatives --set cc /usr/bin/gcc-${{ inputs.gcc-version }}
+            sudo update-alternatives --set c++ /usr/bin/g++-${{ inputs.gcc-version }}
+
+      - name: Install Clang
+        uses: nick-fields/retry@v4.0.0
+        if: "${{ inputs.clang-version }}"
+        with:
+          max_attempts: 5
+          timeout_minutes: 15
+          retry_wait_seconds: 60
+          command: |
+            wget https://apt.llvm.org/llvm.sh
+            chmod +x llvm.sh
+            sudo ./llvm.sh ${{ inputs.clang-version }}
+            sudo apt install -y clang-${{ inputs.clang-version }} lld-${{ inputs.clang-version }}
+            sudo update-alternatives --install /usr/bin/cc cc /usr/bin/clang-${{ inputs.clang-version }} 100
+            sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/clang++-${{ inputs.clang-version }} 100
+            sudo update-alternatives --set cc /usr/bin/clang-${{ inputs.clang-version }}
+            sudo update-alternatives --set c++ /usr/bin/clang++-${{ inputs.clang-version }}
+
+      # ubuntu-24.04-arm doesn't ship ninja-build preinstalled the way ubuntu-24.04 (x86_64) does,
+      # and every preset here requires the Ninja generator.
+      - name: Install Ninja
+        if: "${{ inputs.platform == 'Linux arm64 Clang' }}"
+        uses: nick-fields/retry@v4.0.0
+        with:
+          max_attempts: 5
+          timeout_minutes: 15
+          retry_wait_seconds: 60
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends ninja-build
+
+      - name: Set up MinGW
+        uses: egor-tensin/setup-mingw@v3
+        if: "${{ startsWith(inputs.platform, 'MinGW') }}"
+        with:
+          platform: x64
+
+      - name: Enable Developer Command Prompt
+        uses: ilammy/msvc-dev-cmd@v1.13.0
+        if: ${{ startsWith(inputs.platform, 'Windows') }}
+        with:
+          arch: ${{ inputs.devcmd_arch }}
+
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        if: ${{ startsWith(inputs.platform, 'Android') }}
+        with:
+          ndk-version: ${{ inputs.ndk-version }}
+          add-to-path: false
+
+      - name: Setup Android Environment Variables
+        shell: bash
+        if: ${{ startsWith(inputs.platform, 'Android') }}
+        run: |
+          echo "ANDROID_NDK_ROOT=${{ steps.setup-ndk.outputs.ndk-path }}" >> $GITHUB_ENV
+          echo "ANDROID_ABI=${{ inputs.abi }}" >> $GITHUB_ENV
+
+      - name: Install Linux UI Dependencies
+        if: "${{ startsWith(inputs.platform, 'Linux') }}"
+        uses: nick-fields/retry@v4.0.0
+        with:
+          max_attempts: 5
+          timeout_minutes: 15
+          retry_wait_seconds: 60
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              libasound2-dev libpulse-dev libjack-jackd2-dev libsndio-dev \
+              libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+              libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+              libdrm-dev libgbm-dev libgl1-mesa-dev libegl-dev libgles-dev \
+              libdbus-1-dev libudev-dev \
+              libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
+
+      # libclang lets the Steam-bridge generator run at configure time. Installed in every build job (cheap,
+      # and where the bridge isn't built the WIN32/host-platform gate just skips it). The root CMakeLists
+      # resolves the PATH interpreter, so this and pip agree.
+      - name: Set up Python
+        if: ${{ !inputs.isolate }}
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Install libclang (Steam bridge codegen)
+        if: ${{ !inputs.isolate }}
+        run: python -m pip install --disable-pip-version-check libclang
+
+      # deps/FEX/CMakeLists.txt invokes aarch64_fit_native.py via execute_process(COMMAND python3 ...),
+      # which resolves through PATH - the interpreter Set up Python just configured, not a system one.
+      # Needed on every platform where this workflow enables FEX: Linux arm64 Clang and macOS arm64.
+      - name: Install FEXCore Build Prerequisites (Python)
+        if: "${{ inputs.platform == 'Linux arm64 Clang' || inputs.platform == 'macOS arm64' }}"
+        run: python -m pip install --disable-pip-version-check packaging
+
+      - name: CMake Build
+        run: cmake --preset=${{ inputs.preset }} ${{inputs.cmake-options}} && cmake --build --preset=${{ inputs.preset }}
+
+      - name: Upload Artifacts
+        uses: pyTooling/upload-artifact@v7
+        with:
+          name: ${{ inputs.isolate && 'Temp Isolate ' || '' }}${{ inputs.platform }} ${{ inputs.configuration }} Artifacts
+          working-directory: build/${{ inputs.preset }}/artifacts/
+          path: "*"
+          retention-days: 1
+
+      - name: Upload Test Configuration
+        uses: actions/upload-artifact@v7
+        with:
+          name: Temp ${{ inputs.isolate && 'Isolate ' || '' }}${{ inputs.platform }} ${{ inputs.configuration }} Test Config
+          path: "build/${{ inputs.preset }}/**/CTestTestfile.cmake"
+          retention-days: 1

@@ -1,0 +1,70 @@
+name: Umi Smoke Test
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        type: string
+        required: true
+      artifacts:
+        type: string
+        required: true
+      suffix:
+        type: string
+        default: ""
+      verbose:
+        type: string
+        default: "false"
+
+jobs:
+  smoke:
+    name: Smoke Test Umi (${{ startsWith(inputs.runner, 'windows') && 'Windows x86_64' || 'Linux x86_64' }})
+    runs-on: ${{ inputs.runner }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Download Artifacts
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: ${{ inputs.artifacts }}
+          path: build/release/artifacts
+
+      - name: Download Test Sample
+        if: ${{ inputs.suffix == '' }}
+        uses: actions/download-artifact@v8
+        with:
+          name: Guest Samples Windows x86_64
+          path: guest-samples/x86_64
+
+      - name: Download Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Windows 2025 Emulation Root
+          path: build/release/artifacts/root
+
+      - name: Copy Test Sample
+        run: |
+          sample=build/release/artifacts/test-sample.exe
+          if [ -d guest-samples/x86_64 ]; then sample=guest-samples/x86_64/test-sample.exe; fi
+          cp "$sample" build/release/artifacts/root/filesys/c/
+          chmod +x build/release/artifacts/analyzer${{ inputs.suffix }} build/release/artifacts/x86-64-backend-test${{ inputs.suffix }}
+
+      - name: Backend Test
+        run: cd build/release/artifacts && ./x86-64-backend-test${{ inputs.suffix }}
+        env:
+          EMULATOR_UMI: "1"
+
+      - name: Smoke Test
+        run: cd build/release/artifacts && ./analyzer${{ inputs.suffix }} --network live -e root --root-mode rw c:/test-sample.exe
+        env:
+          EMULATOR_UMI: "1"
+          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+
+      - name: Smoke Test (4 vCPUs)
+        run: cd build/release/artifacts && ./analyzer${{ inputs.suffix }} --vcpus 4 --network live -e root --root-mode rw c:/test-sample.exe
+        env:
+          EMULATOR_UMI: "1"
+          EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}

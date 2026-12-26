@@ -1,0 +1,73 @@
+name: Windows Test
+
+on:
+  workflow_call:
+    inputs:
+      configuration:
+        required: true
+        type: string
+      preset:
+        required: true
+        type: string
+      emulation-root:
+        required: true
+        type: string
+      verbose:
+        type: string
+        default: 'false'
+
+jobs:
+  win-test:
+    name: Windows Test (${{ inputs.configuration }}, Unicorn, ${{ inputs.emulation-root }})
+    runs-on: windows-latest
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v7
+        with:
+          submodules: recursive
+
+      - name: Setup Environment Variables
+        shell: bash
+        run: |
+          echo "RUST_BACKTRACE=1" >> $GITHUB_ENV
+          echo "ASAN_OPTIONS=detect_odr_violation=0" >> $GITHUB_ENV
+          echo "EMULATOR_WHP=false" >> $GITHUB_ENV
+
+      - name: Download Test Configuration
+        uses: actions/download-artifact@v8
+        with:
+          name: Temp Isolate Windows x86_64 ${{ inputs.configuration }} Test Config
+          path: build/${{ inputs.preset }}
+
+      - name: Download Artifacts
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: Temp Isolate Windows x86_64 ${{ inputs.configuration }} Artifacts
+          path: build/${{ inputs.preset }}/artifacts
+
+      - name: Download Emulation Root
+        uses: pyTooling/download-artifact@v8
+        with:
+          name: ${{ inputs.emulation-root }} Emulation Root
+          path: build/${{ inputs.preset }}/artifacts/root
+
+      - name: Copy Test Sample
+        run: cp build/${{ inputs.preset }}/artifacts/test-sample.exe build/${{ inputs.preset }}/artifacts/root/filesys/c/
+
+      - name: CMake Test
+        run: cd build/${{ inputs.preset }} && ctest --verbose -j
+        env:
+          EMULATOR_ROOT: ${{github.workspace}}/build/${{ inputs.preset }}/artifacts/root
+          EMULATOR_VERBOSE: ${{ inputs.verbose }}
+          ANALYSIS_SAMPLE: ${{github.workspace}}/build/${{ inputs.preset }}/artifacts/test-sample.exe
+
+      - name: Upload Serialization Mismatch Dumps
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: Serialization Mismatch Windows ${{ inputs.configuration }} Unicorn ${{ inputs.emulation-root }}
+          path: |
+            build/${{ inputs.preset }}/artifacts/*.a.bin
+            build/${{ inputs.preset }}/artifacts/*.b.bin
+          if-no-files-found: ignore
+          retention-days: 7

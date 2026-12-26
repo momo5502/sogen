@@ -1,0 +1,82 @@
+name: Build Python Stable ABI Wheel
+
+on:
+  workflow_call:
+    inputs:
+      runner:
+        required: true
+        type: string
+      display:
+        required: true
+        type: string
+      artifact:
+        required: true
+        type: string
+      macos-deployment-target:
+        type: string
+        default: ''
+      enable-deploy:
+        type: boolean
+        default: false
+
+jobs:
+  build:
+    name: Build Python Stable ABI Wheel (${{ inputs.display }})
+    runs-on: ${{ inputs.runner }}
+    steps:
+      - name: Checkout Source
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Configure fast APT mirror
+        uses: vegardit/fast-apt-mirror.sh@1.4.5
+        if: "${{ startsWith(inputs.runner, 'ubuntu') }}"
+        with:
+          exclude-current: true
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.10"
+        env:
+          PIP_NO_CACHE_DIR: 1
+
+      - name: Install build tools
+        run: python -m pip install --upgrade pip build setuptools-scm
+
+      - name: Install Linux UI Dependencies
+        if: "${{ startsWith(inputs.runner, 'ubuntu') }}"
+        uses: nick-fields/retry@v4.0.0
+        with:
+          max_attempts: 5
+          timeout_minutes: 15
+          retry_wait_seconds: 60
+          command: |
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends \
+              libasound2-dev libpulse-dev libjack-jackd2-dev libsndio-dev \
+              libx11-dev libxext-dev libxrandr-dev libxcursor-dev libxfixes-dev \
+              libxi-dev libxss-dev libxtst-dev libxkbcommon-dev \
+              libdrm-dev libgbm-dev libgl1-mesa-dev libegl-dev libgles-dev \
+              libdbus-1-dev libudev-dev \
+              libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
+
+      - name: Build wheel
+        run: python -m build "${{ github.workspace }}" --wheel --outdir dist
+        env:
+          CMAKE_ARGS: ${{ inputs.enable-deploy && '-DSOGEN_DISABLE_NANOBIND_LEAK_WARNINGS=ON' || '' }}
+          # Pin the macOS platform tag so it doesn't float with the runner OS
+          # version. Without this the wheel is tagged with whatever macOS the
+          # build runner happens to be on (e.g. macosx_26_0 during the
+          # macos-latest migration), which the test job then can't install if it
+          # lands on an older runner.
+          MACOSX_DEPLOYMENT_TARGET: ${{ inputs.macos-deployment-target }}
+
+      - name: Upload wheel artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: sogen-wheel-${{ inputs.artifact }}
+          path: dist/*.whl
+          retention-days: 1

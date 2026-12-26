@@ -6,6 +6,7 @@ option(SOGEN_ENABLE_AVX2 "Enable AVX2 support" ON)
 option(SOGEN_ENABLE_SANITIZER "Enable sanitizer" OFF)
 option(SOGEN_ENABLE_FUZZING "Build the host-side handler fuzzers (libFuzzer); instruments all code with coverage. Pair with SOGEN_ENABLE_SANITIZER=On. Requires clang." OFF)
 option(SOGEN_ENABLE_CLANG_TIDY "Enable clang-tidy checks" OFF)
+option(SOGEN_BUILD_GUEST_SAMPLES_ONLY "Configure only the Windows guest test samples" OFF)
 option(SOGEN_ENABLE_LTO "Enable interprocedural optimization (LTO/IPO)" OFF)
 option(SOGEN_ENABLE_RUST_CODE "Enable code parts written in rust" ON)
 option(SOGEN_ENABLE_UMI_BACKEND "Build the umi backend where it can run (x86-64 Windows, MSVC, Rust)" ON)
@@ -140,6 +141,15 @@ include(cmake/compiler-env.cmake)
 
 sogen_enable_sccache()
 sogen_set_new_artifact_directory()
+
+if(SOGEN_BUILD_GUEST_SAMPLES_ONLY)
+  if(NOT WIN32)
+    message(FATAL_ERROR "Windows guest samples need a Windows toolchain")
+  endif()
+  sogen_add_subdirectory_and_get_targets("src/samples" SAMPLE_TARGETS)
+  sogen_targets_set_warnings_as_errors(${SAMPLE_TARGETS})
+  return()
+endif()
 
 ##########################################
 
