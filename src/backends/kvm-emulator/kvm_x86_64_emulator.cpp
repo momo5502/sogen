@@ -938,13 +938,19 @@ namespace sogen::kvm
             std::vector<std::byte> save_registers() const override
             {
                 register_snapshot snapshot{};
+
+                // KVM_GET_VCPU_EVENTS delivers a queued #PF payload into CR2 unless KVM_CAP_EXCEPTION_PAYLOAD is on, so
+                // the registers are read after it, from the vCPU instead of a cache that predates the call.
+                this->flush_register_cache();
+                snapshot.events = this->get_vcpu_events();
+                this->invalidate_register_cache();
+
                 snapshot.regs = this->get_regs();
                 snapshot.sregs = this->get_sregs();
                 snapshot.xsave = this->get_xsave();
                 snapshot.star = this->get_msr(MSR_STAR);
                 snapshot.lstar = this->get_msr(MSR_LSTAR);
                 snapshot.sfmask = this->get_msr(MSR_SYSCALL_MASK);
-                snapshot.events = this->get_vcpu_events();
 
                 if (static const bool trace = std::getenv("SOGEN_KVM_TRACE_EVENTS") != nullptr; trace)
                 {
@@ -2415,7 +2421,7 @@ namespace sogen::kvm
                 this->sregs_cache_dirty_ = true;
             }
 
-            void flush_register_cache()
+            void flush_register_cache() const
             {
                 if (this->regs_cache_dirty_)
                 {
@@ -2614,8 +2620,8 @@ namespace sogen::kvm
             mutable kvm_sregs sregs_cache_{};
             mutable bool regs_cache_valid_ = false;
             mutable bool sregs_cache_valid_ = false;
-            bool regs_cache_dirty_ = false;
-            bool sregs_cache_dirty_ = false;
+            mutable bool regs_cache_dirty_ = false;
+            mutable bool sregs_cache_dirty_ = false;
 
             struct installed_memslot
             {
