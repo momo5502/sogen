@@ -648,10 +648,7 @@ namespace sogen
             }
             else if ((opcode[1] == 0x6F || opcode[1] == 0x7F) && (prefixes->flags & operand_size_prefix) != 0)
             {
-                while (instruction[patch_offset] != 0x66)
-                {
-                    ++patch_offset;
-                }
+                // KiOp_MOVDQA patches the first byte even when another prefix precedes 0x66.
                 replacement = 0xF3;
             }
             else
