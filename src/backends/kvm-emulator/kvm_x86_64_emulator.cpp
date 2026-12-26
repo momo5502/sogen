@@ -20,6 +20,7 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -408,6 +409,7 @@ namespace sogen::kvm
             uint64_t lstar{};
             uint64_t star{};
             uint64_t sfmask{};
+            kvm_vcpu_events events{};
         };
 
         register_mapping map_register(x86_register reg);
@@ -942,6 +944,22 @@ namespace sogen::kvm
                 snapshot.star = this->get_msr(MSR_STAR);
                 snapshot.lstar = this->get_msr(MSR_LSTAR);
                 snapshot.sfmask = this->get_msr(MSR_SYSCALL_MASK);
+                snapshot.events = this->get_vcpu_events();
+
+                if (static const bool trace = std::getenv("SOGEN_KVM_TRACE_EVENTS") != nullptr; trace)
+                {
+                    const auto& e = snapshot.events;
+                    if (e.exception.injected || e.exception.pending || e.interrupt.injected || e.nmi.injected || e.nmi.pending)
+                    {
+                        std::fprintf(stderr,
+                                     "KVM saved queued event: rip=0x%llx exception(injected=%u pending=%u nr=%u error=0x%x payload=0x%llx) "
+                                     "interrupt(injected=%u nr=%u) nmi(injected=%u pending=%u) cr2=0x%llx\n",
+                                     static_cast<unsigned long long>(snapshot.regs.rip), e.exception.injected, e.exception.pending,
+                                     e.exception.nr, e.exception.error_code, static_cast<unsigned long long>(e.exception_payload),
+                                     e.interrupt.injected, e.interrupt.nr, e.nmi.injected, e.nmi.pending,
+                                     static_cast<unsigned long long>(snapshot.sregs.cr2));
+                    }
+                }
 
                 std::vector<std::byte> bytes(sizeof(snapshot));
                 std::memcpy(bytes.data(), &snapshot, sizeof(snapshot));
@@ -963,6 +981,12 @@ namespace sogen::kvm
                 this->set_msr(MSR_STAR, snapshot.star);
                 this->set_msr(MSR_LSTAR, snapshot.lstar);
                 this->set_msr(MSR_SYSCALL_MASK, snapshot.sfmask);
+
+                // An exception or interrupt that KVM has queued but not delivered yet belongs to the thread that was
+                // interrupted, not to the one that runs next. The thread's registers have to be in place first, as
+                // KVM_SET_SREGS rewrites CR2.
+                this->flush_register_cache();
+                this->set_vcpu_events(snapshot.events);
             }
 
             bool has_violation() const override
@@ -2194,6 +2218,23 @@ namespace sogen::kvm
                     this->write_memory(frame_address, &*result.return_frame, sizeof(*result.return_frame));
                 }
                 return result.handled;
+            }
+
+            kvm_vcpu_events get_vcpu_events() const
+            {
+                kvm_vcpu_events events{};
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_GET_VCPU_EVENTS, &events), "KVM_GET_VCPU_EVENTS");
+                return events;
+            }
+
+            void set_vcpu_events(kvm_vcpu_events events) const
+            {
+                if (::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events) < 0)
+                {
+                    kvm_vcpu_events cleared{};
+                    cleared.flags = events.flags;
+                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &cleared), "KVM_SET_VCPU_EVENTS");
+                }
             }
 
             void clear_pending_exception_state()
