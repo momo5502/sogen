@@ -24,6 +24,7 @@ namespace sogen
             constexpr ULONG windows_cui_subsystem = 3;
             constexpr USHORT executable_large_address_aware_image = 0x0022;
             constexpr ULONG process_create_flags_inherit_handles = 4;
+            constexpr ULONG hard_error_mode_alignment_fault_fixup = 4;
 
             struct process_io_counters
             {
@@ -1338,7 +1339,9 @@ namespace sogen
                 {
                     return STATUS_ACCESS_VIOLATION;
                 }
-                c.proc.alignment_fault_fixup = enabled != FALSE;
+                c.proc.hard_error_mode = enabled != FALSE ? c.proc.hard_error_mode | hard_error_mode_alignment_fault_fixup
+                                                          : c.proc.hard_error_mode & ~hard_error_mode_alignment_fault_fixup;
+                c.proc.alignment_fault_fixup = enabled != FALSE || c.proc.is_wow64_process;
                 return STATUS_SUCCESS;
             }
 
@@ -1351,7 +1354,11 @@ namespace sogen
 
                 ULONG mode{};
                 c.emu.read_memory(process_information, &mode, sizeof(mode));
-                c.proc.hard_error_mode = mode;
+                if (c.proc.hard_error_mode != mode)
+                {
+                    c.proc.hard_error_mode = mode;
+                    c.proc.alignment_fault_fixup = c.proc.is_wow64_process || (mode & hard_error_mode_alignment_fault_fixup) != 0;
+                }
                 return STATUS_SUCCESS;
             }
 

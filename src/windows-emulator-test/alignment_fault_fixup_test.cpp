@@ -15,6 +15,9 @@ namespace sogen::syscalls
                                            uint64_t thread_information, uint32_t thread_information_length);
     NTSTATUS handle_NtSetInformationProcess(const syscall_context& c, handle process_handle, uint32_t info_class,
                                             uint64_t process_information, uint32_t process_information_length);
+    NTSTATUS handle_NtQueryInformationProcess(const syscall_context& c, handle process_handle, uint32_t info_class,
+                                              uint64_t process_information, uint32_t process_information_length,
+                                              emulator_object<uint32_t> return_length);
 }
 
 namespace sogen::test
@@ -113,6 +116,22 @@ namespace sogen::test
                                                                 sizeof(value));
             }
 
+            NTSTATUS set_hard_error_mode(const uint32_t mode)
+            {
+                emu.memory.write_memory(data + 0x200, &mode, sizeof(mode));
+                const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+                return syscalls::handle_NtSetInformationProcess(context, CURRENT_PROCESS, ProcessDefaultHardErrorMode, data + 0x200,
+                                                                sizeof(mode));
+            }
+
+            uint32_t query_hard_error_mode()
+            {
+                const syscall_context context{.win_emu = emu, .emu = emu.vcpu(0).cpu, .vcpu = emu.vcpu(0), .proc = emu.process};
+                EXPECT_EQ(STATUS_SUCCESS, syscalls::handle_NtQueryInformationProcess(context, CURRENT_PROCESS, ProcessDefaultHardErrorMode,
+                                                                                     data + 0x300, sizeof(uint32_t), {emu.memory}));
+                return emu.memory.read_memory<uint32_t>(data + 0x300);
+            }
+
             execution_result execute(const uint64_t destination)
             {
                 return execute(destination, code);
@@ -186,6 +205,56 @@ namespace sogen::test
         class LegacyAlignmentFaultFixupTest : public AlignmentFaultFixupTest, public testing::WithParamInterface<vector_move_case>
         {
         };
+    }
+
+    TEST_F(AlignmentFaultFixupTest, HardErrorModeEnablesAndDisablesProcessAlignmentFixups)
+    {
+        ASSERT_EQ(STATUS_SUCCESS, set_fixup(false));
+        ASSERT_EQ(STATUS_SUCCESS, set_hard_error_mode(6));
+        EXPECT_EQ(6u, query_hard_error_mode());
+
+        const auto enabled = execute(data + 1);
+        ASSERT_TRUE(enabled.reached_return);
+        EXPECT_EQ(source_bytes, read_destination(data + 1));
+        EXPECT_EQ(patched_code(), read_code());
+
+        emu.memory.write_memory(code, store_and_check_prefix.data(), store_and_check_prefix.size());
+        ASSERT_EQ(STATUS_SUCCESS, set_hard_error_mode(2));
+        EXPECT_EQ(2u, query_hard_error_mode());
+
+        const auto disabled = execute(data + 0x21);
+        EXPECT_FALSE(disabled.reached_return);
+        ASSERT_TRUE(disabled.fault_record.has_value());
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, disabled.fault_record->ExceptionCode);
+        EXPECT_EQ(code + store_offset, disabled.fault_record->ExceptionAddress);
+        EXPECT_EQ((std::array<uint8_t, 16>{}), read_destination(data + 0x21));
+        EXPECT_EQ(store_and_check_prefix, read_code());
+    }
+
+    TEST_F(AlignmentFaultFixupTest, ProcessAlignmentFixupChangesTheQueriedModeWithoutChangingOtherBits)
+    {
+        ASSERT_EQ(STATUS_SUCCESS, set_hard_error_mode(2));
+        ASSERT_EQ(STATUS_SUCCESS, set_process_fixup(true));
+        EXPECT_EQ(6u, query_hard_error_mode());
+        ASSERT_EQ(STATUS_SUCCESS, set_process_fixup(false));
+        EXPECT_EQ(2u, query_hard_error_mode());
+    }
+
+    TEST_F(AlignmentFaultFixupTest, Wow64ForcesAlignmentWithoutForcingTheQueriedModeBit)
+    {
+        emu.process.is_wow64_process = true;
+        for (const uint32_t mode : {6u, 2u, 2u})
+        {
+            ASSERT_EQ(STATUS_SUCCESS, set_hard_error_mode(mode));
+            EXPECT_EQ(mode, query_hard_error_mode());
+            EXPECT_TRUE(emu.process.alignment_fault_fixup);
+        }
+        for (const bool enabled : {true, false, false})
+        {
+            ASSERT_EQ(STATUS_SUCCESS, set_process_fixup(enabled));
+            EXPECT_EQ(enabled ? 6u : 2u, query_hard_error_mode());
+            EXPECT_TRUE(emu.process.alignment_fault_fixup);
+        }
     }
 
     TEST_F(AlignmentFaultFixupTest, EnabledProcessFixupCannotBeOverriddenByDisablingThreadFixup)
