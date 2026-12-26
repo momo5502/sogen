@@ -689,7 +689,6 @@ namespace sogen
             device_create_params create{};
             std::vector<VkFence> abandoned_drain_fences{};
             bool maintenance5_enabled{};
-            bool depth_clip_control_enabled{};
             // Held shared by presents and pipeline compiles running without the caller's locks, so destroying the device waits
             // for them.
             std::shared_ptr<std::shared_mutex> presents = std::make_shared<std::shared_mutex>();
@@ -6185,14 +6184,6 @@ namespace sogen
                    reinterpret_cast<const VkPhysicalDeviceMaintenance5FeaturesKHR*>(base)->maintenance5 == VK_TRUE;
         });
         data.maintenance5_enabled = maintenance5_extension_enabled && maintenance5_feature_enabled;
-        data.depth_clip_control_enabled =
-            std::ranges::any_of(extensions,
-                                [](const char* name) { return std::string_view{name} == VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME; }) &&
-            std::ranges::any_of(chained, [](const std::vector<std::byte>& buffer) {
-                const auto* base = reinterpret_cast<const VkBaseInStructure*>(buffer.data());
-                return base->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DEPTH_CLIP_CONTROL_FEATURES_EXT &&
-                       reinterpret_cast<const VkPhysicalDeviceDepthClipControlFeaturesEXT*>(base)->depthClipControl == VK_TRUE;
-            });
         const bool synchronization2_enabled = std::ranges::any_of(chained, [](const std::vector<std::byte>& buffer) {
             const auto* base = reinterpret_cast<const VkBaseInStructure*>(buffer.data());
             if (base->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES)
@@ -6481,16 +6472,8 @@ namespace sogen
             data.cmd_set_depth_bounds_test_enable =
                 reinterpret_cast<PFN_vkCmdSetDepthBoundsTestEnable>(resolve("vkCmdSetDepthBoundsTestEnable"));
             data.cmd_set_depth_clip_enable = reinterpret_cast<PFN_vkCmdSetDepthClipEnableEXT>(resolve("vkCmdSetDepthClipEnableEXT"));
-            if (data.depth_clip_control_enabled && std::ranges::any_of(chained, [](const std::vector<std::byte>& buffer) {
-                    const auto* base = reinterpret_cast<const VkBaseInStructure*>(buffer.data());
-                    return base->sType == VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_3_FEATURES_EXT &&
-                           reinterpret_cast<const VkPhysicalDeviceExtendedDynamicState3FeaturesEXT*>(base)
-                                   ->extendedDynamicState3DepthClipNegativeOneToOne == VK_TRUE;
-                }))
-            {
-                data.cmd_set_depth_clip_negative_one_to_one =
-                    reinterpret_cast<PFN_vkCmdSetDepthClipNegativeOneToOneEXT>(resolve("vkCmdSetDepthClipNegativeOneToOneEXT"));
-            }
+            data.cmd_set_depth_clip_negative_one_to_one =
+                reinterpret_cast<PFN_vkCmdSetDepthClipNegativeOneToOneEXT>(resolve("vkCmdSetDepthClipNegativeOneToOneEXT"));
             data.cmd_set_alpha_to_coverage_enable =
                 reinterpret_cast<PFN_vkCmdSetAlphaToCoverageEnableEXT>(resolve("vkCmdSetAlphaToCoverageEnableEXT"));
             data.cmd_set_rasterization_samples =
@@ -11720,16 +11703,6 @@ namespace sogen
         const bool fragment_shader_part = (desc.library_parts & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_SHADER_BIT_EXT) != 0;
         const bool fragment_output_part = (desc.library_parts & VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT) != 0;
         const bool library_related = (desc.flags & VK_PIPELINE_CREATE_2_LIBRARY_BIT_KHR) != 0 || !desc.libraries.empty();
-        if (desc.depth_clip_negative_one_to_one && (!pre_rasterization_part || !dev->second.depth_clip_control_enabled))
-        {
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
-        if (!dev->second.cmd_set_depth_clip_negative_one_to_one &&
-            std::ranges::find(desc.dynamic_states, static_cast<uint32_t>(VK_DYNAMIC_STATE_DEPTH_CLIP_NEGATIVE_ONE_TO_ONE_EXT)) !=
-                desc.dynamic_states.end())
-        {
-            return VK_ERROR_FEATURE_NOT_PRESENT;
-        }
 
         // Only the shader parts need a layout; a library of the interface parts and a link of libraries may have none.
         VkPipelineLayout layout_handle = VK_NULL_HANDLE;
@@ -13318,7 +13291,7 @@ namespace sogen
         case gpu_bridge::dynamic_state_u32::depth_clip_negative_one_to_one:
             if (!dev->second.cmd_set_depth_clip_negative_one_to_one)
             {
-                return VK_ERROR_FEATURE_NOT_PRESENT;
+                return VK_ERROR_INITIALIZATION_FAILED;
             }
             dev->second.cmd_set_depth_clip_negative_one_to_one(handle, value);
             break;
