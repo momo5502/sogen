@@ -364,8 +364,8 @@ namespace sogen
             }
         }
 
-        // On Windows a destroyed object's desktop heap memory stays mapped, and user32 relies on it: a combo box reads
-        // its list box's handle through spwndList when it is destroyed, after the list box. The memory is zeroed because
+        // Safety net for our destroy order: NtUserSetParent makes a combo box the owner of its list box, so the list box is
+        // destroyed before the combo box's WM_NCDESTROY handler reads it through spwndList. The memory is zeroed because
         // handle values are reused without a new uniqueness, so a stale handle could name a newer object.
         void retire_object_memory(const uint64_t address)
         {
