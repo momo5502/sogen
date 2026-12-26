@@ -54,8 +54,9 @@ namespace sogen::test
 #ifdef _WIN32
                 if (emu.emu().guest_sees_host_shared_data())
                 {
-                    native_set_process =
-                        reinterpret_cast<native_process_setter>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess"));
+                    auto* const address =
+                        reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess"));
+                    native_set_process = reinterpret_cast<native_process_setter>(address);
                     ASSERT_NE(nullptr, native_set_process);
                     host_alignment_fixup = (GetErrorMode() & SEM_NOALIGNMENTFAULTEXCEPT) != 0;
                     uint8_t disabled{};
