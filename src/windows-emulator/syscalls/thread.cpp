@@ -1641,7 +1641,10 @@ namespace sogen
             auto* active = c.vcpu.active_thread;
             if (&thread == active && !c.vcpu.active_thread_saved)
             {
-                access();
+                if (access())
+                {
+                    c.emu.discard_pending_exception();
+                }
                 return true;
             }
 
@@ -1711,6 +1714,7 @@ namespace sogen
             }
             else
             {
+                c.emu.discard_pending_exception();
                 thread.save(c.emu);
             }
 

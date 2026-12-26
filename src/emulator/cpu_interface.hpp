@@ -26,6 +26,12 @@ namespace sogen
         virtual std::vector<std::byte> save_registers() const = 0;
         virtual void restore_registers(const std::vector<std::byte>& register_data) = 0;
 
+        // Drops an exception that the CPU has queued but not delivered yet, for a context write that replaces the
+        // registers it would have faulted with. Interrupts stay.
+        virtual void discard_pending_exception()
+        {
+        }
+
         // TODO: Remove this
         virtual bool has_violation() const = 0;
 
