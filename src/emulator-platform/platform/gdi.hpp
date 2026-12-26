@@ -1144,8 +1144,11 @@ namespace sogen
         UINT32 ScanLineOrdering;
         UINT32 DisplayOrientation;
         UINT32 DisplayFixedOutput;
-        UINT32 Flags;
+        // WDDM 1.2 and later store the display mode flags in two DWORDs.
+        UINT32 Flags[2];
     };
+
+    static_assert(sizeof(EMU_D3DKMT_DISPLAYMODE) == 44);
 
     struct EMU_D3DKMT_GETDISPLAYMODELIST
     {

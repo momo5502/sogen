@@ -159,6 +159,7 @@ namespace sogen::gdi
     };
 
     const window* resolve_surface_root(const process_context& proc, const window& target, POINT& origin);
+    std::vector<RECT> union_regions(std::span<const RECT> first, std::span<const RECT> second);
     void resize_window_surface(windows_emulator& emu, const window& root, gdi_bitmap_surface& surface);
     clip_region window_clip(windows_emulator& emu, const window& target, POINT origin, window_clip_mode mode);
 }

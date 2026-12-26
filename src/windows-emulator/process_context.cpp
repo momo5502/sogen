@@ -1307,6 +1307,7 @@ namespace sogen
         buffer.write(this->default_desktop_window_handle);
         buffer.write(this->display_width);
         buffer.write(this->display_height);
+        buffer.write(this->display_refresh_rate);
         buffer.write(this->registry_display_width);
         buffer.write(this->registry_display_height);
         buffer.write(this->events);
@@ -1456,6 +1457,7 @@ namespace sogen
         buffer.read(this->default_desktop_window_handle);
         buffer.read(this->display_width);
         buffer.read(this->display_height);
+        buffer.read(this->display_refresh_rate);
         buffer.read(this->registry_display_width);
         buffer.read(this->registry_display_height);
         buffer.read(this->events);

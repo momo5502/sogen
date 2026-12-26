@@ -209,8 +209,13 @@ namespace sogen
             int32_t source_top{};
             int32_t source_right{};
             int32_t source_bottom{};
+            int32_t destination_left{};
+            int32_t destination_top{};
+            int32_t destination_right{};
+            int32_t destination_bottom{};
             uint64_t composition_binding_id{};
             uint64_t flip_fence_value{};
+            std::vector<RECT> source_rects{};
 
             void serialize(utils::buffer_serializer& buffer) const
             {
@@ -223,8 +228,13 @@ namespace sogen
                 buffer.write(this->source_top);
                 buffer.write(this->source_right);
                 buffer.write(this->source_bottom);
+                buffer.write(this->destination_left);
+                buffer.write(this->destination_top);
+                buffer.write(this->destination_right);
+                buffer.write(this->destination_bottom);
                 buffer.write(this->composition_binding_id);
                 buffer.write(this->flip_fence_value);
+                buffer.write_vector(this->source_rects);
             }
 
             void deserialize(utils::buffer_deserializer& buffer)
@@ -238,8 +248,13 @@ namespace sogen
                 buffer.read(this->source_top);
                 buffer.read(this->source_right);
                 buffer.read(this->source_bottom);
+                buffer.read(this->destination_left);
+                buffer.read(this->destination_top);
+                buffer.read(this->destination_right);
+                buffer.read(this->destination_bottom);
                 buffer.read(this->composition_binding_id);
                 buffer.read(this->flip_fence_value);
+                buffer.read_vector(this->source_rects);
             }
         };
 
@@ -287,8 +302,7 @@ namespace sogen
         static bool valid_submission_events(process_context& proc, const submission_events& events);
 
         NTSTATUS submit(process_context& proc, std::span<const uint32_t> context_handles, const std::optional<submission_events>& events);
-        NTSTATUS present(windows_emulator& win_emu, uint32_t context_handle, const present_request& request,
-                         handle composition_surface = {});
+        NTSTATUS present(windows_emulator& win_emu, uint32_t context_handle, present_request request, handle composition_surface = {});
 
         NTSTATUS signal_from_gpu(windows_emulator& win_emu, std::span<const uint32_t> context_handles, std::vector<fence_point> points,
                                  handle notification, bool at_submission, bool allow_rewind);
@@ -512,6 +526,7 @@ namespace sogen
         std::map<uint32_t, context> contexts{};
         std::map<uint64_t, gpu_signal> gpu_signals{};
         std::vector<fence_wait> fence_waits{};
+        std::vector<uint32_t> present_staging_pixels{};
 
         uint64_t next_signal_id{1};
 
@@ -530,8 +545,8 @@ namespace sogen
 
         static void complete_present(windows_emulator& win_emu, object_reference semaphore, fence_point fence);
         void retire_present(windows_emulator& win_emu, pending_present& present);
-        static NTSTATUS execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
-                                        const std::optional<RECT>& source);
+        NTSTATUS execute_present(windows_emulator& win_emu, pending_present& present, const dxgk_allocation* allocation,
+                                 const std::optional<RECT>& source);
 
         bool advance_context(windows_emulator& win_emu, context& context);
         void discard_context(windows_emulator& win_emu, context& context);

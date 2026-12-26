@@ -1169,11 +1169,11 @@ namespace sogen
             }
 
             // GetRegionData exposes the y-x banded form Windows keeps regions in.
-            std::vector<RECT> combine_regions(const std::vector<RECT>& first, const std::vector<RECT>& second, const int32_t mode)
+            std::vector<RECT> combine_regions(const std::span<const RECT> first, const std::span<const RECT> second, const int32_t mode)
             {
                 std::vector<LONG> band_edges{};
                 std::vector<gdi_region_source_rect> pending{};
-                const auto add_source = [&](const std::vector<RECT>& rects, const bool from_second) {
+                const auto add_source = [&](const std::span<const RECT> rects, const bool from_second) {
                     for (const auto& rect : rects)
                     {
                         band_edges.insert(band_edges.end(), {rect.top, rect.bottom});
@@ -3208,6 +3208,8 @@ namespace sogen
                 case 0x58: // LOGPIXELSX
                 case 0x5A: // LOGPIXELSY
                     return k_default_dpi;
+                case 0x74: // VREFRESH
+                    return proc.display_refresh_rate;
                 default:
                     return 0;
                 }
@@ -8753,18 +8755,49 @@ namespace sogen
 
             const auto flip = read_flip_present_info(present_desc, present->Flags);
 
-            const dxgk_state::present_request request{.window_handle = present->hWindow,
-                                                      .source_handle = present->hSource,
-                                                      .destination_handle = present->hDestination,
-                                                      .vsync = flip.vsync,
-                                                      .flags = present->Flags,
-                                                      .source_left = present->SrcRect.left,
-                                                      .source_top = present->SrcRect.top,
-                                                      .source_right = present->SrcRect.right,
-                                                      .source_bottom = present->SrcRect.bottom,
-                                                      .composition_binding_id = flip.binding_id,
-                                                      .flip_fence_value = flip.fence_value};
-            const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, request, flip.composition_surface);
+            dxgk_state::present_request request{.window_handle = present->hWindow,
+                                                .source_handle = present->hSource,
+                                                .destination_handle = present->hDestination,
+                                                .vsync = flip.vsync,
+                                                .flags = present->Flags,
+                                                .source_left = present->SrcRect.left,
+                                                .source_top = present->SrcRect.top,
+                                                .source_right = present->SrcRect.right,
+                                                .source_bottom = present->SrcRect.bottom,
+                                                .destination_left = present->DstRect.left,
+                                                .destination_top = present->DstRect.top,
+                                                .destination_right = present->DstRect.right,
+                                                .destination_bottom = present->DstRect.bottom,
+                                                .composition_binding_id = flip.binding_id,
+                                                .flip_fence_value = flip.fence_value};
+
+            if (present->SubRectCnt != 0)
+            {
+                if (!present->pSrcSubRects)
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const auto bytes = static_cast<uint64_t>(present->SubRectCnt) * sizeof(RECT);
+                if (bytes > std::numeric_limits<uint32_t>::max())
+                {
+                    return STATUS_INTEGER_OVERFLOW;
+                }
+
+                if (!is_readable_range(c.win_emu, present->pSrcSubRects, bytes))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                request.source_rects.resize(present->SubRectCnt);
+
+                if (!c.emu.try_read_memory(present->pSrcSubRects, request.source_rects.data(), static_cast<size_t>(bytes)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+            }
+
+            const auto status = c.proc.dxgk.present(c.win_emu, present->hContext, std::move(request), flip.composition_surface);
             if (status != STATUS_SUCCESS)
             {
                 return status;
@@ -9314,16 +9347,16 @@ namespace sogen
                 }
 
                 const emulator_object<EMU_D3DKMT_DISPLAYMODE> mode{c.emu, params.pModeList};
-                mode.access([&](EMU_D3DKMT_DISPLAYMODE& current_mode) {
-                    current_mode.Width = c.proc.display_width;
-                    current_mode.Height = c.proc.display_height;
-                    current_mode.Format = 22;
-                    current_mode.IntegerRefreshRate = 60;
-                    current_mode.RefreshRate = {.Numerator = 60, .Denominator = 1};
-                    current_mode.ScanLineOrdering = 1;
-                    current_mode.DisplayOrientation = 1;
-                    current_mode.DisplayFixedOutput = 0;
-                    current_mode.Flags = 0;
+                mode.write({
+                    .Width = c.proc.display_width,
+                    .Height = c.proc.display_height,
+                    .Format = 22,
+                    .IntegerRefreshRate = c.proc.display_refresh_rate,
+                    .RefreshRate = {.Numerator = c.proc.display_refresh_rate, .Denominator = 1},
+                    .ScanLineOrdering = 1,
+                    .DisplayOrientation = 1,
+                    .DisplayFixedOutput = 0,
+                    .Flags = {},
                 });
             });
 
@@ -10270,6 +10303,11 @@ namespace sogen
         {
             return TRUE;
         }
+    }
+
+    std::vector<RECT> gdi::union_regions(const std::span<const RECT> first, const std::span<const RECT> second)
+    {
+        return syscalls::combine_regions(first, second, RGN_OR);
     }
 
     void gdi::resize_window_surface(windows_emulator& emu, const window& root, gdi_bitmap_surface& surface)

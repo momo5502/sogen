@@ -148,6 +148,23 @@ namespace sogen
         }
     };
 
+    struct gdi_window_surface : gdi_bitmap_surface
+    {
+        std::vector<RECT> presented_rects{};
+
+        void serialize(utils::buffer_serializer& buffer) const // NOLINT(bugprone-derived-method-shadowing-base-method)
+        {
+            gdi_bitmap_surface::serialize(buffer);
+            buffer.write_vector(this->presented_rects);
+        }
+
+        void deserialize(utils::buffer_deserializer& buffer) // NOLINT(bugprone-derived-method-shadowing-base-method)
+        {
+            gdi_bitmap_surface::deserialize(buffer);
+            buffer.read_vector(this->presented_rects);
+        }
+    };
+
     // Every path that presents a window surface goes through this, so none of them can drop the layered-window
     // alpha and have the compositor show a layered window opaque.
     inline ui_surface_desc make_window_surface_desc(const gdi_bitmap_surface& surface, const window* win)
@@ -496,7 +513,7 @@ namespace sogen
         std::map<uint32_t, std::vector<RECT>> gdi_regions{};
         std::map<uint32_t, std::vector<EMU_PALETTEENTRY>> gdi_palettes{};
         // Persistent per-top-level-window paint surface; child controls composite into it at their offset.
-        std::map<uint32_t, gdi_bitmap_surface> gdi_window_surfaces{};
+        std::map<uint32_t, gdi_window_surface> gdi_window_surfaces{};
         dxgk_state dxgk{};
         std::optional<handle> etw_notification_event{};
         hwnd mouse_capture_window{};
@@ -663,6 +680,7 @@ namespace sogen
 
         uint32_t display_width{default_display_mode.width};
         uint32_t display_height{default_display_mode.height};
+        uint32_t display_refresh_rate{60};
         uint32_t registry_display_width{default_display_mode.width};
         uint32_t registry_display_height{default_display_mode.height};
 
