@@ -7063,6 +7063,109 @@ namespace sogen
             return TRUE;
         }
 
+        BOOL draw_icon_bitmap(const syscall_context& c, const hdc dc, const int x, const int y, const hbitmap color_handle,
+                              const hbitmap mask_handle, const uint32_t cx, const uint32_t cy, const uint64_t flicker_brush,
+                              const bool draw_mask, const bool draw_image)
+        {
+            if (!flicker_brush && !draw_mask && !draw_image)
+            {
+                return TRUE;
+            }
+
+            const auto bitmap = [&](const hbitmap handle_value) -> gdi_bitmap_surface* {
+                const auto it = c.proc.gdi_bitmap_surfaces.find(static_cast<uint32_t>(handle_value));
+                if (it == c.proc.gdi_bitmap_surfaces.end() || !sync_surface_from_guest_dib(c, it->second))
+                {
+                    return nullptr;
+                }
+                return &it->second;
+            };
+
+            const auto* mask = bitmap(mask_handle);
+            const auto* color = bitmap(color_handle);
+            if (!mask || (color_handle && !color))
+            {
+                return FALSE;
+            }
+
+            const auto width = color ? color->width : mask->width;
+            const auto height = color ? color->height : mask->height / 2;
+            if (!width || !height || mask->width < width || mask->height < height)
+            {
+                return FALSE;
+            }
+
+            const auto target_width = cx ? cx : width;
+            const auto target_height = cy ? cy : height;
+            const bool use_alpha = color && color->guest_bpp == 32 && draw_mask && draw_image &&
+                                   std::ranges::any_of(color->pixels, [](const uint32_t pixel) { return (pixel >> 24) != 0; });
+
+            int32_t ox{};
+            int32_t oy{};
+            uint32_t present{};
+            gdi::clip_region visible{};
+            auto* surface = resolve_dc_draw_target(c, dc, ox, oy, present, visible);
+            if (!surface)
+            {
+                return FALSE;
+            }
+
+            const auto position = device_position(c, dc, x, y);
+            const auto left = position.x + ox;
+            const auto top = position.y + oy;
+            const auto area = clamped_to_surface(*surface, left, top, left + target_width, top + target_height);
+            if (!transfer_dib(c, *surface, area, dib_transfer::load))
+            {
+                return FALSE;
+            }
+
+            const auto background = flicker_brush ? get_brush_color_in_dc(c, dc, static_cast<uint32_t>(flicker_brush)) : std::nullopt;
+
+            visible.for_each_span(area, [&](const LONG begin, const LONG end, const LONG out_y) {
+                const auto sy = static_cast<size_t>((out_y - top) * height / target_height);
+                auto* row = surface_row(*surface, out_y);
+                for (auto out_x = begin; out_x < end; ++out_x)
+                {
+                    const auto sx = static_cast<size_t>((out_x - left) * width / target_width);
+                    const auto mask_index = sy * mask->width + sx;
+                    const auto image =
+                        color ? color->pixels[sy * width + sx] : mask->pixels[mask_index + static_cast<size_t>(height) * mask->width];
+
+                    const auto destination = background.value_or(row[out_x]);
+
+                    if (use_alpha)
+                    {
+                        const auto alpha = image >> 24;
+                        // GDI truncates when premultiplying the icon, then rounds the destination contribution.
+                        const auto channel = [&](const unsigned shift) {
+                            const auto source = (image >> shift) & 0xFFu;
+                            const auto dest = (destination >> shift) & 0xFFu;
+                            return (source * alpha / 255 + blend_channel(0, dest, alpha)) << shift;
+                        };
+                        row[out_x] = (blend_channel(255, destination >> 24, alpha) << 24) | channel(16) | channel(8) | channel(0);
+                    }
+                    else if (!flicker_brush && draw_mask != draw_image)
+                    {
+                        row[out_x] = draw_mask ? mask->pixels[mask_index] : image;
+                    }
+                    else
+                    {
+                        const auto and_mask = mask->pixels[mask_index];
+                        row[out_x] = 0xFF000000u | ((destination & and_mask) ^ image);
+                    }
+                }
+            });
+
+            if (!transfer_dib(c, *surface, area, dib_transfer::store))
+            {
+                return FALSE;
+            }
+
+            accumulate_drawing_bounds(c, dc, position.x, position.y, position.x + target_width, position.y + target_height);
+            present_win_surface(c, present, surface);
+            return TRUE;
+        }
+
         BOOL handle_NtGdiGradientFill(const syscall_context& c, const hdc dc, const emulator_pointer vertices, const ULONG vertex_count,
                                       const emulator_pointer mesh, const ULONG mesh_count, const ULONG mode)
         {
