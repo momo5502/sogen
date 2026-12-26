@@ -302,7 +302,11 @@ jobs:
       platform: "Linux x86_64 GCC Sanitizer"
       runner: "ubuntu-26.04"
       gcc-version: "16"
-      cmake-options: "-DSOGEN_ENABLE_SANITIZER=On -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF"
+      # Keep ASan and source-level diagnostics without the cost of the Release optimization level.
+      cmake-options: >-
+        -DSOGEN_ENABLE_SANITIZER=On -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF
+        '-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -DNDEBUG'
+        '-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -DNDEBUG'
 
   build-linux-clang:
     name: Build (Linux x86_64 Clang, Release)
@@ -958,7 +962,14 @@ jobs:
       - name: Build Page
         run: cd ./page && npm run build
 
-      - name: Upload Page Artifacts
+      - name: Upload Pages Deployment Artifact
+        if: ${{ inputs.enable_deploy }}
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: page/dist
+
+      - name: Upload Page Preview Artifact
+        if: ${{ !inputs.enable_deploy }}
         uses: pyTooling/upload-artifact@v7
         with:
           name: Page Artifacts

@@ -190,6 +190,9 @@ jobs:
 
       - name: Upload Artifacts
         uses: pyTooling/upload-artifact@v7
+        env:
+          # Keep the analyzer and CTest binaries with their symbols; the other tools are not run in this lane.
+          TAR_OPTIONS: ${{ inputs.platform == 'Linux x86_64 GCC Sanitizer' && '--exclude=*.a --exclude=device-provider-example --exclude=fuzzer --exclude=sandbox' || '' }}
         with:
           name: ${{ inputs.isolate && 'Temp Isolate ' || '' }}${{ inputs.platform }} ${{ inputs.configuration }} Artifacts
           working-directory: build/${{ inputs.preset }}/artifacts/

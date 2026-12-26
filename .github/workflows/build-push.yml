@@ -88,22 +88,8 @@ jobs:
       pages: write
       id-token: write
     steps:
-      - name: Download Page Artifacts
-        uses: pyTooling/download-artifact@v8
-        with:
-          name: Page Artifacts
-          path: ./page/dist/
-          github-token: ${{ github.token }}
-          repository: ${{ github.repository }}
-          run-id: ${{ needs.ci.outputs.run_id }}
-
       - name: Setup Pages
         uses: actions/configure-pages@v6
-
-      - name: Upload artifact
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: ./page/dist
 
       # GitHub Pages deployments intermittently fail with "Deployment failed, try
       # again later" from the Pages backend. Each attempt creates a fresh
