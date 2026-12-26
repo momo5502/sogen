@@ -734,7 +734,7 @@ namespace sogen
 
         // KiOpDecode only treats 0x40-0x4F as REX outside the 32-bit user code segment.
         const auto is_32bit = cpu.reg<uint16_t>(x86_register::cs) == 0x23;
-        if ((win_emu.process.alignment_fault_fixup || vcpu.thread().alignment_fault_fixup) &&
+        if (!is_32bit && (win_emu.process.alignment_fault_fixup || vcpu.thread().alignment_fault_fixup) &&
             fix_aligned_vector_move(win_emu, cpu, rip, {instruction.data(), length}, is_32bit))
         {
             return;

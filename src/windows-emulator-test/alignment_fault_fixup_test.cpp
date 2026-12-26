@@ -1,6 +1,7 @@
 #include "std_include.hpp"
 
 #include <scoped_hook.hpp>
+#include <exception_dispatch.hpp>
 
 #include <algorithm>
 
@@ -340,6 +341,37 @@ namespace sogen::test
         std::vector<uint8_t> actual_code(bytes.size());
         emu.memory.read_memory(code, actual_code.data(), actual_code.size());
         EXPECT_EQ(expected_code, actual_code);
+    }
+
+    TEST_P(LegacyAlignmentFaultFixupTest, EnabledFixupIn32BitCodeLeavesTheInstructionUnpatchedAndDispatchesAnAccessViolation)
+    {
+        const auto& instruction = GetParam().instruction;
+        emu.memory.write_memory(code, instruction.data(), instruction.size());
+        ASSERT_EQ(STATUS_SUCCESS, set_fixup(true));
+        ASSERT_EQ(STATUS_SUCCESS, set_process_fixup(true));
+        auto& vcpu = emu.vcpu(0);
+        auto& cpu = vcpu.x64_cpu();
+        const auto& thread = vcpu.thread();
+        cpu.reg(x86_register::rsp, thread.stack_base + thread.stack_size - 0x28);
+        cpu.reg(x86_register::rip, code);
+        cpu.reg(x86_register::cs, uint16_t{0x23});
+
+        dispatch_general_protection_fault(emu, vcpu);
+
+        ASSERT_EQ(emu.process.ki_user_exception_dispatcher, cpu.reg(x86_register::rax));
+        const auto sp = cpu.reg(x86_register::rbx);
+        const auto context = emu.memory.read_memory<CONTEXT64>(sp);
+        const auto record = emu.memory.read_memory<EMU_EXCEPTION_RECORD<EmulatorTraits<Emu64>>>(sp + exception_record_offset);
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, record.ExceptionCode);
+        EXPECT_EQ(code, record.ExceptionAddress);
+        ASSERT_EQ(2u, record.NumberParameters);
+        EXPECT_EQ(0u, record.ExceptionInformation[0]);
+        EXPECT_EQ(~uint64_t{0}, record.ExceptionInformation[1]);
+        EXPECT_EQ(code, context.Rip);
+        EXPECT_EQ(0x23u, context.SegCs);
+        std::vector<uint8_t> actual_code(instruction.size());
+        emu.memory.read_memory(code, actual_code.data(), actual_code.size());
+        EXPECT_EQ(instruction, actual_code);
     }
 
     INSTANTIATE_TEST_SUITE_P(LegacyMoves, LegacyAlignmentFaultFixupTest,
