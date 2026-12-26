@@ -744,7 +744,8 @@ namespace sogen
           argument(argument),
           id(id),
           create_flags(create_flags),
-          last_registers(context.default_register_set)
+          last_registers(context.default_register_set),
+          alignment_fault_fixup(context.alignment_fault_fixup)
     {
         if (context.is_wow64_process && context.native_architecture != windows_guest_architecture::x86_64)
         {

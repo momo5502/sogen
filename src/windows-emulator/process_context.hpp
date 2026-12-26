@@ -468,6 +468,7 @@ namespace sogen
         }
 
         uint32_t hard_error_mode{0};
+        bool alignment_fault_fixup{};
 
         callbacks* callbacks_{};
         process_manager* process_manager_{};

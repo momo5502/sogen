@@ -993,9 +993,7 @@ namespace sogen
             }
 
             case ProcessEnableAlignmentFaultFixup:
-                return handle_query<BOOLEAN>(c.emu, process_information, process_information_length, return_length, [](BOOLEAN& b) {
-                    b = FALSE; //
-                });
+                return STATUS_INVALID_INFO_CLASS;
 
             case ProcessPriorityClass:
                 return handle_query<PROCESS_PRIORITY_CLASS>(c.emu, process_information, process_information_length, return_length,
@@ -1326,6 +1324,21 @@ namespace sogen
                 || info_class == ProcessMitigationPolicy                     //
                 || info_class == ProcessTelemetryCoverage)
             {
+                return STATUS_SUCCESS;
+            }
+
+            if (info_class == ProcessEnableAlignmentFaultFixup)
+            {
+                BOOLEAN enabled{};
+                if (process_information_length != sizeof(enabled))
+                {
+                    return STATUS_INFO_LENGTH_MISMATCH;
+                }
+                if (!c.emu.try_read_memory(process_information, &enabled, sizeof(enabled)))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+                c.proc.alignment_fault_fixup = enabled != FALSE;
                 return STATUS_SUCCESS;
             }
 

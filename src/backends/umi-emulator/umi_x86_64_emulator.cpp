@@ -843,6 +843,14 @@ namespace sogen::umi
             switch (static_cast<fault_kind>(exit.code))
             {
             case fault_kind::access:
+#ifdef _WIN32
+                // Windows delivers #GP as an access violation reading the all-ones address.
+                if (exit.detail == 0 && exit.address == std::numeric_limits<uint64_t>::max())
+                {
+                    this->run_interrupt_hooks(13);
+                    return true;
+                }
+#endif
                 return this->handle_access_violation(exit);
             case fault_kind::divide:
                 this->run_interrupt_hooks(0);
