@@ -2,7 +2,7 @@ name: KVM Events Validation
 
 on:
   push:
-    branches: [kvm-vcpu-events-snapshot]
+    branches: [ci-kvm-events-validation]
 
 permissions:
   actions: read
@@ -13,13 +13,22 @@ concurrency:
 
 jobs:
   build-analyzer:
-    name: Build analyzer with the fix
+    name: Build analyzer (${{ matrix.variant }})
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: fix
+            ref: kvm-vcpu-events-snapshot
+          - variant: baseline
+            ref: 21a423c4e0336f269dcf162be8005f6e3cc8a3ea
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
         with:
+          ref: ${{ matrix.ref }}
           submodules: recursive
 
       - name: Install Clang
@@ -71,7 +80,7 @@ jobs:
       - name: Upload the analyzer
         uses: actions/upload-artifact@v7
         with:
-          name: KVM events analyzer
+          name: KVM events analyzer ${{ matrix.variant }}
           path: analyzer.tar
           retention-days: 3
 
@@ -113,32 +122,27 @@ jobs:
         uses: actions/download-artifact@v8
         with:
           github-token: ${{ github.token }}
-          run-id: 51838280212
-          artifact-ids: 17868934661,17870845069,17869143886
+          run-id: 51917309716
+          artifact-ids: 17901436176,17900277801
           path: archives
 
-      - name: Download the analyzer with the fix
-        if: ${{ matrix.variant == 'fix' }}
+      - name: Download the analyzer
         uses: actions/download-artifact@v8
         with:
-          name: KVM events analyzer
-          path: fix
+          name: KVM events analyzer ${{ matrix.variant }}
+          path: built
 
       - name: Prepare the analyzer and Windows root
         shell: bash
         run: |
           mkdir -p analyzer root guest sandbox/{merged,upper,work}
-          if [[ "${{ matrix.variant }}" == "fix" ]]; then
-            tar -xf fix/analyzer.tar -C analyzer
-          else
-            tar -xf 'archives/Linux x86_64 Clang Release Artifacts/__pyTooling_upload_artifact__.tar' -C analyzer
-          fi
+          tar -xf built/analyzer.tar -C analyzer
           tar -xf 'archives/Windows x86 Release Artifacts/__pyTooling_upload_artifact__.tar' -C guest
           tar -xf 'archives/Windows 2025 Emulation Root/__pyTooling_upload_artifact__.tar' -C root
           chmod +x analyzer/analyzer
           cp guest/test-sample.exe root/filesys/c/
           sha256sum analyzer/analyzer guest/test-sample.exe > report/inputs.sha256
-          rm -rf archives guest fix
+          rm -rf archives guest built
 
       - name: Run 40 independent guest processes
         shell: bash
