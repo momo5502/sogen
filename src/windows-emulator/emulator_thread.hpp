@@ -608,6 +608,13 @@ namespace sogen
         overflow,
     };
 
+    enum class message_wait_mode : uint8_t
+    {
+        current,
+        changed,
+        changed_or_current,
+    };
+
     enum class message_retrieval_mode
     {
         peek,
@@ -723,6 +730,7 @@ namespace sogen
         bool await_time_absolute{};
         std::optional<pending_msg> await_msg{};
         std::optional<DWORD> await_msg_mask{};
+        message_wait_mode await_msg_mode{};
         std::optional<NTSTATUS> await_msg_ready_status{};
         std::optional<pending_io_completion_wait> await_io_completion{};
         std::optional<pending_debug_event_wait> await_debug_event{};
@@ -923,8 +931,11 @@ namespace sogen
         bool synthesize_due_user_timer(windows_emulator& win_emu, hwnd hwnd_filter = 0, UINT filter_min = 0, UINT filter_max = 0);
 
         uint32_t get_message_queue_status(windows_emulator& win_emu);
-        std::optional<msg> peek_pending_message(windows_emulator& win_emu, hwnd hwnd_filter = 0, UINT filter_min = 0, UINT filter_max = 0,
-                                                message_retrieval_mode mode = message_retrieval_mode::peek);
+        bool has_pending_message(windows_emulator& win_emu, hwnd hwnd_filter = 0, UINT filter_min = 0, UINT filter_max = 0);
+        std::optional<msg> peek_pending_message(windows_emulator& win_emu, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
+                                                message_retrieval_mode mode);
+        std::optional<msg> peek_pending_message(windows_emulator& win_emu, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
+                                                UINT queue_mask, message_retrieval_mode mode);
         queued_message* pending_hit_test();
         std::optional<POINT> take_caption_release(const process_context& process, hwnd window);
         void post_message(windows_emulator& win_emu, msg msg, bool try_coalesce = false);
@@ -1034,6 +1045,7 @@ namespace sogen
             buffer.write(this->await_time_absolute);
             buffer.write_optional(this->await_msg);
             buffer.write_optional(this->await_msg_mask);
+            buffer.write(this->await_msg_mode);
             buffer.write_optional(this->await_msg_ready_status);
             buffer.write_optional(this->await_io_completion);
             buffer.write_optional(this->await_debug_event);
@@ -1140,6 +1152,7 @@ namespace sogen
             buffer.read(this->await_time_absolute);
             buffer.read_optional(this->await_msg, [this] { return pending_msg{*this->memory_ptr}; });
             buffer.read_optional(this->await_msg_mask);
+            buffer.read(this->await_msg_mode);
             buffer.read_optional(this->await_msg_ready_status);
             buffer.read_optional(this->await_io_completion, [] { return pending_io_completion_wait{}; });
             buffer.read_optional(this->await_debug_event, [] { return pending_debug_event_wait{}; });
@@ -1227,10 +1240,10 @@ namespace sogen
 
         bool can_coalesce_message(const msg& msg) const;
         std::optional<msg> select_pending_message(windows_emulator& win_emu, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
-                                                  bool remove);
+                                                  UINT queue_mask, bool remove);
         void untrack_queued_message(const msg& message);
         std::optional<msg> peek_queued_message(const process_context& process, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
-                                               bool remove);
+                                               UINT queue_mask, bool remove);
 
         void setup_registers(cpu_interface& emu, const process_context& context) const;
         void setup_wow64_registers(x86_64_cpu& emu, const process_context& context) const;

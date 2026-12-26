@@ -16,6 +16,9 @@ namespace sogen::syscalls
                                                        uint32_t size);
     uint32_t handle_NtUserGetRawInputData(const syscall_context& c, emulator_pointer raw_input, uint32_t command, emulator_pointer data,
                                           emulator_object<uint32_t> size, uint32_t header_size);
+    DWORD handle_NtUserMsgWaitForMultipleObjectsEx(const syscall_context& c, ULONG count, emulator_object<handle> handles, DWORD timeout,
+                                                   DWORD wake_mask, DWORD flags);
+    uint32_t handle_NtUserGetQueueStatus(const syscall_context& c, UINT flags);
     BOOL handle_NtUserGetMessage(const syscall_context& c, emulator_object<msg> message, hwnd window, UINT filter_min, UINT filter_max);
     BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd window, UINT filter_min, UINT filter_max,
                                   UINT remove);
@@ -29,6 +32,7 @@ namespace sogen::test
     {
         constexpr DWORD untouched_error = 0xDEAD;
         constexpr DWORD untouched_value = 0xAAAAAAAA;
+        constexpr DWORD mwmo_inputavailable = 0x0004;
         constexpr UINT k_wm_app = 0x8000;
         constexpr uint32_t k_overlapped_window = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
 
@@ -45,6 +49,20 @@ namespace sogen::test
             syscall_context context()
             {
                 return {.win_emu = this->emu, .emu = this->emu.vcpu(0).cpu, .vcpu = this->emu.vcpu(0), .proc = this->emu.process};
+            }
+
+            std::optional<NTSTATUS> poll_messages(const DWORD mask, const DWORD flags = 0, const ULONG count = 0)
+            {
+                return this->emu.synchronize([&] {
+                    const auto c = this->context();
+                    auto& thread = c.thread();
+                    thread.pending_status.reset();
+                    syscalls::handle_NtUserMsgWaitForMultipleObjectsEx(c, count, {this->emu.memory, this->storage}, 0, mask, flags);
+                    auto& clock = this->emu.scheduling_clock();
+                    clock.continue_time_at(clock.steady_now() + std::chrono::steady_clock::duration{1}, clock.timestamp_counter());
+                    EXPECT_TRUE(thread.is_thread_ready(this->emu));
+                    return thread.pending_status;
+                });
             }
 
             DWORD last_error()
@@ -143,6 +161,64 @@ namespace sogen::test
             windows_emulator emu = create_sample_emulator();
             uint64_t storage{};
         };
+    }
+
+    TEST_F(UserQueryTest, PeekLeavesPostedInputAvailableButNoLongerNew)
+    {
+        auto& thread = this->context().thread();
+        thread.post_message(this->emu, {.window = 0, .message = k_wm_app, .wParam = 0, .lParam = 0});
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_POSTMESSAGE));
+
+        const emulator_object<msg> message{this->emu.memory, this->storage};
+        ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(this->context(), message, 0, 0, 0, PM_NOREMOVE));
+        EXPECT_EQ(STATUS_TIMEOUT, this->poll_messages(QS_POSTMESSAGE | QS_ALLPOSTMESSAGE));
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_POSTMESSAGE, mwmo_inputavailable));
+
+        thread.post_message(this->emu, {.window = 0, .message = k_wm_app + 1, .wParam = 0, .lParam = 0});
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_POSTMESSAGE));
+        ASSERT_TRUE(syscalls::handle_NtUserGetMessage(this->context(), message, 0, 0, 0));
+        EXPECT_EQ(STATUS_TIMEOUT, this->poll_messages(QS_POSTMESSAGE));
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_POSTMESSAGE, mwmo_inputavailable));
+    }
+
+    TEST_F(UserQueryTest, FilteredPeekOnlyAcknowledgesTheScannedQueueCategories)
+    {
+        this->context().thread().post_message(this->emu, {.window = 0, .message = k_wm_app, .wParam = 0, .lParam = 0});
+        const emulator_object<msg> message{this->emu.memory, this->storage};
+        ASSERT_FALSE(syscalls::handle_NtUserPeekMessage(this->context(), message, 0, 0, 0, QS_INPUT << 16));
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_POSTMESSAGE));
+
+        ASSERT_FALSE(syscalls::handle_NtUserPeekMessage(this->context(), message, 0, WM_TIMER, WM_TIMER, PM_NOREMOVE));
+        EXPECT_EQ(STATUS_TIMEOUT, this->poll_messages(QS_POSTMESSAGE));
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_ALLPOSTMESSAGE));
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_POSTMESSAGE, mwmo_inputavailable));
+
+        ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(this->context(), message, 0, k_wm_app, k_wm_app, PM_REMOVE));
+        EXPECT_EQ(STATUS_TIMEOUT, this->poll_messages(QS_ALLPOSTMESSAGE, mwmo_inputavailable));
+    }
+
+    TEST_F(UserQueryTest, MessageWaitHonorsTimerChangesWithoutCurrentInput)
+    {
+        this->context().thread().mark_queue_status_changed(QS_TIMER);
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_TIMER));
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(QS_TIMER, mwmo_inputavailable));
+        syscalls::handle_NtUserGetQueueStatus(this->context(), QS_TIMER);
+        EXPECT_EQ(STATUS_TIMEOUT, this->poll_messages(QS_TIMER, mwmo_inputavailable));
+    }
+
+    TEST_F(UserQueryTest, SignaledObjectDoesNotMakeObservedMessagesNew)
+    {
+        constexpr auto mask = QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
+        this->context().thread().post_message(this->emu, {.window = 0, .message = k_wm_app, .wParam = 0, .lParam = 0});
+        syscalls::handle_NtUserGetQueueStatus(this->context(), mask);
+        event ready{};
+        ready.type = SynchronizationEvent;
+        ready.set_signaled(true);
+        this->emu.memory.write_memory(this->storage, this->emu.process.events.store(std::move(ready)));
+
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(mask, 0, 1));
+        EXPECT_EQ(STATUS_TIMEOUT, this->poll_messages(mask));
+        EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(mask, mwmo_inputavailable));
     }
 
     TEST_F(UserQueryTest, GuiResourcesRejectUnknownFlagsAndNonProcessHandles)

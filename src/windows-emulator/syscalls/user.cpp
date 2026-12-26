@@ -6257,7 +6257,10 @@ namespace sogen
             {
                 auto message = thread.pending_sent_messages.front();
                 thread.pending_sent_messages.erase(thread.pending_sent_messages.begin());
-                thread.publish_client_thread_info();
+                if (thread.pending_sent_messages.empty())
+                {
+                    thread.clear_queue_status_changed(QS_SENDMESSAGE);
+                }
                 auto* win = c.proc.windows.get(message.window);
                 if (!win || win->thread_id != thread.id)
                 {
@@ -6878,7 +6881,10 @@ namespace sogen
         BOOL handle_NtUserPeekMessage(const syscall_context& c, const emulator_object<msg> message, const hwnd hwnd,
                                       const UINT msg_filter_min, const UINT msg_filter_max, const UINT remove_message)
         {
-            if (dispatch_pending_sent_window_message(c, callback_id::NtUserPeekMessage))
+            const auto queue_mask = remove_message >> 16;
+
+            const bool should_dispatch_sent_message = !queue_mask || (queue_mask & QS_SENDMESSAGE);
+            if (should_dispatch_sent_message && dispatch_pending_sent_window_message(c, callback_id::NtUserPeekMessage))
             {
                 return {};
             }
@@ -6897,7 +6903,7 @@ namespace sogen
 
             const bool should_remove = (remove_message & PM_REMOVE) != 0;
             const auto mode = should_remove ? message_retrieval_mode::remove : message_retrieval_mode::peek;
-            std::optional<msg> pending_msg = t.peek_pending_message(c.win_emu, hwnd, msg_filter_min, msg_filter_max, mode);
+            std::optional<msg> pending_msg = t.peek_pending_message(c.win_emu, hwnd, msg_filter_min, msg_filter_max, queue_mask, mode);
 
             if (pending_msg)
             {
@@ -6982,7 +6988,7 @@ namespace sogen
             }
 
             auto& t = c.thread();
-            if (!t.pending_sent_messages.empty() || t.peek_pending_message(c.win_emu))
+            if (!t.pending_sent_messages.empty() || t.has_pending_message(c.win_emu))
             {
                 return TRUE;
             }
