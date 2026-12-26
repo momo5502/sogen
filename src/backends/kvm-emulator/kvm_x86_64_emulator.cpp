@@ -995,6 +995,20 @@ namespace sogen::kvm
                 this->set_vcpu_events(snapshot.events);
             }
 
+            void discard_pending_exception() override
+            {
+                this->flush_register_cache();
+
+                auto events = this->get_vcpu_events();
+                events.exception.injected = 0;
+                events.exception.pending = 0;
+                events.exception.has_error_code = 0;
+                events.exception.error_code = 0;
+                events.exception_has_payload = 0;
+                events.exception_payload = 0;
+                this->set_vcpu_events(events);
+            }
+
             bool has_violation() const override
             {
                 return false;

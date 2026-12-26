@@ -1711,6 +1711,7 @@ namespace sogen
             }
             else
             {
+                c.emu.discard_pending_exception();
                 thread.save(c.emu);
             }
 
