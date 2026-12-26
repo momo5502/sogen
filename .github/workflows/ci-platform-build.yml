@@ -49,6 +49,10 @@ on:
         required: false
         type: boolean
         default: false
+      artifact-path:
+        required: false
+        type: string
+        default: "*"
 
 permissions:
   contents: read
@@ -196,7 +200,7 @@ jobs:
         with:
           name: ${{ inputs.isolate && 'Temp Isolate ' || '' }}${{ inputs.platform }} ${{ inputs.configuration }} Artifacts
           working-directory: build/${{ inputs.preset }}/artifacts/
-          path: "*"
+          path: ${{ inputs.artifact-path }}
           retention-days: 1
 
       - name: Upload Test Configuration
