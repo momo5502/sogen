@@ -451,6 +451,38 @@ namespace sogen::test
         EXPECT_EQ(contents, read_host_file(this->root / "c" / "new.bin"));
     }
 
+    TEST_F(FileSystemTest, SnapshotOfADirectoryHandleDoesNotDependOnTheHostsFileTimes)
+    {
+        file_system fs{this->root, filesystem_mode::read_write};
+        const windows_path path{'c', {}};
+
+        const auto serialize_directory = [&] {
+            utils::buffer_serializer serializer{};
+            serializer.write(guest_file{fs, path});
+            return serializer.move_buffer();
+        };
+
+        const auto snapshot = serialize_directory();
+
+        const auto host_path = this->root / "c";
+        std::filesystem::last_write_time(host_path, std::filesystem::last_write_time(host_path) - std::chrono::hours(1));
+        EXPECT_EQ(snapshot, serialize_directory());
+
+        utils::buffer_deserializer deserializer{snapshot};
+        deserializer.register_factory<file_system_wrapper>([&] { return file_system_wrapper{fs}; });
+
+        guest_file restored{};
+        deserializer.read(restored);
+
+        const auto expected = fs.stat(path);
+        const auto actual = restored.stat();
+        ASSERT_TRUE(expected.has_value());
+        ASSERT_TRUE(actual.has_value());
+        EXPECT_EQ(expected->st_ino, actual->st_ino);
+        EXPECT_EQ(expected->st_mode, actual->st_mode);
+        EXPECT_EQ(expected->st_mtimespec.tv_sec, actual->st_mtimespec.tv_sec);
+    }
+
     TEST_F(FileSystemTest, SnapshotRestoreKeepsDeletePendingAndItsPosixOwner)
     {
         file_system saved_fs{this->root, filesystem_mode::read_write};
