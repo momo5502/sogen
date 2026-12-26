@@ -416,29 +416,19 @@ namespace sogen
 
             if (info_class == ThreadHideFromDebugger)
             {
-                BOOLEAN hide = true;
-
                 if (thread_information_length != 0 && thread_information != 0 && thread_information % 4 != 0)
                 {
                     return STATUS_DATATYPE_MISALIGNMENT;
                 }
 
-                if (thread_information_length == 0 || thread_information_length == sizeof(hide))
+                if (thread_information_length != 0)
                 {
-                    if (thread_information_length == sizeof(hide))
-                    {
-                        if (thread_information == 0 || !c.win_emu.memory.try_read_memory(thread_information, &hide, sizeof(hide)))
-                        {
-                            return STATUS_INTERNAL_ERROR;
-                        }
-                    }
-
-                    c.thread().debugger_hide = hide;
-                    c.win_emu.callbacks.on_suspicious_activity("Hiding thread from debugger");
-                    return STATUS_SUCCESS;
+                    return STATUS_INFO_LENGTH_MISMATCH;
                 }
 
-                return STATUS_INFO_LENGTH_MISMATCH;
+                thread->debugger_hide = true;
+                c.win_emu.callbacks.on_suspicious_activity("Hiding thread from debugger");
+                return STATUS_SUCCESS;
             }
 
             if (info_class == ThreadNameInformation)
@@ -648,8 +638,6 @@ namespace sogen
             {
                 return STATUS_INVALID_HANDLE;
             }
-
-            emulator_thread& cur_emulator_thread = c.thread();
 
             if (info_class == ThreadIsIoPending)
             {
@@ -894,7 +882,7 @@ namespace sogen
                 }
 
                 const emulator_object<BOOLEAN> info{c.emu, thread_information};
-                info.try_write(cur_emulator_thread.debugger_hide);
+                info.try_write(thread->debugger_hide);
 
                 c.win_emu.callbacks.on_suspicious_activity("Checking if the thread is hidden from the debugger");
 

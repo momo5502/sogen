@@ -118,6 +118,18 @@ namespace sogen::test
         EXPECT_EQ(STATUS_DATATYPE_MISALIGNMENT, this->set(ThreadHideFromDebugger, misaligned, 1));
     }
 
+    TEST_F(ThreadInformationTest, HideFromDebuggerTakesNoData)
+    {
+        for (const uint32_t length : {1u, 4u, 8u})
+        {
+            EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH, this->set(ThreadHideFromDebugger, this->storage, length)) << length;
+        }
+        EXPECT_FALSE(this->emu->vcpu(0).active_thread->debugger_hide);
+
+        EXPECT_EQ(STATUS_SUCCESS, this->set(ThreadHideFromDebugger, 0, 0));
+        EXPECT_TRUE(this->emu->vcpu(0).active_thread->debugger_hide);
+    }
+
     TEST_F(ThreadInformationTest, ImpersonationTokenRequiresTheLengthOfAHandle)
     {
         for (const uint32_t length : {0u, 4u, 16u})
