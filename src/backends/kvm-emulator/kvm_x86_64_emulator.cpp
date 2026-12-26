@@ -20,7 +20,6 @@
 #include <atomic>
 #include <cerrno>
 #include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <iterator>
 #include <map>
@@ -951,21 +950,6 @@ namespace sogen::kvm
                 snapshot.star = this->get_msr(MSR_STAR);
                 snapshot.lstar = this->get_msr(MSR_LSTAR);
                 snapshot.sfmask = this->get_msr(MSR_SYSCALL_MASK);
-
-                if (static const bool trace = std::getenv("SOGEN_KVM_TRACE_EVENTS") != nullptr; trace)
-                {
-                    const auto& e = snapshot.events;
-                    if (e.exception.injected || e.exception.pending || e.interrupt.injected || e.nmi.injected || e.nmi.pending)
-                    {
-                        std::fprintf(stderr,
-                                     "KVM saved queued event: rip=0x%llx exception(injected=%u pending=%u nr=%u error=0x%x payload=0x%llx) "
-                                     "interrupt(injected=%u nr=%u) nmi(injected=%u pending=%u) cr2=0x%llx\n",
-                                     static_cast<unsigned long long>(snapshot.regs.rip), e.exception.injected, e.exception.pending,
-                                     e.exception.nr, e.exception.error_code, static_cast<unsigned long long>(e.exception_payload),
-                                     e.interrupt.injected, e.interrupt.nr, e.nmi.injected, e.nmi.pending,
-                                     static_cast<unsigned long long>(snapshot.sregs.cr2));
-                    }
-                }
 
                 std::vector<std::byte> bytes(sizeof(snapshot));
                 std::memcpy(bytes.data(), &snapshot, sizeof(snapshot));
