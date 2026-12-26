@@ -59,7 +59,6 @@ jobs:
         env:
           EMULATOR_ROOT: ${{github.workspace}}/build/${{ inputs.preset }}/artifacts/root
           EMULATOR_VERBOSE: ${{ inputs.verbose }}
-          ANALYSIS_SAMPLE: ${{github.workspace}}/build/${{ inputs.preset }}/artifacts/test-sample.exe
 
       - name: Upload Serialization Mismatch Dumps
         if: always()

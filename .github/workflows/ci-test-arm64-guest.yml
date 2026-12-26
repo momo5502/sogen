@@ -21,6 +21,14 @@ jobs:
     name: Test ARM64 Guest (${{ inputs.platform }})
     runs-on: ${{ inputs.runner }}
     steps:
+      - name: Checkout Test Runner
+        uses: actions/checkout@v7
+        with:
+          sparse-checkout: deps/gtest-parallel
+
+      - name: Initialize gtest-parallel
+        run: git submodule update --init --depth 1 -- deps/gtest-parallel
+
       - name: Setup Environment Variables
         shell: bash
         run: echo "ASAN_OPTIONS=detect_odr_violation=0" >> $GITHUB_ENV
@@ -70,7 +78,8 @@ jobs:
           chmod +x ./analyzer ./windows-emulator-test ./windows-architecture-test ./arm64-backend-test
           ./arm64-backend-test
           ./windows-architecture-test
-          ./windows-emulator-test --gtest_filter='Arm64*'
+          # Each case reads the shared root and has its own writable mounts.
+          python3 "$GITHUB_WORKSPACE/deps/gtest-parallel/gtest_parallel.py" --gtest_filter='Arm64*' ./windows-emulator-test
           ./analyzer --network live --root-mode rw -e "$EMULATOR_ARM64_ROOT" c:/test-sample.exe
         env:
           EMULATOR_ARM64_ROOT: ${{github.workspace}}/arm64-root

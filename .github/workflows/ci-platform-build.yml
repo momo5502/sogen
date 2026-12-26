@@ -49,6 +49,10 @@ on:
         required: false
         type: boolean
         default: false
+      artifact-path:
+        required: false
+        type: string
+        default: "*"
 
 permissions:
   contents: read
@@ -188,12 +192,23 @@ jobs:
       - name: CMake Build
         run: cmake --preset=${{ inputs.preset }} ${{inputs.cmake-options}} && cmake --build --preset=${{ inputs.preset }}
 
+      - name: Remove Build-Only Artifacts
+        shell: bash
+        working-directory: build/${{ inputs.preset }}/artifacts/
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          find . -name '*.a' ! -type d -delete
+          if [[ "$PLATFORM" == 'Linux x86_64 GCC Sanitizer' ]]; then
+            rm -f -- sandbox fuzzer device-provider-example
+          fi
+
       - name: Upload Artifacts
         uses: pyTooling/upload-artifact@v7
         with:
           name: ${{ inputs.isolate && 'Temp Isolate ' || '' }}${{ inputs.platform }} ${{ inputs.configuration }} Artifacts
           working-directory: build/${{ inputs.preset }}/artifacts/
-          path: "*"
+          path: ${{ inputs.artifact-path }}
           retention-days: 1
 
       - name: Upload Test Configuration

@@ -143,8 +143,16 @@ jobs:
         run: cd page && npx --yes prettier . --check
 
   build-root-tools:
-    name: Build Root Tools
+    name: Build Root Tools (${{ matrix.arch }})
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86
+            steam-shim: steamclient.dll
+          - arch: x64
+            steam-shim: steamclient64.dll
     steps:
       - name: Checkout Source
         uses: actions/checkout@v7
@@ -162,46 +170,31 @@ jobs:
       - name: Install libclang (Steam bridge codegen)
         run: python -m pip install --disable-pip-version-check libclang
 
-      - name: Enable Developer Command Prompt (x86)
+      - name: Enable Developer Command Prompt
         uses: ilammy/msvc-dev-cmd@v1.13.0
         with:
-          arch: x86
+          arch: ${{ matrix.arch }}
 
-      - name: Build 32-bit Root Tools
+      - name: Build Root Tools
         run: cmake --preset=release && cmake --build --preset=release -t emulation-root-tools
 
-      - name: Stash 32-bit Shims
+      - name: Stage Root Tools
         shell: pwsh
+        working-directory: build/release/artifacts
         run: |
-          New-Item -ItemType Directory -Path shims -Force | Out-Null
-          Copy-Item build/release/artifacts/vulkan-shim.dll shims/vulkan-shim-x86.dll -Force
-          Copy-Item build/release/artifacts/steamclient.dll shims/steamclient.dll -Force
-          Copy-Item build/release/artifacts/activation-context-dump.exe shims/activation-context-dump-x86.exe -Force
-          Remove-Item build/release -Recurse -Force
-
-      - name: Enable Developer Command Prompt (x64)
-        uses: ilammy/msvc-dev-cmd@v1.13.0
-        with:
-          arch: x64
-
-      - name: Build 64-bit Root Tools
-        run: cmake --preset=release && cmake --build --preset=release -t emulation-root-tools
-
-      - name: Stage Shims
-        shell: pwsh
-        run: |
-          Move-Item build/release/artifacts/vulkan-shim.dll build/release/artifacts/vulkan-shim-x64.dll -Force
-          Copy-Item shims/vulkan-shim-x86.dll build/release/artifacts/vulkan-shim-x86.dll -Force
-          Copy-Item shims/steamclient.dll build/release/artifacts/steamclient.dll -Force
-          Move-Item build/release/artifacts/activation-context-dump.exe build/release/artifacts/activation-context-dump-x64.exe -Force
-          Copy-Item shims/activation-context-dump-x86.exe build/release/artifacts/activation-context-dump-x86.exe -Force
+          Rename-Item vulkan-shim.dll vulkan-shim-${{ matrix.arch }}.dll
+          Rename-Item activation-context-dump.exe activation-context-dump-${{ matrix.arch }}.exe
+          Get-Item ${{ matrix.steam-shim }} | Out-Null
 
       - name: Upload Artifacts
-        uses: pyTooling/upload-artifact@v7
+        uses: actions/upload-artifact@v7
         with:
-          name: Temp Root Build Tools
-          working-directory: build/release/artifacts/
-          path: "*"
+          name: Temp Root Build Tools ${{ matrix.arch }}
+          path: |
+            build/release/artifacts/vulkan-shim-${{ matrix.arch }}.dll
+            build/release/artifacts/activation-context-dump-${{ matrix.arch }}.exe
+            build/release/artifacts/${{ matrix.steam-shim }}
+          if-no-files-found: error
           retention-days: 1
 
   create-emulation-root-win2025:
@@ -302,7 +295,11 @@ jobs:
       platform: "Linux x86_64 GCC Sanitizer"
       runner: "ubuntu-26.04"
       gcc-version: "16"
-      cmake-options: "-DSOGEN_ENABLE_SANITIZER=On -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF"
+      # Keep ASan and source-level diagnostics without the cost of the Release optimization level.
+      cmake-options: >-
+        -DSOGEN_ENABLE_SANITIZER=On -DSOGEN_ENABLE_STEAM=OFF -DSOGEN_ENABLE_RUST_CODE=OFF
+        '-DCMAKE_C_FLAGS_RELWITHDEBINFO=-O1 -g -DNDEBUG'
+        '-DCMAKE_CXX_FLAGS_RELWITHDEBINFO=-O1 -g -DNDEBUG'
 
   build-linux-clang:
     name: Build (Linux x86_64 Clang, Release)
@@ -354,6 +351,9 @@ jobs:
       platform: "Emscripten Web"
       runner: "ubuntu-24.04"
       cmake-options: "-DSOGEN_ENABLE_RUST_CODE=Off -DCMAKE_TOOLCHAIN_FILE=$(dirname $(which emcc))/cmake/Modules/Platform/Emscripten.cmake"
+      artifact-path: |
+        analyzer.js
+        analyzer.wasm
 
   build-web64:
     name: Build (Emscripten Web Memory 64, Release)
@@ -362,6 +362,9 @@ jobs:
       platform: "Emscripten Web Memory 64"
       runner: "ubuntu-24.04"
       cmake-options: "-DSOGEN_EMSCRIPTEN_MEMORY64=On -DSOGEN_ENABLE_RUST_CODE=Off -DCMAKE_TOOLCHAIN_FILE=$(dirname $(which emcc))/cmake/Modules/Platform/Emscripten.cmake"
+      artifact-path: |
+        analyzer.js
+        analyzer.wasm
 
   build-node:
     name: Build (Emscripten Node.js, Release)
@@ -981,9 +984,10 @@ jobs:
           submodules: recursive
 
       - name: Download Root Build Tools
-        uses: pyTooling/download-artifact@v8
+        uses: actions/download-artifact@v8
         with:
-          name: Temp Root Build Tools
+          pattern: Temp Root Build Tools *
+          merge-multiple: true
           path: build/root-tools
 
       - name: Stage Matching Guest Shims

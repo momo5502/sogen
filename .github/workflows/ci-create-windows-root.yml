@@ -28,9 +28,10 @@ jobs:
         run: "cmd /c \"start /wait .\\dxrt\\dxsetup.exe /silent\""
 
       - name: Download Root Build Tools
-        uses: pyTooling/download-artifact@v8
+        uses: actions/download-artifact@v8
         with:
-          name: Temp Root Build Tools
+          pattern: Temp Root Build Tools *
+          merge-multiple: true
           path: build/release/artifacts
 
       - name: Create Emulation Root
