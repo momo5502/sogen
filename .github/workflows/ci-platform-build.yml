@@ -192,11 +192,19 @@ jobs:
       - name: CMake Build
         run: cmake --preset=${{ inputs.preset }} ${{inputs.cmake-options}} && cmake --build --preset=${{ inputs.preset }}
 
+      - name: Remove Build-Only Artifacts
+        shell: bash
+        working-directory: build/${{ inputs.preset }}/artifacts/
+        env:
+          PLATFORM: ${{ inputs.platform }}
+        run: |
+          find . -name '*.a' ! -type d -delete
+          if [[ "$PLATFORM" == 'Linux x86_64 GCC Sanitizer' ]]; then
+            rm -f -- sandbox fuzzer device-provider-example
+          fi
+
       - name: Upload Artifacts
         uses: pyTooling/upload-artifact@v7
-        env:
-          # Keep the analyzer and CTest binaries with their symbols; the other tools are not run in this lane.
-          TAR_OPTIONS: ${{ inputs.platform == 'Linux x86_64 GCC Sanitizer' && '--exclude=*.a --exclude=device-provider-example --exclude=fuzzer --exclude=sandbox' || '' }}
         with:
           name: ${{ inputs.isolate && 'Temp Isolate ' || '' }}${{ inputs.platform }} ${{ inputs.configuration }} Artifacts
           working-directory: build/${{ inputs.preset }}/artifacts/
