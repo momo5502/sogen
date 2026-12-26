@@ -353,10 +353,10 @@ namespace sogen::test
         };
 
         constexpr std::array cases{
-            session_case{1, 0, 0},
-            session_case{0xffffffffu, 0, 0},
-            session_case{0, 0xffff, 0x80070005u},
-            session_case{99999, 0xffff, 0x80070005u},
+            session_case{.session = 1, .protocol = 0, .result = 0},
+            session_case{.session = 0xffffffffu, .protocol = 0, .result = 0},
+            session_case{.session = 0, .protocol = 0xffff, .result = 0x80070005u},
+            session_case{.session = 99999, .protocol = 0xffff, .result = 0x80070005u},
         };
 
         for (const auto& interface_id : {mmdevice_interface_19041, mmdevice_interface_20348, mmdevice_interface_26100})

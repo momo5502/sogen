@@ -1438,7 +1438,7 @@ namespace sogen
                 }
 
                 const auto current_session = *session == token_session_id || *session == std::numeric_limits<uint32_t>::max();
-                constexpr NTSTATUS access_denied = static_cast<NTSTATUS>(0x80070005u);
+                constexpr auto access_denied = static_cast<NTSTATUS>(0x80070005u);
                 writer.write<uint32_t>(current_session ? 0 : 0xffff);
                 writer.write<uint32_t>(0);
                 writer.write(current_session ? k_hr_ok : access_denied);
