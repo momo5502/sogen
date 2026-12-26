@@ -18,7 +18,7 @@ namespace sogen
 {
     namespace
     {
-        constexpr size_t maximum_file_bytes = 64u << 20;
+        constexpr size_t maximum_file_bytes = gdi_font_manager::maximum_file_bytes;
         constexpr size_t maximum_total_bytes = 256u << 20;
         constexpr size_t maximum_files = 128;
         constexpr size_t maximum_faces = 64;
@@ -453,6 +453,16 @@ namespace sogen
             this->library.reset(raw);
         }
 
+        uint32_t available_id() const
+        {
+            uint32_t id = 1;
+            while (this->files.contains(id))
+            {
+                ++id;
+            }
+            return id;
+        }
+
         FT_Face face(const gdi_font_reference& ref)
         {
             const auto file = this->files.find(ref.file);
@@ -564,7 +574,7 @@ namespace sogen
             {
                 return std::nullopt;
             }
-            const auto id = static_cast<uint32_t>(this->files.size() + 1);
+            const auto id = this->available_id();
             const auto selected = choose(*file, id, family, request, character, exact);
             if (!selected)
             {
@@ -601,6 +611,42 @@ namespace sogen
             this->impl_ = std::make_unique<implementation>();
         }
         return *this->impl_;
+    }
+
+    uint32_t gdi_font_manager::add_memory_font(std::vector<std::byte> bytes, uint32_t& count)
+    {
+        auto& state = this->get();
+        if (state.files.size() >= maximum_files || bytes.size() > maximum_total_bytes - state.file_bytes)
+        {
+            return 0;
+        }
+        auto file = parse_file(state.library.get(), {}, std::move(bytes));
+        const auto id = state.available_id();
+        const auto size = file->bytes.size();
+        count = static_cast<uint32_t>(file->faces.size());
+        state.files.emplace(id, std::move(file));
+        state.file_bytes += size;
+        state.selections.clear();
+        state.selection_misses.clear();
+        return id;
+    }
+
+    bool gdi_font_manager::remove_memory_font(const uint32_t handle)
+    {
+        auto& state = this->get();
+        const auto found = state.files.find(handle);
+        if (found == state.files.end() || !found->second->path.empty())
+        {
+            return false;
+        }
+        state.file_bytes -= found->second->bytes.size();
+        state.files.erase(found);
+        state.selections.clear();
+        state.selection_misses.clear();
+        state.glyphs.clear();
+        state.recent.clear();
+        state.cache_bytes = 0;
+        return true;
     }
 
     std::optional<gdi_font_reference> gdi_font_manager::resolve(file_system& files, registry_manager& registry,
@@ -653,6 +699,22 @@ namespace sogen
             }
             return score == 0;
         };
+        for (const auto& [id, file] : state.files)
+        {
+            if (!file->path.empty())
+            {
+                continue;
+            }
+            if (auto selected = implementation::choose(*file, id, family, request, required_character, true);
+                selected && consider(*selected))
+            {
+                return remember(selected);
+            }
+        }
+        if (closest)
+        {
+            return remember(closest);
+        }
         for (const auto& [id, file] : state.files)
         {
             if (auto selected = implementation::choose(*file, id, family, request, required_character, true);
@@ -748,7 +810,10 @@ namespace sogen
         for (const auto& [id, file] : state.files)
         {
             (void)id;
-            fallback.push_back(file->path);
+            if (!file->path.empty())
+            {
+                fallback.push_back(file->path);
+            }
         }
         fallback.insert(fallback.end(), candidates.begin(), candidates.end());
         std::set<std::u16string> visited{};
@@ -783,12 +848,18 @@ namespace sogen
         auto* const face = this->get().face(font);
         const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, ft_sfnt_os2));
         const auto average = os2 && os2->xAvgCharWidth > 0 ? os2->xAvgCharWidth : face->max_advance_width;
+        const auto scale_y = [face](const FT_Short units) { return pixels(FT_MulFix(units, face->size->metrics.y_scale)); };
+        const bool has_typo = os2 && os2->version != 0xFFFF && os2->sTypoAscender > os2->sTypoDescender;
         return {.ascent = pixels(face->size->metrics.ascender),
                 .descent = -pixels(face->size->metrics.descender),
                 .height = pixels(face->size->metrics.height),
                 .average_width = pixels(FT_MulFix(average, face->size->metrics.x_scale)),
                 .maximum_width = pixels(face->size->metrics.max_advance),
-                .fixed_pitch = FT_IS_FIXED_WIDTH(face) != 0};
+                .fixed_pitch = FT_IS_FIXED_WIDTH(face) != 0,
+                .units_per_em = face->units_per_EM,
+                .typo_ascent = scale_y(has_typo ? os2->sTypoAscender : face->ascender),
+                .typo_descent = scale_y(has_typo ? os2->sTypoDescender : face->descender),
+                .typo_line_gap = has_typo ? scale_y(os2->sTypoLineGap) : 0};
     }
 
     gdi_glyph_metrics gdi_font_manager::glyph_metrics(const gdi_font_reference& font, const uint32_t index)
@@ -924,8 +995,8 @@ namespace sogen
             const auto id = buffer.read<uint32_t>();
             const windows_path path{read_text(buffer)};
             const auto length = buffer.read<uint64_t>();
-            if (!path.is_absolute() || id != i + 1 || length == 0 || length > maximum_file_bytes ||
-                length > maximum_total_bytes - state.file_bytes || length > buffer.get_remaining_size())
+            if ((!path.empty() && !path.is_absolute()) || id == 0 || id > maximum_files || state.files.contains(id) || length == 0 ||
+                length > maximum_file_bytes || length > maximum_total_bytes - state.file_bytes || length > buffer.get_remaining_size())
             {
                 throw std::invalid_argument("Invalid saved font resource");
             }

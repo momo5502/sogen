@@ -13,12 +13,16 @@ namespace sogen::syscalls
     uint64_t handle_NtGdiCreateBitmap(const syscall_context& c, uint32_t width, uint32_t height, uint32_t planes, uint32_t bits_pixel,
                                       emulator_pointer bits);
     uint64_t handle_NtGdiSelectBitmap(const syscall_context& c, hdc dc, handle bitmap);
+    uint32_t handle_NtGdiGetGlyphOutline(const syscall_context& c, hdc dc, UINT character, UINT format, emulator_pointer glyph_metrics,
+                                         DWORD buffer_size, emulator_pointer buffer, emulator_pointer mat2);
     uint64_t handle_NtGdiHfontCreate(const syscall_context& c, emulator_pointer logfont, uint32_t angle);
     uint64_t handle_NtGdiSelectFont(const syscall_context& c, hdc dc, uint64_t font);
     uint64_t handle_NtGdiGetDCObject(const syscall_context& c, hdc dc, int32_t object_type);
     COLORREF handle_NtGdiGetPixel(const syscall_context& c, hdc dc, int x, int y);
     BOOL handle_NtGdiExtTextOutW(const syscall_context& c, hdc dc, LONG x, LONG y, UINT options, emulator_pointer rect,
                                  emulator_pointer text, UINT count, emulator_pointer dx, DWORD code_page);
+    uint32_t handle_NtGdiGetOutlineTextMetricsInternalW(const syscall_context& c, hdc dc, uint32_t size, emulator_pointer metrics,
+                                                        emulator_pointer unknown);
     uint32_t handle_NtGdiGetTextMetricsW(const syscall_context& c, hdc dc, emulator_pointer metrics, uint32_t size);
     int32_t handle_NtGdiGetTextFaceW(const syscall_context& c, hdc dc, int32_t count, emulator_pointer face_name, BOOL alias_name);
     uint32_t handle_NtGdiGetGlyphIndicesW(const syscall_context& c, hdc dc, emulator_pointer text, int32_t char_count,
@@ -288,6 +292,32 @@ namespace sogen::test
             emulator_pointer scratch{};
         };
 
+        TEST_P(GdiTextRenderTest, GlyphOutlineUsesSelectedFontAndDwordAlignedRows)
+        {
+            this->select_fixture_font();
+            const auto matrix = this->scratch + 0x40;
+            const auto pixels = this->scratch + 0x100;
+            const std::array<uint32_t, 4> identity{65536, 0, 0, 65536};
+            this->emu->memory.write_memory(matrix, identity);
+            const auto outline = [&](UINT character, UINT format, DWORD size, emulator_pointer buffer) {
+                return syscalls::handle_NtGdiGetGlyphOutline(this->context(), this->dc, character, format, this->scratch, size, buffer,
+                                                             matrix);
+            };
+
+            constexpr UINT gray8 = 6;
+            constexpr UINT glyph_index = 0x80;
+            ASSERT_EQ(outline(0x4E2D, gray8, 0, 0), 192u);
+            const auto metrics = this->emu->memory.read_memory<std::array<uint32_t, 5>>(this->scratch);
+            EXPECT_EQ(metrics, (std::array<uint32_t, 5>{14, 12, 1, 12, 16}));
+            EXPECT_EQ(outline(2, gray8 | glyph_index, 191, pixels), 0xFFFFFFFFu);
+            ASSERT_EQ(outline(2, gray8 | glyph_index, 192, pixels), 192u);
+            const auto bitmap = this->emu->memory.read_memory<std::array<uint8_t, 192>>(pixels);
+            for (size_t i = 0; i < bitmap.size(); ++i)
+            {
+                EXPECT_EQ(bitmap[i], i % 16 < 14 ? 64 : 0);
+            }
+        }
+
         TEST_P(GdiTextRenderTest, DrawsChineseGlyphsWithRealAdvances)
         {
             const auto reference = this->fixture_reference();
@@ -436,6 +466,15 @@ namespace sogen::test
             EXPECT_EQ(font_metrics.descent, this->emu->memory.read_memory<int32_t>(metrics + 0x08));
             EXPECT_EQ(font_metrics.average_width, this->emu->memory.read_memory<int32_t>(metrics + 0x14));
             EXPECT_EQ(font_metrics.maximum_width, this->emu->memory.read_memory<int32_t>(metrics + 0x18));
+
+            const auto outline = this->scratch + 0x400;
+            ASSERT_NE(syscalls::handle_NtGdiGetOutlineTextMetricsInternalW(this->context(), this->dc, 0x400, outline, 0), 0u);
+            using text_metric = std::array<uint8_t, 0x3C>;
+            EXPECT_EQ(this->emu->memory.read_memory<text_metric>(metrics), this->emu->memory.read_memory<text_metric>(outline + 4));
+            EXPECT_EQ(1024u, this->emu->memory.read_memory<uint32_t>(outline + 0x60));
+            EXPECT_EQ(13, this->emu->memory.read_memory<int32_t>(outline + 0x64));
+            EXPECT_EQ(-3, this->emu->memory.read_memory<int32_t>(outline + 0x68));
+            EXPECT_EQ(2, this->emu->memory.read_memory<int32_t>(outline + 0x6C));
 
             const auto face = this->scratch + 0x200;
             ASSERT_EQ(syscalls::handle_NtGdiGetTextFaceW(this->context(), this->dc, 32, face, 0), 14);

@@ -182,8 +182,9 @@ namespace sogen::test::font_fixture
         word(os2, 62, bold ? 0x20 : 0x40);
         word(os2, 64, 0x41);
         word(os2, 66, chinese ? 0x6587 : 0x41);
-        word(os2, 68, 1024);
-        word(os2, 70, static_cast<uint16_t>(-256));
+        word(os2, 68, 832);
+        word(os2, 70, static_cast<uint16_t>(-192));
+        word(os2, 72, 128);
         word(os2, 74, 1024);
         word(os2, 76, 256);
         auto& post = tables["post"];

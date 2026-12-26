@@ -67,6 +67,33 @@ namespace sogen::test
         };
     }
 
+    TEST_F(GdiFontTest, MemoryFontsOverrideInstalledFacesUntilRemoved)
+    {
+        this->store("fixture.ttf", font_fixture::make_font(u"Sogen Fixture", false));
+        const auto request = this->request();
+        const auto installed = this->resolve(request);
+        ASSERT_TRUE(installed);
+        EXPECT_EQ(this->fonts.glyph_index(*installed, U'\x4E2D'), 0u);
+
+        uint32_t count{};
+        const auto handle = this->fonts.add_memory_font(
+            font_fixture::make_collection({font_fixture::make_font(), font_fixture::make_font(u"Second Face")}), count);
+        ASSERT_NE(handle, 0u);
+        EXPECT_EQ(count, 2u);
+        const auto selected = this->resolve(request);
+        ASSERT_TRUE(selected);
+        EXPECT_EQ(this->fonts.glyph_index(*selected, U'\x4E2D'), 2u);
+
+        utils::buffer_serializer saved{};
+        this->fonts.serialize(saved);
+        utils::buffer_deserializer input{saved};
+        this->fonts.deserialize(input);
+        EXPECT_EQ(this->resolve(request), selected);
+        EXPECT_TRUE(this->fonts.remove_memory_font(handle));
+        EXPECT_FALSE(this->fonts.remove_memory_font(handle));
+        EXPECT_EQ(this->resolve(request), installed);
+    }
+
     TEST_F(GdiFontTest, ReadsCmapMetricsAndDistinctOwnedBitmaps)
     {
         this->store("fixture.ttf", font_fixture::make_font());
