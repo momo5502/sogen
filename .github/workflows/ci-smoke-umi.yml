@@ -55,8 +55,9 @@ jobs:
         env:
           EMULATOR_UMI: "1"
 
+      # Exercise the single-vCPU configuration without leaving translated code before every instruction.
       - name: Smoke Test
-        run: cd build/release/artifacts && ./analyzer${{ inputs.suffix }} --network live -e root --root-mode rw c:/test-sample.exe
+        run: cd build/release/artifacts && ./analyzer${{ inputs.suffix }} --no-inst-precision --network live -e root --root-mode rw c:/test-sample.exe
         env:
           EMULATOR_UMI: "1"
           EMULATOR_ROOT: ${{github.workspace}}/build/release/artifacts/root
