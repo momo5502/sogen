@@ -6,6 +6,7 @@ on:
 
 permissions:
   actions: read
+  contents: read
 
 concurrency:
   group: kvm-events-validation-${{ github.ref }}
