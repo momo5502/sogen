@@ -18,6 +18,7 @@ on:
 
 jobs:
   smoke:
+    name: Smoke Test Umi (${{ startsWith(inputs.runner, 'windows') && 'Windows x86_64' || 'Linux x86_64' }})
     runs-on: ${{ inputs.runner }}
     defaults:
       run:

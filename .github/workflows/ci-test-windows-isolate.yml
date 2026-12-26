@@ -18,7 +18,7 @@ on:
 
 jobs:
   win-test:
-    name: Windows Test
+    name: Windows Test (${{ inputs.configuration }}, Unicorn, ${{ inputs.emulation-root }})
     runs-on: windows-latest
     steps:
       - name: Checkout Source

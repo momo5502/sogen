@@ -12,6 +12,7 @@ on:
 
 jobs:
   smoke:
+    name: Smoke Test KVM (${{ inputs.sample }})
     runs-on: ubuntu-24.04
     steps:
       - name: Enable KVM

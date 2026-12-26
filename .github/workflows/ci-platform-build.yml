@@ -55,7 +55,7 @@ permissions:
 
 jobs:
   build:
-    name: Build
+    name: ${{ inputs.isolate && 'Build Isolate' || 'Build' }} (${{ inputs.platform }}, ${{ inputs.configuration }})
     runs-on: ${{ inputs.runner }}
     steps:
       - name: Checkout Source

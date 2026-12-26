@@ -18,7 +18,7 @@ on:
 
 jobs:
   test:
-    name: Test
+    name: Test (${{ inputs.platform }}, Unicorn, Windows 2025, Release)
     runs-on: ${{ inputs.runner }}
     steps:
       - name: Checkout Source

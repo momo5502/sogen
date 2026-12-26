@@ -18,7 +18,7 @@ on:
 
 jobs:
   test-arm64-guest:
-    name: Test ARM64 Guest
+    name: Test ARM64 Guest (${{ inputs.platform }})
     runs-on: ${{ inputs.runner }}
     steps:
       - name: Setup Environment Variables

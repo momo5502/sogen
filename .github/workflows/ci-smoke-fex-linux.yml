@@ -12,6 +12,7 @@ on:
 
 jobs:
   smoke:
+    name: Smoke Test FEX (Linux arm64, ${{ inputs.sample }})
     runs-on: ubuntu-24.04-arm
     steps:
       - name: Download Artifacts

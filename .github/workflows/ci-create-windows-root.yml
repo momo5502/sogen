@@ -12,7 +12,7 @@ on:
 
 jobs:
   create-emulation-root:
-    name: Create Emulation Root
+    name: Create Emulation Root (${{ inputs.platform }})
     runs-on: ${{ inputs.runner }}
     steps:
       - name: Checkout Source
