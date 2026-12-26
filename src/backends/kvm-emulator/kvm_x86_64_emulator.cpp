@@ -2229,12 +2229,7 @@ namespace sogen::kvm
 
             void set_vcpu_events(kvm_vcpu_events events) const
             {
-                if (::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events) < 0)
-                {
-                    kvm_vcpu_events cleared{};
-                    cleared.flags = events.flags;
-                    check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &cleared), "KVM_SET_VCPU_EVENTS");
-                }
+                check_ioctl_result(::ioctl(this->vcpu_fd_.get(), KVM_SET_VCPU_EVENTS, &events), "KVM_SET_VCPU_EVENTS");
             }
 
             void clear_pending_exception_state()
