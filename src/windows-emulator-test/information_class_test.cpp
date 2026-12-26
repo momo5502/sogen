@@ -253,6 +253,48 @@ namespace sogen::test
         EXPECT_EQ(untouched, this->returned_length());
     }
 
+    TEST_F(InformationClassTest, QueryProcessReportsABadCallerBufferAsAnAccessViolation)
+    {
+        mapped_module module{};
+        module.module_path = windows_path{"C:\\app.exe"};
+        this->emu->mod_manager.executable = &module;
+
+        struct process_class
+        {
+            uint32_t info_class;
+            uint32_t size;
+        };
+
+        for (const auto [info_class, size] :
+             {process_class{ProcessBasicInformation, 48}, process_class{ProcessQuotaLimits, 48}, process_class{ProcessVmCounters, 96},
+              process_class{ProcessGroupInformation, 2}, process_class{ProcessDeviceMap, 36}, process_class{ProcessImageFileName, 0x100},
+              process_class{ProcessImageFileNameWin32, 0x100}, process_class{ProcessDebugFlags, 4},
+              process_class{ProcessMitigationPolicy, 8}})
+        {
+            EXPECT_EQ(STATUS_ACCESS_VIOLATION, this->query_process(CURRENT_PROCESS, info_class, {.address = bad_pointer, .length = size}))
+                << info_class;
+        }
+
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION,
+                  syscalls::handle_NtQueryInformationProcess(this->context(), CURRENT_PROCESS, ProcessDebugFlags, this->data().address, 4,
+                                                             {this->emu->memory, bad_pointer}));
+
+        this->emu->mod_manager.executable = nullptr;
+    }
+
+    TEST_F(InformationClassTest, ProcessImageFileNameWin32DoesNotDependOnThePeb)
+    {
+        mapped_module module{};
+        module.module_path = windows_path{"C:\\app.exe"};
+        this->emu->mod_manager.executable = &module;
+
+        ASSERT_EQ(STATUS_SUCCESS, this->query_process(CURRENT_PROCESS, ProcessImageFileNameWin32, this->data()));
+        const auto name = emulator_object<UNICODE_STRING<EmulatorTraits<Emu64>>>{this->emu->memory, this->data().address}.read();
+        EXPECT_EQ(module.module_path.u16string(), read_unicode_string(this->emu->memory, name));
+
+        this->emu->mod_manager.executable = nullptr;
+    }
+
     TEST_F(InformationClassTest, QueryProcessFixedSizeClassesFollowWindowsLengthAndHandleRules)
     {
         const auto read_only_buffer = this->emu->memory.allocate_memory(0x1000, memory_permission::read);

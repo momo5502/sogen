@@ -532,9 +532,9 @@ namespace sogen
             action(obj);
         }
 
-        if (result == STATUS_SUCCESS)
+        if (result == STATUS_SUCCESS && !emu.try_write_memory(buffer, &obj, sizeof(obj)))
         {
-            emu.write_memory(buffer, obj);
+            return STATUS_ACCESS_VIOLATION;
         }
 
         return result;
