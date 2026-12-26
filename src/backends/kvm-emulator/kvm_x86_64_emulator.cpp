@@ -2435,7 +2435,7 @@ namespace sogen::kvm
                 }
             }
 
-            void invalidate_register_cache()
+            void invalidate_register_cache() const
             {
                 this->regs_cache_valid_ = false;
                 this->sregs_cache_valid_ = false;
