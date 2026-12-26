@@ -4,6 +4,10 @@
 
 #include <algorithm>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtSetInformationThread(const syscall_context& c, handle thread_handle, THREADINFOCLASS info_class,
@@ -46,6 +50,19 @@ namespace sogen::test
           protected:
             void SetUp() override
             {
+#ifdef _WIN32
+                if (emu.emu().guest_sees_host_shared_data())
+                {
+                    native_set_process =
+                        reinterpret_cast<native_process_setter>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetInformationProcess"));
+                    ASSERT_NE(nullptr, native_set_process);
+                    host_alignment_fixup = (GetErrorMode() & SEM_NOALIGNMENTFAULTEXCEPT) != 0;
+                    uint8_t disabled{};
+                    // Google Test enables host fixups, which otherwise patch UMI's translated code before it can fault.
+                    ASSERT_EQ(STATUS_SUCCESS,
+                              native_set_process(GetCurrentProcess(), ProcessEnableAlignmentFaultFixup, &disabled, sizeof(disabled)));
+                }
+#endif
                 emu.setup_process_if_necessary();
                 code = emu.memory.allocate_memory(0x1000, memory_permission::read_exec);
                 data = emu.memory.allocate_memory(0x1000, memory_permission::read_write);
@@ -58,6 +75,18 @@ namespace sogen::test
                 emu.memory.write_memory(data + 0x100, source_bytes.data(), source_bytes.size());
                 const std::array<uint8_t, 0x80> empty_destinations{};
                 emu.memory.write_memory(data, empty_destinations.data(), empty_destinations.size());
+            }
+
+            void TearDown() override
+            {
+#ifdef _WIN32
+                if (native_set_process)
+                {
+                    uint8_t enabled = host_alignment_fixup ? 1 : 0;
+                    EXPECT_EQ(STATUS_SUCCESS,
+                              native_set_process(GetCurrentProcess(), ProcessEnableAlignmentFaultFixup, &enabled, sizeof(enabled)));
+                }
+#endif
             }
 
             NTSTATUS set_fixup(const bool enabled)
@@ -145,6 +174,11 @@ namespace sogen::test
             uint64_t code{};
             uint64_t data{};
             uint64_t return_sentinel{};
+#ifdef _WIN32
+            using native_process_setter = ::LONG(NTAPI*)(::HANDLE, ::ULONG, void*, ::ULONG);
+            native_process_setter native_set_process{};
+            bool host_alignment_fixup{};
+#endif
         };
 
         class LegacyAlignmentFaultFixupTest : public AlignmentFaultFixupTest, public testing::WithParamInterface<vector_move_case>
