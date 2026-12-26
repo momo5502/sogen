@@ -4,6 +4,7 @@
 #include "binary_writer.hpp"
 #include "../windows_emulator.hpp"
 #include "../registry/registry_utils.hpp"
+#include "../token.hpp"
 
 #include <platform/unicode.hpp>
 #include <utils/finally.hpp>
@@ -40,6 +41,7 @@ namespace sogen
                                                                              0xa6, 0xb1, 0xc0, 0x27, 0xed, 0x8a, 0x4c, 0x13};
 
         constexpr uint32_t k_audio_opnum_winmm_get_pnp_info = 0;
+        constexpr uint32_t k_audio_opnum_get_ts_audio_protocol = 5;
         constexpr uint32_t k_audio_opnum_get_default_endpoint = 25; // MMDevice enumeration
         constexpr uint32_t k_audio_opnum_get_mix_format = 0;        // AudioClientRpc
         constexpr uint32_t k_audio_opnum_is_format_supported = 1;   // AudioClientRpc AudioServerIsFormatSupported
@@ -812,10 +814,11 @@ namespace sogen
                     return STATUS_NOT_SUPPORTED;
                 }
 
-                // On the 19041 interface only AudiosrvGetDefaultAudioEndpoint is known to match: its mmdevapi stub calls opnum
-                // 25 as (EDataFlow, ERole, [out] LPWSTR*, [out] int*), as 20348's does. The other opnums stay unanswered
-                // there until their 19041 layouts are checked.
-                if (iface == k_iface_mmdevice_enum_19041 && procedure_id != k_audio_opnum_get_default_endpoint)
+                // On the 19041 interface AudiosrvGetDefaultAudioEndpoint is known to match: its mmdevapi stub calls opnum
+                // 25 as (EDataFlow, ERole, [out] LPWSTR*, [out] int*), as 20348's does. Its session protocol request
+                // also matches opnum 5. The other opnums stay unanswered until their 19041 layouts are checked.
+                if (iface == k_iface_mmdevice_enum_19041 && procedure_id != k_audio_opnum_get_default_endpoint &&
+                    procedure_id != k_audio_opnum_get_ts_audio_protocol)
                 {
                     return STATUS_NOT_SUPPORTED;
                 }
@@ -824,6 +827,8 @@ namespace sogen
                 {
                 case k_audio_opnum_winmm_get_pnp_info:
                     return handle_winmm_get_pnp_info(writer);
+                case k_audio_opnum_get_ts_audio_protocol:
+                    return handle_get_ts_audio_protocol(win_emu, c, writer);
                 case k_audio_opnum_get_default_endpoint:
                     return handle_get_default_endpoint(win_emu, c, writer);
                 default:
@@ -1415,6 +1420,28 @@ namespace sogen
                 writer.write(pnp_state.data(), sizeof(pnp_state), alignof(uint32_t));
                 writer.align_to(sizeof(uint32_t));
                 writer.write(k_hr_ok);
+                return STATUS_SUCCESS;
+            }
+
+            static NTSTATUS handle_get_ts_audio_protocol(windows_emulator& win_emu, const lpc_request_context& c,
+                                                         utils::aligned_binary_writer& writer)
+            {
+                if (c.send_buffer_length < sizeof(uint32_t))
+                {
+                    return STATUS_INVALID_PARAMETER;
+                }
+
+                const auto session = emulator_object<uint32_t>{win_emu.memory, c.send_buffer}.try_read();
+                if (!session)
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                const auto current_session = *session == token_session_id || *session == std::numeric_limits<uint32_t>::max();
+                constexpr auto access_denied = static_cast<NTSTATUS>(0x80070005u);
+                writer.write<uint32_t>(current_session ? 0 : 0xffff);
+                writer.write<uint32_t>(0);
+                writer.write(current_session ? k_hr_ok : access_denied);
                 return STATUS_SUCCESS;
             }
 

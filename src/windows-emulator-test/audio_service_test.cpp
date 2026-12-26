@@ -343,6 +343,44 @@ namespace sogen::test
         };
     }
 
+    TEST_F(AudioServiceTest, ReportsAudioProtocolForTheGuestSession)
+    {
+        struct session_case
+        {
+            uint32_t session;
+            uint32_t protocol;
+            uint32_t result;
+        };
+
+        constexpr std::array cases{
+            session_case{.session = 1, .protocol = 0, .result = 0},
+            session_case{.session = 0xffffffffu, .protocol = 0, .result = 0},
+            session_case{.session = 0, .protocol = 0xffff, .result = 0x80070005u},
+            session_case{.session = 99999, .protocol = 0xffff, .result = 0x80070005u},
+        };
+
+        for (const auto& interface_id : {mmdevice_interface_19041, mmdevice_interface_20348, mmdevice_interface_26100})
+        {
+            for (const size_t width : {size_t{4}, size_t{8}})
+            {
+                this->bind(u"\\RPC Control\\Audiosrv", interface_id, width);
+                for (const auto& item : cases)
+                {
+                    std::array<uint8_t, sizeof(uint32_t)> request{};
+                    std::memcpy(request.data(), &item.session, sizeof(item.session));
+                    const auto reply = this->call(5, request);
+                    ASSERT_EQ(STATUS_SUCCESS, reply.status);
+                    ASSERT_TRUE(reply.payload.has_value());
+                    ASSERT_EQ(reply_header_size + 12, reply.payload->size());
+                    EXPECT_EQ(item.protocol, read<uint32_t>(*reply.payload, reply_header_size));
+                    EXPECT_EQ(0u, read<uint32_t>(*reply.payload, reply_header_size + 4));
+                    EXPECT_EQ(item.result, read<uint32_t>(*reply.payload, reply_header_size + 8));
+                }
+                EXPECT_EQ(STATUS_INVALID_PARAMETER, this->call(5, {}).status);
+            }
+        }
+    }
+
     TEST_F(AudioServiceTest, ReportsInitialPnpChange)
     {
         for (const auto& interface_id : {mmdevice_interface_20348, mmdevice_interface_26100})
@@ -380,7 +418,7 @@ namespace sogen::test
     // FC_ENUM16 in NDR20. The reply is a unique pointer to a conformant wide string, with 64-bit or 32-bit referent and
     // counts, then the [out] int and the HRESULT. audiosrv's s_rtgGetDefaultAudioEndpoint sets that int to
     // DynamicAudioEndpointManager's flag for a default routed to the calling process alone, false for an ordinary process.
-    // The interface's other opnums stay refused.
+    // The interface's other opnums stay refused, except for the session protocol request.
     TEST_F(AudioEndpointTest, Windows10DefaultEndpointReplyHasItsLayout)
     {
         const std::u16string expected_id(endpoint_id.begin(), endpoint_id.end());
