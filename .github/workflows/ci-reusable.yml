@@ -962,14 +962,7 @@ jobs:
       - name: Build Page
         run: cd ./page && npm run build
 
-      - name: Upload Pages Deployment Artifact
-        if: ${{ inputs.enable_deploy }}
-        uses: actions/upload-pages-artifact@v5
-        with:
-          path: page/dist
-
-      - name: Upload Page Preview Artifact
-        if: ${{ !inputs.enable_deploy }}
+      - name: Upload Page Artifacts
         uses: pyTooling/upload-artifact@v7
         with:
           name: Page Artifacts
