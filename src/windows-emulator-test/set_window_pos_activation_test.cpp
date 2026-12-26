@@ -14,6 +14,8 @@ namespace sogen::syscalls
                                                 int x, int y, int width, int height, UINT flags, uint32_t band, BOOL use_band);
     BOOL handle_NtUserEndDeferWindowPosEx(const syscall_context& c, uint64_t batch_handle, BOOL async);
     BOOL completion_NtUserEndDeferWindowPosEx(const syscall_context& c, uint64_t batch_handle, BOOL async);
+    BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, hwnd hwnd);
+    BOOL completion_NtUserSetForegroundWindow(const syscall_context& c);
 }
 
 namespace sogen::test
@@ -42,6 +44,7 @@ namespace sogen::test
 
         constexpr UINT k_keep_place = SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER;
         constexpr uint64_t k_minimized_high_word = WS_MINIMIZE >> 8;
+        constexpr uint32_t k_other_thread_id = 12;
 
         class SetWindowPosActivationTest : public testing::Test
         {
@@ -74,6 +77,15 @@ namespace sogen::test
                 return win.handle;
             }
 
+            hwnd create_window_of_another_thread()
+            {
+                auto& process = this->emu.process;
+                process.threads.store(emulator_thread{this->emu.memory, process, 0, 0, 0, 0, k_other_thread_id, true});
+                const auto window = this->create_window();
+                process.windows.get(window)->thread_id = k_other_thread_id;
+                return window;
+            }
+
             template <typename Completion>
             void run_sent_messages(const syscall_context& call, const Completion& complete)
             {
@@ -96,6 +108,11 @@ namespace sogen::test
                     auto frame = std::move(callbacks.back());
                     callbacks.pop_back();
                     frame.restore_registers(this->emu.vcpu(0).cpu);
+
+                    if (const auto reaction = this->reactions.extract({sent.window, sent.message}))
+                    {
+                        reaction.mapped()();
+                    }
 
                     auto completion = this->context();
                     completion.is_callback_completion = true;
@@ -124,6 +141,17 @@ namespace sogen::test
                 this->run_sent_messages(call, [&](const syscall_context& completion) {
                     return syscalls::completion_NtUserSetWindowPos(completion, target, 0, 0, 0, 0, 0, flags);
                 });
+            }
+
+            BOOL set_foreground_window(const hwnd target)
+            {
+                auto call = this->context();
+                auto result = syscalls::handle_NtUserSetForegroundWindow(call, target);
+                this->run_sent_messages(call, [&](const syscall_context& completion) {
+                    result = syscalls::completion_NtUserSetForegroundWindow(completion);
+                    return result;
+                });
+                return result;
             }
 
             void defer_window_positions(const std::vector<std::pair<hwnd, UINT>>& positions)
@@ -180,6 +208,7 @@ namespace sogen::test
             std::map<uint64_t, hwnd> windows_by_guest{};
             std::vector<sent_message> messages{};
             std::map<std::pair<hwnd, uint32_t>, uint64_t> answers{};
+            std::map<std::pair<hwnd, uint32_t>, std::function<void()>> reactions{};
         };
     }
 
@@ -354,5 +383,251 @@ namespace sogen::test
             {.window = shown, .message = WM_SETFOCUS, .w_param = previous, .l_param = 0},
         };
         EXPECT_EQ(expected, this->activation_messages());
+    }
+
+    TEST_F(SetWindowPosActivationTest, MaximizingAVisibleWindowSendsTheSameActivationMessages)
+    {
+        const auto previous = this->create_window();
+        const auto maximized = this->create_window();
+        this->show_window(previous, SW_SHOW);
+        this->show_window(maximized, SW_SHOWNA);
+        this->messages.clear();
+
+        this->show_window(maximized, SW_SHOWMAXIMIZED);
+
+        const std::vector<sent_message> expected{
+            {.window = previous, .message = WM_NCACTIVATE, .w_param = FALSE, .l_param = maximized},
+            {.window = previous, .message = WM_ACTIVATE, .w_param = WA_INACTIVE, .l_param = maximized},
+            {.window = maximized, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = previous},
+            {.window = maximized, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = previous},
+            {.window = previous, .message = WM_KILLFOCUS, .w_param = maximized, .l_param = 0},
+            {.window = maximized, .message = WM_SETFOCUS, .w_param = previous, .l_param = 0},
+        };
+        EXPECT_EQ(expected, this->activation_messages());
+    }
+
+    TEST_F(SetWindowPosActivationTest, AWindowActivatedWhileMinimizedTakesTheFocusWhenItIsRestored)
+    {
+        const auto previous = this->create_window();
+        const auto restored = this->create_window();
+        this->show_window(previous, SW_SHOW);
+        this->show_window(restored, SW_SHOWNA);
+        this->show_window(restored, SW_SHOWMINIMIZED);
+        this->messages.clear();
+
+        this->show_window(restored, SW_RESTORE);
+
+        const std::vector<sent_message> expected{
+            {.window = restored, .message = WM_SETFOCUS, .w_param = 0, .l_param = 0},
+            {.window = restored, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = 0},
+        };
+        EXPECT_EQ(expected, this->activation_messages());
+        EXPECT_EQ(restored, this->thread().focus_window);
+    }
+
+    TEST_F(SetWindowPosActivationTest, ARestoredWindowThatTakesTheForegroundDoesNotNameTheOtherThread)
+    {
+        const auto restored = this->create_window();
+        this->show_window(restored, SW_SHOWMINNOACTIVE);
+        ASSERT_TRUE(this->set_foreground_window(this->create_window_of_another_thread()));
+        this->messages.clear();
+
+        this->show_window(restored, SW_RESTORE);
+
+        const std::vector<sent_message> expected{
+            {.window = restored, .message = WM_ACTIVATEAPP, .w_param = TRUE, .l_param = 0},
+            {.window = restored, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = 0},
+            {.window = restored, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = 0},
+            {.window = restored, .message = WM_SETFOCUS, .w_param = 0, .l_param = 0},
+            {.window = restored, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = 0},
+        };
+        EXPECT_EQ(expected, this->activation_messages());
+        EXPECT_EQ(restored, this->foreground_window());
+    }
+
+    TEST_F(SetWindowPosActivationTest, RestoringAHiddenMinimizedWindowEndsWithAnotherActivateMessage)
+    {
+        const auto restored = this->create_window(WS_POPUP | WS_MINIMIZE);
+
+        this->show_window(restored, SW_RESTORE);
+
+        const sent_message activation{.window = restored, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = 0};
+        EXPECT_EQ(2, std::ranges::count(this->messages, activation));
+        EXPECT_EQ(activation, this->messages.back());
+        EXPECT_EQ(restored, this->thread().focus_window);
+    }
+
+    TEST_F(SetWindowPosActivationTest, SetForegroundWindowSendsTheSameActivationMessagesForAMinimizedWindow)
+    {
+        const auto normal = this->create_window();
+        const auto minimized = this->create_window(WS_POPUP | WS_MINIMIZE);
+        this->show_window(normal, SW_SHOW);
+        this->show_window(minimized, SW_SHOWNA);
+        this->messages.clear();
+
+        EXPECT_TRUE(this->set_foreground_window(minimized));
+        EXPECT_TRUE(this->set_foreground_window(normal));
+
+        const std::vector<sent_message> expected{
+            {.window = normal, .message = WM_NCACTIVATE, .w_param = FALSE, .l_param = minimized},
+            {.window = normal, .message = WM_ACTIVATE, .w_param = WA_INACTIVE, .l_param = minimized},
+            {.window = minimized, .message = WM_NCACTIVATE, .w_param = TRUE | k_minimized_high_word, .l_param = normal},
+            {.window = minimized, .message = WM_ACTIVATE, .w_param = WA_ACTIVE | k_minimized_high_word, .l_param = normal},
+            {.window = normal, .message = WM_KILLFOCUS, .w_param = 0, .l_param = 0},
+            {.window = minimized, .message = WM_NCACTIVATE, .w_param = FALSE | k_minimized_high_word, .l_param = normal},
+            {.window = minimized, .message = WM_ACTIVATE, .w_param = WA_INACTIVE | k_minimized_high_word, .l_param = normal},
+            {.window = normal, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = minimized},
+            {.window = normal, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = minimized},
+            {.window = normal, .message = WM_SETFOCUS, .w_param = 0, .l_param = 0},
+        };
+        EXPECT_EQ(expected, this->activation_messages());
+    }
+
+    TEST_F(SetWindowPosActivationTest, SetForegroundWindowGivesTheFocusToADisabledWindow)
+    {
+        const auto previous = this->create_window();
+        const auto disabled = this->create_window(WS_POPUP | WS_DISABLED);
+        this->show_window(previous, SW_SHOW);
+        this->show_window(disabled, SW_SHOWNA);
+        this->messages.clear();
+
+        EXPECT_TRUE(this->set_foreground_window(disabled));
+
+        EXPECT_EQ(disabled, this->thread().focus_window);
+        EXPECT_TRUE(this->received(previous, WM_KILLFOCUS));
+        EXPECT_TRUE(this->received(disabled, WM_SETFOCUS));
+    }
+
+    TEST_F(SetWindowPosActivationTest, TheFirstActivationNotifiesEveryTopLevelWindowOfTheThread)
+    {
+        const auto oldest = this->create_window();
+        const auto activated = this->create_window();
+        this->create_window(WS_CHILD, oldest);
+        const auto newest = this->create_window();
+
+        this->show_window(activated, SW_SHOW);
+
+        const std::vector<sent_message> expected{
+            {.window = activated, .message = WM_ACTIVATEAPP, .w_param = TRUE, .l_param = 0},
+            {.window = newest, .message = WM_ACTIVATEAPP, .w_param = TRUE, .l_param = 0},
+            {.window = oldest, .message = WM_ACTIVATEAPP, .w_param = TRUE, .l_param = 0},
+            {.window = activated, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = 0},
+            {.window = activated, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = 0},
+            {.window = activated, .message = WM_SETFOCUS, .w_param = 0, .l_param = 0},
+        };
+        EXPECT_EQ(expected, this->activation_messages());
+    }
+
+    TEST_F(SetWindowPosActivationTest, AWindowActivatedBehindAnotherThreadsWindowOnlyRedrawsItsFrameWhenItTakesTheForeground)
+    {
+        const auto window = this->create_window();
+        const auto foreground = this->create_window_of_another_thread();
+        ASSERT_TRUE(this->set_foreground_window(foreground));
+
+        this->show_window(window, SW_SHOW);
+
+        const std::vector<sent_message> activation{
+            {.window = window, .message = WM_ACTIVATEAPP, .w_param = TRUE, .l_param = 0},
+            {.window = window, .message = WM_NCACTIVATE, .w_param = FALSE, .l_param = 0},
+            {.window = window, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = 0},
+            {.window = window, .message = WM_SETFOCUS, .w_param = 0, .l_param = 0},
+        };
+        EXPECT_EQ(activation, this->activation_messages());
+        EXPECT_EQ(foreground, this->foreground_window());
+        this->messages.clear();
+
+        EXPECT_TRUE(this->set_foreground_window(window));
+
+        const std::vector<sent_message> redraw{{.window = window, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = window}};
+        EXPECT_EQ(redraw, this->activation_messages());
+        EXPECT_EQ(window, this->foreground_window());
+    }
+
+    TEST_F(SetWindowPosActivationTest, TakingTheForegroundFromAnotherThreadNamesThatThread)
+    {
+        const auto window = this->create_window();
+        const auto foreground = this->create_window_of_another_thread();
+        ASSERT_TRUE(this->set_foreground_window(foreground));
+
+        EXPECT_TRUE(this->set_foreground_window(window));
+
+        const std::vector<sent_message> expected{
+            {.window = window, .message = WM_ACTIVATEAPP, .w_param = TRUE, .l_param = k_other_thread_id},
+            {.window = window, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = 0},
+            {.window = window, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = 0},
+            {.window = window, .message = WM_SETFOCUS, .w_param = 0, .l_param = 0},
+        };
+        EXPECT_EQ(expected, this->activation_messages());
+        EXPECT_EQ(window, this->foreground_window());
+        const auto* other_thread = this->emu.process.find_thread_by_id(k_other_thread_id);
+        EXPECT_EQ(0u, other_thread->active_window);
+        EXPECT_EQ(0u, other_thread->focus_window);
+    }
+
+    TEST_F(SetWindowPosActivationTest, AWindowThatRefusesToLoseTheActivationTakesTheForegroundFromAnotherThread)
+    {
+        const auto active = this->create_window();
+        const auto requested = this->create_window();
+        ASSERT_TRUE(this->set_foreground_window(this->create_window_of_another_thread()));
+        this->show_window(active, SW_SHOW);
+        this->answers[{active, WM_NCACTIVATE}] = FALSE;
+        this->messages.clear();
+
+        EXPECT_TRUE(this->set_foreground_window(requested));
+
+        const std::vector<sent_message> expected{{.window = active, .message = WM_NCACTIVATE, .w_param = FALSE, .l_param = requested}};
+        EXPECT_EQ(expected, this->activation_messages());
+        EXPECT_EQ(active, this->thread().active_window);
+        EXPECT_EQ(active, this->foreground_window());
+    }
+
+    TEST_F(SetWindowPosActivationTest, AnActivationGoesOnAfterAWindowProcedureActivatesAnotherWindow)
+    {
+        const auto previous = this->create_window();
+        const auto requested = this->create_window();
+        this->show_window(previous, SW_SHOW);
+        this->show_window(requested, SW_SHOWNA);
+        this->messages.clear();
+        this->reactions[{requested, WM_NCACTIVATE}] = [&] { this->set_window_pos(previous, k_keep_place); };
+
+        EXPECT_FALSE(this->set_foreground_window(requested));
+
+        const sent_message activation{.window = requested, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = previous};
+        EXPECT_EQ(activation, this->activation_messages().back());
+        EXPECT_EQ(previous, this->thread().active_window);
+        EXPECT_EQ(previous, this->foreground_window());
+    }
+
+    TEST_F(SetWindowPosActivationTest, AWindowThatIsBeingActivatedIsNotActivatedAgain)
+    {
+        const auto previous = this->create_window();
+        const auto activated = this->create_window();
+        this->show_window(previous, SW_SHOW);
+        this->show_window(activated, SW_SHOWNA);
+        this->messages.clear();
+        this->reactions[{previous, WM_ACTIVATE}] = [&] { this->set_window_pos(activated, k_keep_place); };
+
+        this->set_window_pos(activated, k_keep_place);
+
+        const std::vector<sent_message> expected{
+            {.window = previous, .message = WM_NCACTIVATE, .w_param = FALSE, .l_param = activated},
+            {.window = previous, .message = WM_ACTIVATE, .w_param = WA_INACTIVE, .l_param = activated},
+            {.window = activated, .message = WM_NCACTIVATE, .w_param = TRUE, .l_param = previous},
+            {.window = activated, .message = WM_ACTIVATE, .w_param = WA_ACTIVE, .l_param = previous},
+            {.window = previous, .message = WM_KILLFOCUS, .w_param = activated, .l_param = 0},
+            {.window = activated, .message = WM_SETFOCUS, .w_param = previous, .l_param = 0},
+        };
+        EXPECT_EQ(expected, this->activation_messages());
+    }
+
+    TEST_F(SetWindowPosActivationTest, TheOtherWindowsHearOfTheActivationAfterTheActivatedWindowIsDestroyed)
+    {
+        const auto other = this->create_window();
+        const auto destroyed = this->create_window();
+        this->reactions[{destroyed, WM_ACTIVATEAPP}] = [&] { this->emu.process.windows.erase(destroyed); };
+
+        this->set_foreground_window(destroyed);
+
+        EXPECT_TRUE(this->received(other, WM_ACTIVATEAPP));
     }
 }

@@ -406,10 +406,10 @@ namespace sogen
             set_thread_window_context(c, active_handle, active_window_ptr);
         }
 
-        bool is_application_active(const syscall_context& c)
+        bool holds_foreground(const syscall_context& c)
         {
             const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
-            return foreground != nullptr && !foreground->message_only;
+            return foreground != nullptr && foreground->thread_id == c.thread().id;
         }
 
         // win32kfull's FVisCountable: visible top-level windows that are not minimized. It also counts the desktop window,
@@ -441,28 +441,20 @@ namespace sogen
             }
         }
 
-        // win32kfull's xxxActivateWindow.
-        void activate_window_of_calling_thread(const syscall_context& c, const window& win)
+        // win32kfull's FAllowForegroundActivate.
+        bool use_foreground_right(const syscall_context& c, const window& win)
         {
             auto& thread = c.thread();
             const bool thread_right = std::exchange(thread.foreground_activation_allowed, false);
             const bool hide_right = std::exchange(thread.foreground_activation_allowed_by_hide, false);
             const bool process_right = std::exchange(c.proc.foreground_activation_allowed, false);
-            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
+            if (holds_foreground(c) || (!thread_right && !hide_right && !process_right) || (win.ex_style & WS_EX_NOACTIVATE) != 0)
+            {
+                return false;
+            }
 
-            if (foreground != nullptr && foreground->thread_id == thread.id)
-            {
-                c.win_emu.set_foreground_window(win.handle);
-            }
-            else if ((thread_right || hide_right || process_right) && (win.ex_style & WS_EX_NOACTIVATE) == 0)
-            {
-                thread.foreground_activation_allowed = !has_visible_window(c, thread.id);
-                c.win_emu.set_foreground_window(win.handle);
-            }
-            else
-            {
-                thread.set_active_window(win.handle);
-            }
+            thread.foreground_activation_allowed = !has_visible_window(c, thread.id);
+            return true;
         }
 
         bool is_only_visible_window(const syscall_context& c, const window& win)
@@ -471,22 +463,6 @@ namespace sogen
                        return entry.second.handle != win.handle && entry.second.thread_id == win.thread_id &&
                               counts_as_visible_window(c, entry.second);
                    });
-        }
-
-        // win32kfull's xxxMinMaximizeEx and xxxSwpActivate.
-        void activate_after_min_max_change(const syscall_context& c, const window& win, const bool restored, const bool activates)
-        {
-            auto& thread = c.thread();
-            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
-            const bool in_foreground = foreground != nullptr && foreground->thread_id == thread.id;
-            if (restored && !in_foreground && (activates || thread.active_window == win.handle) && is_only_visible_window(c, win))
-            {
-                c.win_emu.set_foreground_window(win.handle);
-            }
-            else if (activates && thread.active_window != win.handle)
-            {
-                activate_window_of_calling_thread(c, win);
-            }
         }
 
         constexpr uint8_t k_shell_no_show_action = 0xFF;
@@ -897,12 +873,6 @@ namespace sogen
             return 0;
         }
 
-        bool holds_foreground(const syscall_context& c)
-        {
-            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
-            return foreground != nullptr && foreground->thread_id == c.thread().id;
-        }
-
         uint64_t with_minimized_state(const int activation_state, const window& win)
         {
             // Windows passes WS_MINIMIZE as the style's top byte holds it, so a minimized window's high word is 0x20, not 1.
@@ -927,6 +897,36 @@ namespace sogen
             };
         }
 
+        // win32kfull's xxxSetForegroundWindow2 and xxxLocalActivateWindow.
+        void start_top_level_activation(const syscall_context& c, window_activation_data& activation, const window& win,
+                                        const bool takes_foreground)
+        {
+            const auto active = c.thread().active_window;
+            activation = {.window = win.handle, .previous_active = active, .takes_foreground = takes_foreground};
+
+            if (takes_foreground)
+            {
+                if (const auto* foreground = c.proc.windows.get(c.proc.foreground_window))
+                {
+                    activation.previous_foreground_thread = foreground->thread_id;
+                }
+                if (active != 0)
+                {
+                    c.win_emu.set_foreground_window(active, /*update_focus=*/false);
+                }
+            }
+
+            if (active == win.handle)
+            {
+                activation.stage = takes_foreground ? window_activation_stage::refresh_frame : window_activation_stage::idle;
+            }
+            else if (!win.being_activated)
+            {
+                activation.stage = window_activation_stage::deactivate_frame;
+            }
+        }
+
+        // win32kfull's xxxSwpActivate.
         void start_window_activation(const syscall_context& c, window_activation_data& activation, const window& win,
                                      const uint64_t reorder_window_pos)
         {
@@ -939,12 +939,47 @@ namespace sogen
             }
             else if (win.thread_id == thread.id && !win.message_only && thread.active_window != win.handle)
             {
-                activation.window = win.handle;
-                activation.previous_active = thread.active_window;
+                start_top_level_activation(c, activation, win, use_foreground_right(c, win));
                 activation.reorder_window_pos = reorder_window_pos;
-                activation.notifies_application = !is_application_active(c);
-                activation.stage = window_activation_stage::deactivate_frame;
             }
+        }
+
+        // win32kfull's xxxMinMaximizeEx.
+        void start_min_max_activation(const syscall_context& c, window_activation_data& activation, const window& win, const bool restored,
+                                      const bool activates)
+        {
+            const bool is_active = c.thread().active_window == win.handle;
+            if (restored && !holds_foreground(c) && (activates || is_active) && is_only_visible_window(c, win))
+            {
+                // The foreground moves first. The activation that follows still spends the right to take it, but no longer
+                // knows the thread that lost it.
+                if (!is_active)
+                {
+                    (void)use_foreground_right(c, win);
+                }
+                start_top_level_activation(c, activation, win, true);
+                activation.previous_foreground_thread = 0;
+            }
+            else if (activates)
+            {
+                start_window_activation(c, activation, win, 0);
+            }
+        }
+
+        // Windows sends WM_ACTIVATEAPP from the top of the z-order down. Sogen keeps no z-order of top-level windows, but the
+        // activated window is usually on top.
+        std::vector<hwnd> top_level_windows_bottom_up(const syscall_context& c, const hwnd activated)
+        {
+            std::vector<hwnd> handles{};
+            for (const auto& win : c.proc.windows | std::views::values)
+            {
+                if (win.thread_id == c.thread().id && win.parent_handle == c.proc.default_desktop_window_handle.bits)
+                {
+                    handles.push_back(win.handle);
+                }
+            }
+            std::ranges::stable_partition(handles, [&](const hwnd handle) { return handle != activated; });
+            return handles;
         }
 
         std::optional<window_show_step> next_window_activation_step(const syscall_context& c, window_activation_data& activation,
@@ -957,13 +992,13 @@ namespace sogen
 
             while (activation.stage != window_activation_stage::idle)
             {
-                const auto* win = c.proc.windows.get(activation.window);
+                auto* win = c.proc.windows.get(activation.window);
                 const auto* previous = c.proc.windows.get(activation.previous_active);
                 if (previous && previous->thread_id != thread.id)
                 {
                     previous = nullptr;
                 }
-                if (!win)
+                if (!win && activation.application_windows.empty())
                 {
                     activation.stage = window_activation_stage::idle;
                     break;
@@ -974,6 +1009,10 @@ namespace sogen
                 case window_activation_stage::notify_child:
                     activation.stage = window_activation_stage::idle;
                     return step(win->handle, WM_CHILDACTIVATE, 0, 0);
+
+                case window_activation_stage::refresh_frame:
+                    activation.stage = window_activation_stage::idle;
+                    return step(win->handle, WM_NCACTIVATE, TRUE, win->handle);
 
                 case window_activation_stage::deactivate_frame:
                     if (previous)
@@ -993,6 +1032,8 @@ namespace sogen
                     activation.stage = window_activation_stage::change_active_window;
                     if (previous)
                     {
+                        activation.marks_window = true;
+                        win->being_activated = true;
                         return step(previous->handle, WM_ACTIVATE, with_minimized_state(WA_INACTIVE, *previous), win->handle);
                     }
                     break;
@@ -1003,10 +1044,17 @@ namespace sogen
                         activation.stage = window_activation_stage::idle;
                         break;
                     }
-                    activation.previous_focus = thread.focus_window;
-                    activate_window_of_calling_thread(c, *win);
-                    // xxxLocalActivateWindow moves the focus only after the activation messages.
-                    thread.set_focus_window(activation.previous_focus);
+                    activation.marks_window = true;
+                    win->being_activated = true;
+                    if (holds_foreground(c) || (activation.takes_foreground && activation.previous_active == 0))
+                    {
+                        c.win_emu.set_foreground_window(win->handle, /*update_focus=*/false);
+                    }
+                    thread.set_active_window(win->handle, /*update_focus=*/false);
+                    if (activation.previous_active == 0)
+                    {
+                        activation.application_windows = top_level_windows_bottom_up(c, win->handle);
+                    }
                     activation.stage =
                         activation.reorder_window_pos != 0 ? window_activation_stage::reorder : window_activation_stage::notify_application;
                     break;
@@ -1015,13 +1063,20 @@ namespace sogen
                     activation.stage = window_activation_stage::notify_application;
                     return step(win->handle, WM_WINDOWPOSCHANGING, 0, activation.reorder_window_pos);
 
-                case window_activation_stage::notify_application:
-                    activation.stage = window_activation_stage::activate_frame;
-                    if (activation.notifies_application)
+                case window_activation_stage::notify_application: {
+                    if (activation.application_windows.empty())
                     {
-                        return step(win->handle, WM_ACTIVATEAPP, TRUE, 0);
+                        activation.stage = window_activation_stage::activate_frame;
+                        break;
+                    }
+                    const auto* recipient = c.proc.windows.get(activation.application_windows.back());
+                    activation.application_windows.pop_back();
+                    if (recipient && recipient->thread_id == thread.id)
+                    {
+                        return step(recipient->handle, WM_ACTIVATEAPP, TRUE, activation.previous_foreground_thread);
                     }
                     break;
+                }
 
                 case window_activation_stage::activate_frame:
                     activation.stage = window_activation_stage::activate;
@@ -1066,6 +1121,10 @@ namespace sogen
                 }
             }
 
+            if (auto* win = c.proc.windows.get(activation.window); win && std::exchange(activation.marks_window, false))
+            {
+                win->being_activated = false;
+            }
             return std::nullopt;
         }
 
@@ -1969,7 +2028,32 @@ namespace sogen
                 data.show_command_after_activation.reset();
             }
 
-            return window_show_orchestrator{data, c}.advance();
+            if (auto step = window_show_orchestrator{data, c}.advance())
+            {
+                return step;
+            }
+
+            const auto* win = c.proc.windows.get(data.handle);
+            if (!win || !std::exchange(data.finishes_restore, false))
+            {
+                return std::nullopt;
+            }
+
+            // win32kfull's xxxMinMaximizeEx.
+            auto& thread = c.thread();
+            if (thread.active_window == win->handle && thread.focus_window != win->handle &&
+                (win->style & (WS_MINIMIZE | WS_DISABLED)) == 0)
+            {
+                data.activation = {
+                    .window = win->handle,
+                    .previous_focus = thread.focus_window,
+                    .next_focus = win->handle,
+                    .stage = window_activation_stage::kill_focus,
+                };
+                thread.set_focus_window(win->handle);
+            }
+            data.message_queue.push_back({.message = WM_ACTIVATE, .wParam = WA_ACTIVE, .lParam = 0});
+            return next_show_step(c, data, last_result);
         }
 
         BOOL advance_window_show(const syscall_context& c, window_show_state& state, const lresult last_result)
@@ -1998,12 +2082,13 @@ namespace sogen
             const bool want_visible = cmd_show != SW_HIDE;
             const bool was_visible = (win.style & WS_VISIBLE) != 0;
             const bool is_child = (win.style & WS_CHILD) != 0 && (win.style & WS_POPUP) == 0;
+            const bool was_minimized = (win.style & WS_MINIMIZE) != 0;
+            const bool activates = activate_window && !win.message_only;
 
             if (want_visible == was_visible)
             {
                 const bool counted = counts_as_visible_window(c, win);
                 const auto min_max = win.style & (WS_MINIMIZE | WS_MAXIMIZE);
-                const bool activates = activate_window && !win.message_only;
                 update_min_max_style(win, cmd_show);
                 win.guest.access([&](USER_WINDOW& guest_win) { guest_win.dwStyle = win.style; });
                 if (!counted)
@@ -2012,14 +2097,15 @@ namespace sogen
                 }
                 if ((win.style & (WS_MINIMIZE | WS_MAXIMIZE)) != min_max)
                 {
-                    const bool restored = (min_max & WS_MINIMIZE) != 0 && (win.style & WS_MINIMIZE) == 0 && !is_child;
-                    activate_after_min_max_change(c, win, restored, activates);
+                    const bool restored = was_minimized && (win.style & WS_MINIMIZE) == 0 && !is_child;
+                    start_min_max_activation(c, data.activation, win, restored, activates);
+                    data.handle = win.handle;
+                    data.finishes_restore = restored && activates;
                 }
-                return false;
+                return data.activation.stage != window_activation_stage::idle || data.finishes_restore;
             }
 
-            const bool activates_before_show =
-                want_visible && activate_window && !win.message_only && activates_before_visible(c, win, cmd_show);
+            const bool activates_before_show = want_visible && activates && activates_before_visible(c, win, cmd_show);
 
             uint32_t visibility_flags{};
             if (want_visible)
@@ -2074,6 +2160,7 @@ namespace sogen
                 else
                 {
                     show_hidden_window(c, win, cmd_show);
+                    data.finishes_restore = was_minimized && (win.style & WS_MINIMIZE) == 0 && !is_child && activates;
                 }
             }
             else
@@ -2603,24 +2690,6 @@ namespace sogen
             {
                 item.text = read_menu_item_text(c, mi, item_text);
             }
-        }
-
-        bool focus_is_within_target(const process_context& proc, hwnd focused, const hwnd target)
-        {
-            for (size_t depth = 0; focused && depth < proc.windows.size(); ++depth)
-            {
-                if (focused == target)
-                {
-                    return true;
-                }
-                const auto* win = proc.windows.get(focused);
-                if (!win || proc.is_surface_root(*win))
-                {
-                    break;
-                }
-                focused = win->parent_handle;
-            }
-            return false;
         }
 
     }
@@ -8028,104 +8097,15 @@ namespace sogen
             return advance_deferred_window_positions(c, state, c.get_callback_result<lresult>());
         }
 
-        BOOL continue_foreground_activation(const syscall_context& c, foreground_activation_state state)
+        BOOL continue_foreground_activation(const syscall_context& c, foreground_activation_state& state, const lresult last_result)
         {
-            using phase = foreground_activation_state::phase;
-
-            const auto send = [&](const window* win, const UINT message, const wparam w_param, const lparam l_param = 0) {
-                if (!win || win->thread_id != c.thread().id)
-                {
-                    return false;
-                }
-                dispatch_window_message(c, callback_id::NtUserSetForegroundWindow, std::move(state), *win, message, w_param, l_param);
-                return true;
-            };
-
-            const auto window_activation_word = [&](const window& win, const uint32_t action) {
-                return action | ((win.style & WS_MINIMIZE) != 0 ? 0x10000u : 0u);
-            };
-
-            while (const auto* target = c.proc.windows.get(state.target))
+            if (const auto step = next_window_activation_step(c, state.activation, last_result))
             {
-                const bool changing_foreground = state.next == phase::deactivate_window || state.next == phase::change_foreground;
-                const auto expected = changing_foreground ? state.previous : state.target;
-                if (c.proc.foreground_window != expected)
-                {
-                    return c.proc.foreground_window == state.target;
-                }
-
-                switch (state.next)
-                {
-                case phase::deactivate_window:
-                    state.next = phase::change_foreground;
-                    if (const auto* previous = c.proc.windows.get(state.previous);
-                        previous && send(previous, WM_ACTIVATE, window_activation_word(*previous, WA_INACTIVE), state.target))
-                    {
-                        return FALSE;
-                    }
-                    break;
-                case phase::change_foreground:
-                    c.win_emu.set_foreground_window(state.target, /*update_focus=*/false);
-                    state.next = phase::activate_application;
-                    break;
-                case phase::activate_application: {
-                    if (state.app_windows.empty())
-                    {
-                        state.next = phase::activate_frame;
-                        break;
-                    }
-                    const auto recipient = state.app_windows.back();
-                    state.app_windows.pop_back();
-                    if (send(c.proc.windows.get(recipient), WM_ACTIVATEAPP, TRUE))
-                    {
-                        return FALSE;
-                    }
-                    break;
-                }
-                case phase::activate_frame:
-                    state.next = phase::activate_window;
-                    if (send(target, WM_NCACTIVATE, TRUE, state.previous))
-                    {
-                        return FALSE;
-                    }
-                    break;
-                case phase::activate_window:
-                    state.next = phase::change_focus;
-                    if (send(target, WM_ACTIVATE, window_activation_word(*target, WA_ACTIVE), state.previous))
-                    {
-                        return FALSE;
-                    }
-                    break;
-                case phase::change_focus: {
-                    if ((target->style & (WS_MINIMIZE | WS_DISABLED)) != 0)
-                    {
-                        return TRUE;
-                    }
-                    if (focus_is_within_target(c.proc, c.thread().focus_window, state.target))
-                    {
-                        return TRUE;
-                    }
-                    state.previous_focus = c.thread().focus_window;
-                    c.thread().set_focus_window(state.target);
-                    state.next = phase::notify_focus;
-                    if (send(c.proc.windows.get(state.previous_focus), WM_KILLFOCUS, state.target))
-                    {
-                        return FALSE;
-                    }
-                    break;
-                }
-                case phase::notify_focus:
-                    state.next = phase::done;
-                    if (c.thread().focus_window == state.target && send(target, WM_SETFOCUS, state.previous_focus))
-                    {
-                        return FALSE;
-                    }
-                    break;
-                case phase::done:
-                    return TRUE;
-                }
+                dispatch_window_step(c, callback_id::NtUserSetForegroundWindow, std::move(state), *step);
+                return {};
             }
-            return FALSE;
+
+            return state.activation.takes_foreground || c.thread().active_window == state.activation.window ? TRUE : FALSE;
         }
 
         BOOL handle_NtUserSetForegroundWindow(const syscall_context& c, const hwnd window_handle)
@@ -8137,66 +8117,43 @@ namespace sogen
                 return FALSE;
             }
 
-            if (win->message_only || ((win->style & WS_CHILD) != 0 && (win->style & WS_POPUP) == 0))
+            if (win->message_only || is_child_window(*win))
             {
                 return FALSE;
             }
 
-            const auto previous = c.proc.foreground_window;
-            if (previous == window_handle)
+            if (c.proc.foreground_window == window_handle)
             {
                 c.win_emu.cancel_input_activations();
                 return TRUE;
             }
 
-            const auto* foreground = c.proc.windows.get(previous);
-            if (!foreground || foreground->thread_id != win->thread_id)
+            const auto* foreground = c.proc.windows.get(c.proc.foreground_window);
+            const bool takes_foreground = !foreground || foreground->thread_id != win->thread_id;
+            if (takes_foreground)
             {
                 c.thread().foreground_activation_allowed = false;
                 c.thread().foreground_activation_allowed_by_hide = false;
                 c.proc.foreground_activation_allowed = false;
             }
 
-            // TODO: Queue activation, deactivation, and focus notifications on the threads that own the windows.
-            //       When either window belongs to a thread other than the caller, we currently update the foreground,
-            //       active window, and focus state immediately.
-            if (win->thread_id != c.thread().id || (foreground && foreground->thread_id != c.thread().id))
+            // TODO: Queue the activation of another thread's window, and the deactivation of a thread that loses the
+            //       foreground, on those threads. We currently update their foreground, active window and focus immediately.
+            if (win->thread_id != c.thread().id)
             {
                 c.win_emu.set_foreground_window(window_handle);
                 return TRUE;
             }
 
             foreground_activation_state state{};
-            state.target = window_handle;
-            state.previous = previous;
-            if (foreground)
-            {
-                dispatch_window_message(c, callback_id::NtUserSetForegroundWindow, std::move(state), *foreground, WM_NCACTIVATE, FALSE,
-                                        window_handle);
-                return FALSE;
-            }
-
-            for (const auto& candidate : c.proc.windows | std::views::values)
-            {
-                const bool is_child = (candidate.style & WS_CHILD) != 0 && (candidate.style & WS_POPUP) == 0;
-                if (candidate.thread_id == c.thread().id && !candidate.message_only && !is_child &&
-                    candidate.handle != c.proc.default_desktop_window_handle.bits)
-                {
-                    state.app_windows.push_back(candidate.handle);
-                }
-            }
-            state.next = foreground_activation_state::phase::change_foreground;
-            return continue_foreground_activation(c, std::move(state));
+            start_top_level_activation(c, state.activation, *win, takes_foreground);
+            return continue_foreground_activation(c, state, 0);
         }
 
         BOOL completion_NtUserSetForegroundWindow(const syscall_context& c)
         {
-            auto& state = c.get_completion_state<foreground_activation_state>();
-            if (state.next == foreground_activation_state::phase::deactivate_window && !c.get_callback_result<uint64_t>())
-            {
-                return FALSE;
-            }
-            return continue_foreground_activation(c, std::move(state));
+            return continue_foreground_activation(c, c.get_completion_state<foreground_activation_state>(),
+                                                  c.get_callback_result<lresult>());
         }
 
         hwnd find_foreground_window(const syscall_context& c)

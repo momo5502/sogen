@@ -2338,9 +2338,11 @@ namespace sogen
         const auto* previous_window = this->process.windows.get(previous);
         const auto* new_window = this->process.windows.get(window);
 
+        const bool changes_thread = !previous_window || !new_window || previous_window->thread_id != new_window->thread_id;
+
         // Windows clears the cursor clip when the foreground moves to another thread's input queue (win32kfull's
         // xxxSetForegroundWindow2 and xxxProcessActivationEvent).
-        if (!previous_window || !new_window || previous_window->thread_id != new_window->thread_id)
+        if (changes_thread)
         {
             this->process.cursor_clip.reset();
         }
@@ -2349,7 +2351,7 @@ namespace sogen
         {
             if (auto* owner = get_thread_by_id(this->process, previous_window->thread_id); owner && owner->active_window == previous)
             {
-                owner->set_active_window(0, update_focus);
+                owner->set_active_window(0, update_focus || changes_thread);
             }
         }
 

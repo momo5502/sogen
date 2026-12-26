@@ -560,6 +560,7 @@ namespace sogen
         bool message_only{};
         bool unicode_proc{};
         bool pointer_device_notifications_registered{};
+        bool being_activated{};
 
         window(memory_interface& memory)
             : user_object(memory)
@@ -706,6 +707,7 @@ namespace sogen
             buffer.write(this->message_only);
             buffer.write(this->unicode_proc);
             buffer.write(this->pointer_device_notifications_registered);
+            buffer.write(this->being_activated);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
@@ -741,6 +743,7 @@ namespace sogen
             buffer.read(this->message_only);
             buffer.read(this->unicode_proc);
             buffer.read(this->pointer_device_notifications_registered);
+            buffer.read(this->being_activated);
         }
     };
 
