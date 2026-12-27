@@ -76,7 +76,7 @@ namespace sogen::sxs
             }
             if (section->view_storage_id != 0)
             {
-                const auto* storage = win_emu.process.section_views.storage_memory(section->view_storage_id);
+                const auto storage = win_emu.process.section_views.storage_data(section->view_storage_id);
                 if (!storage || contents.size() > storage->size())
                 {
                     return false;

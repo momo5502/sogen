@@ -1,5 +1,7 @@
 #include "std_include.hpp"
 
+#include <array>
+
 namespace sogen::syscalls
 {
     NTSTATUS handle_NtCreateSection(const syscall_context& c, emulator_object<handle> section_handle, ACCESS_MASK desired_access,
@@ -295,6 +297,173 @@ namespace sogen::test
         {
             ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtUnmapViewOfSection(this->context(), CURRENT_PROCESS, view));
         }
+    }
+
+    TEST_F(SectionViewLifetimeTest, SnapshotRestoresZeroBlocksAndPartialTailsThroughAliases)
+    {
+        constexpr size_t block_size = 0x10000;
+        constexpr size_t size = 2 * block_size + 0x1000;
+        const auto section = this->create_section(size);
+        const auto whole = this->map_view(section, 0, size);
+        const auto alias = this->map_view(section, block_size, size - block_size);
+        const std::vector<uint8_t> initial(size, 0);
+        this->emu->memory.write_memory(whole, initial.data(), initial.size());
+        this->emu->memory.write_memory<uint8_t>(whole + block_size - 1, 0x42);
+
+        this->emu->save_snapshot();
+        for (const auto offset : {size_t{0}, block_size - 1, block_size, 2 * block_size - 1, size - 1})
+        {
+            this->emu->memory.write_memory<uint8_t>(whole + offset, 0x99);
+        }
+        this->emu->restore_snapshot();
+
+        auto expected = initial;
+        expected[block_size - 1] = 0x42;
+        std::vector<uint8_t> restored(size);
+        this->emu->memory.read_memory(whole, restored.data(), restored.size());
+        EXPECT_EQ(restored, expected);
+        EXPECT_EQ(this->emu->memory.read_memory<uint8_t>(alias), 0);
+        EXPECT_EQ(this->emu->memory.read_memory<uint8_t>(alias + block_size + 0xFFF), 0);
+
+        this->emu->memory.write_memory<uint8_t>(alias + block_size + 0xFFF, 0x77);
+        this->emu->restore_snapshot();
+        EXPECT_EQ(this->emu->memory.read_memory<uint8_t>(whole + size - 1), 0);
+    }
+
+    TEST_F(SectionViewLifetimeTest, SnapshotRestoresBackingAfterATemporaryViewIsUnmapped)
+    {
+        const auto section = this->create_section();
+        const auto before = this->map_view(section);
+        this->emu->memory.write_memory<uint32_t>(before, 0x12345678);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtUnmapViewOfSection(this->context(), CURRENT_PROCESS, before));
+
+        this->emu->save_snapshot();
+        for (size_t iteration = 0; iteration < 2; ++iteration)
+        {
+            const auto temporary = this->map_view(section);
+            this->emu->memory.write_memory<uint32_t>(temporary, 0xDEADBEEF);
+            ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtUnmapViewOfSection(this->context(), CURRENT_PROCESS, temporary));
+            this->emu->restore_snapshot();
+
+            const auto restored = this->map_view(section);
+            EXPECT_EQ(this->emu->memory.read_memory<uint32_t>(restored), 0x12345678u);
+            ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtUnmapViewOfSection(this->context(), CURRENT_PROCESS, restored));
+        }
+    }
+
+    TEST_F(SectionViewLifetimeTest, SnapshotRestoresUnviewedFileStorageAfterFileWritesAndGrowth)
+    {
+        constexpr size_t size = 0x11000;
+        utils::shared_host_buffer backing{size};
+        backing.data()[0] = 0x42;
+        backing.data()[size - 1] = 0x24;
+        const file_identity file{};
+        auto& views = this->emu->process.section_views;
+        const auto storage_id = views.adopt_file_storage(std::move(backing), file, u"cached.bin", {.size = size});
+        this->emu->save_snapshot();
+
+        const std::array<std::byte, 1> changed{std::byte{0x99}};
+        for (const auto offset : {size_t{0}, size - 1})
+        {
+            views.write_file_storage(file, offset, changed, {.size = size});
+            this->emu->restore_snapshot();
+            const auto data = views.storage_data(storage_id);
+            ASSERT_TRUE(data.has_value());
+            EXPECT_EQ(data->front(), 0x42);
+            EXPECT_EQ(data->back(), 0x24);
+        }
+
+        views.grow_storage(this->emu->memory, storage_id, utils::shared_host_buffer{2 * size});
+        this->emu->restore_snapshot();
+        const auto data = views.storage_data(storage_id);
+        ASSERT_TRUE(data.has_value());
+        ASSERT_EQ(data->size(), size);
+        EXPECT_EQ(data->front(), 0x42);
+        EXPECT_EQ(data->back(), 0x24);
+    }
+
+    TEST_F(SectionViewLifetimeTest, SnapshotRestoresUnviewedNamedStorageAfterExternalWrites)
+    {
+        auto backing = utils::shared_host_buffer::create_named(section_size);
+        if (backing.name().empty())
+        {
+            GTEST_SKIP() << "This host has no named shared memory";
+        }
+        auto external = utils::shared_host_buffer::open_named(backing.name(), section_size);
+        ASSERT_TRUE(external.has_value());
+        backing.data()[0] = 0x42;
+        auto& views = this->emu->process.section_views;
+        const auto storage_id = views.adopt_storage(std::move(backing));
+        this->emu->save_snapshot();
+
+        for (size_t iteration = 0; iteration < 2; ++iteration)
+        {
+            external->data()[0] = 0x99;
+            external->data()[section_size - 1] = 0x99;
+            this->emu->restore_snapshot();
+            const auto data = views.storage_data(storage_id);
+            ASSERT_TRUE(data.has_value());
+            EXPECT_EQ(data->front(), 0x42);
+            EXPECT_EQ(data->back(), 0);
+            EXPECT_EQ(external->data()[0], 0x42);
+        }
+    }
+
+    TEST_F(SectionViewLifetimeTest, StateFileRestoreDoesNotTrustSnapshotCleanMarkers)
+    {
+        auto& views = this->emu->process.section_views;
+        utils::shared_host_buffer original{section_size};
+        original.data()[0] = 0x42;
+        const auto storage_id = views.adopt_storage(std::move(original));
+        utils::buffer_serializer snapshot{};
+        views.serialize(snapshot, this->emu->memory);
+        views.capture_snapshot();
+
+        section_view_manager different{};
+        utils::shared_host_buffer changed{section_size};
+        changed.data()[0] = 0x99;
+        ASSERT_EQ(different.adopt_storage(std::move(changed)), storage_id);
+        utils::buffer_serializer state{};
+        different.serialize(state, this->emu->memory);
+        utils::buffer_deserializer state_buffer{state};
+        views.deserialize(state_buffer);
+        ASSERT_EQ(views.storage_data(storage_id)->front(), 0x99);
+
+        utils::buffer_deserializer snapshot_buffer{snapshot};
+        views.deserialize(snapshot_buffer, true);
+        ASSERT_EQ(views.storage_data(storage_id)->front(), 0x42);
+    }
+
+    TEST_F(SectionViewLifetimeTest, InterruptedSnapshotRestoreKeepsTheBackingDirtyForRetry)
+    {
+        constexpr size_t block_size = 0x10000;
+        constexpr size_t size = block_size + 0x1000;
+        auto& views = this->emu->process.section_views;
+        utils::shared_host_buffer backing{size};
+        backing.data()[0] = 0x42;
+        std::memset(backing.data() + block_size, 0x24, size - block_size);
+        const file_identity file{};
+        const auto storage_id = views.adopt_file_storage(std::move(backing), file, u"cached.bin", {.size = size});
+        utils::buffer_serializer snapshot{};
+        views.serialize(snapshot, this->emu->memory);
+        views.capture_snapshot();
+
+        const std::array<std::byte, 1> changed{std::byte{0x99}};
+        views.write_file_storage(file, 0, changed, {.size = size});
+        views.write_file_storage(file, size - 1, changed, {.size = size});
+        const auto& saved = snapshot.get_buffer();
+        const std::vector<std::byte> tail(size - block_size, std::byte{0x24});
+        const auto payload = std::search(saved.begin(), saved.end(), tail.begin(), tail.end());
+        ASSERT_NE(payload, saved.end());
+        const auto truncated_size = static_cast<size_t>(payload - saved.begin()) + tail.size() - 1;
+        utils::buffer_deserializer truncated{std::span(saved).first(truncated_size)};
+        EXPECT_THROW(views.deserialize(truncated, true), std::runtime_error);
+        ASSERT_EQ(views.storage_data(storage_id)->back(), 0x99);
+
+        utils::buffer_deserializer retry{snapshot};
+        views.deserialize(retry, true);
+        EXPECT_EQ(views.storage_data(storage_id)->front(), 0x42);
+        EXPECT_EQ(views.storage_data(storage_id)->back(), 0x24);
     }
 
     TEST_F(SectionViewLifetimeTest, OverlappingViewsSurviveASnapshot)

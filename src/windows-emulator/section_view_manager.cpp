@@ -2,11 +2,20 @@
 #include "section_view_manager.hpp"
 #include "memory_manager.hpp"
 
+#include <array>
+#include <cstring>
+
 namespace sogen
 {
     namespace
     {
         constexpr size_t snapshot_block_size = 0x10000;
+
+        bool is_zero_block(const std::span<const uint8_t> block)
+        {
+            static constexpr std::array<uint8_t, snapshot_block_size> zero_block{};
+            return std::memcmp(block.data(), zero_block.data(), block.size()) == 0;
+        }
     }
 
     uint64_t section_view_manager::create_storage(const size_t size, const bool shareable)
@@ -133,6 +142,7 @@ namespace sogen
         }
 
         stored.memory = std::move(larger);
+        stored.snapshot_dirty = true;
     }
 
     void section_view_manager::write_file_storage(const file_identity& file, const uint64_t offset, const std::span<const std::byte> data,
@@ -148,6 +158,7 @@ namespace sogen
         {
             const auto size = std::min(static_cast<uint64_t>(data.size()), entry->second.memory.size() - offset);
             std::memcpy(entry->second.memory.data() + offset, data.data(), static_cast<size_t>(size));
+            entry->second.snapshot_dirty = true;
         }
         entry->second.stamp = stamp;
     }
@@ -172,14 +183,24 @@ namespace sogen
 
     size_t section_view_manager::storage_size(const uint64_t storage_id) const
     {
-        const auto* memory = this->storage_memory(storage_id);
-        return memory ? memory->size() : 0;
+        const auto entry = this->storages_.find(storage_id);
+        return entry == this->storages_.end() ? 0 : entry->second.memory.size();
     }
 
-    const utils::shared_host_buffer* section_view_manager::storage_memory(const uint64_t storage_id) const
+    std::optional<std::span<const uint8_t>> section_view_manager::storage_data(const uint64_t storage_id) const
     {
         const auto entry = this->storages_.find(storage_id);
-        return entry == this->storages_.end() ? nullptr : &entry->second.memory;
+        if (entry == this->storages_.end())
+        {
+            return std::nullopt;
+        }
+        return std::span<const uint8_t>{entry->second.memory.data(), entry->second.memory.size()};
+    }
+
+    std::string_view section_view_manager::storage_name(const uint64_t storage_id) const
+    {
+        const auto entry = this->storages_.find(storage_id);
+        return entry == this->storages_.end() ? std::string_view{} : entry->second.memory.name();
     }
 
     uint64_t section_view_manager::map_view(memory_manager& memory, const uint64_t storage_id, const uint64_t offset, const size_t size,
@@ -241,6 +262,7 @@ namespace sogen
         }
 
         ++entry->second.references;
+        entry->second.snapshot_dirty = true;
         if (!file_name.empty())
         {
             memory.set_region_mapped_filename(address, std::move(file_name));
@@ -334,7 +356,7 @@ namespace sogen
             for (size_t offset = 0; offset < stored.memory.size(); offset += snapshot_block_size)
             {
                 const auto block = std::span(stored.memory.data() + offset, std::min(snapshot_block_size, stored.memory.size() - offset));
-                if (std::ranges::any_of(block, [](const uint8_t value) { return value != 0; }))
+                if (!is_zero_block(block))
                 {
                     written_blocks.push_back(offset);
                 }
@@ -355,8 +377,25 @@ namespace sogen
         }
     }
 
-    void section_view_manager::deserialize(utils::buffer_deserializer& buffer)
+    void section_view_manager::capture_snapshot()
     {
+        for (auto& stored : this->storages_ | std::views::values)
+        {
+            stored.snapshot_dirty = !stored.memory.name().empty();
+        }
+        for (const auto& mapped : this->views_ | std::views::values)
+        {
+            this->storages_.at(mapped.storage_id).snapshot_dirty = true;
+        }
+    }
+
+    void section_view_manager::deserialize(utils::buffer_deserializer& buffer, const bool is_snapshot)
+    {
+        std::map<uint64_t, storage> previous{};
+        if (is_snapshot)
+        {
+            previous = std::move(this->storages_);
+        }
         this->views_.clear();
         this->storages_.clear();
         this->file_storages_.clear();
@@ -376,7 +415,10 @@ namespace sogen
             buffer.read(stored.stamp.size);
             buffer.read(stored.stamp.write_time);
             const auto size = buffer.read<size_t>();
-            stored.memory = utils::shared_host_buffer{size};
+            const auto existing = previous.find(id);
+            const bool reused = existing != previous.end() && existing->second.memory.size() == size;
+            const bool restore_data = !reused || existing->second.snapshot_dirty;
+            stored.memory = reused ? std::move(existing->second.memory) : utils::shared_host_buffer{size};
             stored.references = references;
             if (stored.file)
             {
@@ -388,14 +430,38 @@ namespace sogen
                 this->kept_bytes_ += size;
             }
 
+            const auto clear_zero_range = [&](const size_t start, const size_t end) {
+                if (!reused || !restore_data)
+                {
+                    return;
+                }
+                for (auto offset = start; offset < end; offset += snapshot_block_size)
+                {
+                    const auto length = std::min(snapshot_block_size, end - offset);
+                    auto block = std::span(stored.memory.data() + offset, length);
+                    if (!is_zero_block(block))
+                    {
+                        std::memset(block.data(), 0, length);
+                    }
+                }
+            };
+            size_t cursor = 0;
             for (const auto offset : buffer.read_vector<uint64_t>())
             {
                 if (offset >= size)
                 {
                     throw std::runtime_error("Saved section memory block lies outside its section");
                 }
-                buffer.read(stored.memory.data() + offset, std::min(snapshot_block_size, static_cast<size_t>(size - offset)));
+                clear_zero_range(cursor, static_cast<size_t>(offset));
+                const auto data = buffer.read_data(std::min(snapshot_block_size, static_cast<size_t>(size - offset)));
+                if (restore_data && (!reused || std::memcmp(stored.memory.data() + offset, data.data(), data.size()) != 0))
+                {
+                    std::memcpy(stored.memory.data() + offset, data.data(), data.size());
+                }
+                cursor = std::max(cursor, static_cast<size_t>(offset) + data.size());
             }
+            clear_zero_range(cursor, size);
+            stored.snapshot_dirty = !is_snapshot || !stored.memory.name().empty();
         }
 
         buffer.read_map(this->views_);
@@ -421,6 +487,7 @@ namespace sogen
             {
                 throw std::runtime_error("Section view does not fit its saved section memory");
             }
+            stored->second.snapshot_dirty = true;
         }
     }
 
