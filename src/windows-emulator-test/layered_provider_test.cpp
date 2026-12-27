@@ -438,6 +438,17 @@ namespace sogen::test
         EXPECT_EQ("lower contents", read_host_file(this->lower() / "file.txt"));
     }
 
+    TEST_F(LayeredProviderTest, ALinkOntoItselfKeepsOpenHandlesUsable)
+    {
+        const auto provider = this->make_provider();
+        const auto result = provider->open(guest({u"file.txt"}), u"r+b");
+        ASSERT_TRUE(result.file);
+
+        EXPECT_EQ(STATUS_SUCCESS, provider->link(guest({u"file.txt"}), guest({u"file.txt"}), true));
+        EXPECT_FALSE(std::filesystem::exists(this->upper() / "file.txt"));
+        EXPECT_EQ(5u, write_text(*result.file, "LOWER"));
+    }
+
     TEST_F(LayeredProviderTest, ALinkReplacesALowerFileOnlyWhenAsked)
     {
         const auto provider = this->make_provider();

@@ -1006,7 +1006,8 @@ namespace sogen
             return STATUS_ACCESS_DENIED;
         }
 
-        if (!this->stat(existing))
+        const auto source = this->stat(existing);
+        if (!source)
         {
             return STATUS_OBJECT_NAME_NOT_FOUND;
         }
@@ -1015,6 +1016,12 @@ namespace sogen
         if (replaced && !replace_if_exists)
         {
             return STATUS_OBJECT_NAME_COLLISION;
+        }
+
+        // Nothing changes, so open handles must keep their generation.
+        if (replaced && to_file_number(*replaced) == to_file_number(*source))
+        {
+            return STATUS_SUCCESS;
         }
 
         if (const auto status = this->create_upper_parents(name); status != STATUS_SUCCESS)

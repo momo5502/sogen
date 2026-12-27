@@ -341,6 +341,19 @@ namespace sogen::test
         EXPECT_EQ(before, identity(second));
     }
 
+    TEST_F(FileSystemTest, AHandleStaysOnItsPathWhenTheFileIsCopiedUp)
+    {
+        const windows_path original{'c', {u"x.txt"}};
+        file_system fs{this->root, filesystem_mode::copy_on_write, this->root / "layer"};
+        const guest_file file{fs, original, u"rb", fs.open_read(original).file};
+
+        ASSERT_EQ(STATUS_SUCCESS, fs.link(original, windows_path{'c', {u"second.txt"}}, false));
+        EXPECT_TRUE(file.is_path_current());
+
+        ASSERT_EQ(STATUS_SUCCESS, fs.remove(original));
+        EXPECT_FALSE(file.is_path_current());
+    }
+
     TEST_F(FileSystemTest, ReadOnlyFileMountOverridesDownloadedAndCopyOnWriteVersions)
     {
         const auto layer = this->root / "layer";

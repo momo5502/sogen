@@ -78,6 +78,7 @@ namespace sogen
         NTSTATUS remove(const windows_path& path);
 
         std::shared_ptr<file_state> open_file_state(const windows_path& path);
+        bool is_open(const windows_path& path) const;
         bool is_delete_pending(const windows_path& path) const;
         bool close_file_state(const windows_path& path, const std::shared_ptr<file_state>& state, uint64_t posix_owner);
 

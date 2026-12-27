@@ -5,6 +5,9 @@ namespace sogen::syscalls
     NTSTATUS handle_NtSetInformationFile(const syscall_context& c, handle file_handle,
                                          emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block, uint64_t file_information,
                                          ULONG length, FILE_INFORMATION_CLASS info_class);
+    NTSTATUS handle_NtQueryInformationFile(const syscall_context& c, handle file_handle,
+                                           emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
+                                           uint64_t file_information, uint32_t length, uint32_t info_class);
     NTSTATUS handle_NtClose(const syscall_context& c, handle h);
 }
 
@@ -31,13 +34,27 @@ namespace sogen::test
                 this->emu.file_sys.map(windows_path{'x', {}}, this->directory, filesystem_mode::read_write);
                 this->storage = this->emu.memory.allocate_memory(0x1000, memory_permission::read_write);
 
-                const windows_path source{'x', {u"source.txt"}};
+                this->source_handle = this->open(u"source.txt");
+                ASSERT_TRUE(this->emu.process.files.get(this->source_handle)->handle);
+            }
+
+            handle open(const std::u16string_view name)
+            {
+                const windows_path path{'x', {std::u16string(name)}};
                 file f{};
-                f.name = source.u16string();
+                f.name = path.u16string();
                 f.access_mask = DELETE;
-                f.handle = guest_file{this->emu.file_sys, source, u"rb", this->emu.file_sys.open(source, u"rb").file};
-                ASSERT_TRUE(f.handle);
-                this->source_handle = this->emu.process.files.store(std::move(f));
+                f.handle = guest_file{this->emu.file_sys, path, u"rb", this->emu.file_sys.open(path, u"rb").file};
+                return this->emu.process.files.store(std::move(f));
+            }
+
+            ULONG number_of_links(const handle file)
+            {
+                const auto info_address = this->storage + 0x900;
+                EXPECT_EQ(STATUS_SUCCESS,
+                          syscalls::handle_NtQueryInformationFile(this->context(), file, {this->emu.memory, this->storage}, info_address,
+                                                                  sizeof(FILE_STANDARD_INFORMATION), FileStandardInformation));
+                return this->emu.memory.read_memory<FILE_STANDARD_INFORMATION>(info_address).NumberOfLinks;
             }
 
             void TearDown() override
@@ -201,5 +218,42 @@ namespace sogen::test
         EXPECT_EQ(STATUS_OBJECT_PATH_NOT_FOUND, this->link(u"x:\\missing\\target.txt", false));
         EXPECT_EQ(STATUS_ACCESS_DENIED, this->link(u"folder", true));
         EXPECT_EQ(STATUS_INVALID_PARAMETER, this->link(u"", false));
+    }
+
+    TEST_F(FileRenameTest, BothNamesReportTheLinkCount)
+    {
+        EXPECT_EQ(1u, this->number_of_links(this->source_handle));
+        ASSERT_EQ(STATUS_SUCCESS, this->link(u"second.txt", false));
+
+        EXPECT_EQ(2u, this->number_of_links(this->source_handle));
+        EXPECT_EQ(2u, this->number_of_links(this->open(u"second.txt")));
+    }
+
+    TEST_F(FileRenameTest, LinkIsRefusedWhenTheNameHasGoneToAnotherFile)
+    {
+        std::error_code error{};
+        std::filesystem::rename(this->directory / "source.txt", this->directory / "moved.txt", error);
+        if (error)
+        {
+            GTEST_SKIP() << "the host does not rename open files";
+        }
+
+        std::ofstream(this->directory / "source.txt") << "other";
+        EXPECT_EQ(STATUS_ACCESS_DENIED, this->link(u"alias.txt", false));
+        EXPECT_FALSE(std::filesystem::exists(this->directory / "alias.txt"));
+    }
+
+    TEST_F(FileRenameTest, LinkDoesNotReplaceAFileThatIsOpen)
+    {
+        const auto target = this->open(u"existing.txt");
+        EXPECT_EQ(STATUS_ACCESS_DENIED, this->link(u"existing.txt", true));
+
+        this->emu.process.files.get(target)->handle.mark_delete_pending(false);
+        EXPECT_EQ(STATUS_DELETE_PENDING, this->link(u"existing.txt", true));
+
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtClose(this->context(), target));
+        EXPECT_FALSE(std::filesystem::exists(this->directory / "existing.txt"));
+        EXPECT_EQ(STATUS_SUCCESS, this->link(u"existing.txt", true));
+        EXPECT_EQ("source", this->read_host_file("existing.txt"));
     }
 }

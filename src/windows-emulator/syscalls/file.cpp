@@ -421,14 +421,31 @@ namespace sogen
                 return STATUS_OBJECT_PATH_NOT_FOUND;
             }
 
-            const auto replace_if_exists = info.ReplaceIfExists != FALSE;
-            const auto target_stat = c.win_emu.file_sys.stat(target);
-            if (replace_if_exists && target_stat && (target_stat->st_mode & S_IFMT) == S_IFDIR)
+            auto& file_sys = c.win_emu.file_sys;
+            if (file_sys.is_delete_pending(target))
+            {
+                return STATUS_DELETE_PENDING;
+            }
+
+            const auto source_stat = file_sys.stat(f.handle.path());
+            if (!source_stat || !f.handle.is_path_current())
             {
                 return STATUS_ACCESS_DENIED;
             }
 
-            return c.win_emu.file_sys.link(f.handle.path(), target, replace_if_exists);
+            const auto replace_if_exists = info.ReplaceIfExists != FALSE;
+            const auto target_stat = file_sys.stat(target);
+            if (replace_if_exists && target_stat && to_file_number(*target_stat) != to_file_number(*source_stat))
+            {
+                // Replacing a file that has open handles takes FILE_LINK_POSIX_SEMANTICS, which only FileLinkInformationEx has.
+                // A delete or rename that such a handle does when it closes would also hit the new link.
+                if ((target_stat->st_mode & S_IFMT) == S_IFDIR || file_sys.is_open(target))
+                {
+                    return STATUS_ACCESS_DENIED;
+                }
+            }
+
+            return file_sys.link(f.handle.path(), target, replace_if_exists);
         }
 
         NTSTATUS handle_NtSetInformationFile(const syscall_context& c, const handle file_handle,
@@ -1444,6 +1461,10 @@ namespace sogen
                 FILE_STANDARD_INFORMATION i{};
                 i.Directory = f->is_directory() ? TRUE : FALSE;
                 i.NumberOfLinks = 1;
+                if (struct compat_stat file_stat{}; !f->is_directory() && read_file_stat(f->handle, file_stat))
+                {
+                    i.NumberOfLinks = file_stat.st_nlink;
+                }
                 i.DeletePending = f->handle.is_delete_pending() ? TRUE : FALSE;
 
                 if (f->handle)

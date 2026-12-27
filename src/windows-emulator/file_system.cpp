@@ -602,6 +602,12 @@ namespace sogen
         return state;
     }
 
+    bool file_system::is_open(const windows_path& path) const
+    {
+        const auto entry = this->open_files_.find(path.lexically_normal());
+        return entry != this->open_files_.end() && !entry->second.expired();
+    }
+
     bool file_system::is_delete_pending(const windows_path& path) const
     {
         // Windows fails every open, create and query below a delete-pending directory, even of a missing child.
