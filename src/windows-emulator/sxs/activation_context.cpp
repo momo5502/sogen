@@ -1,6 +1,7 @@
 #include "../std_include.hpp"
 #include "activation_context.hpp"
 
+#include <platform/win_pe_resources.hpp>
 #include <utils/io.hpp>
 
 #include <charconv>
@@ -971,149 +972,32 @@ namespace sogen::sxs
             return manifest;
         }
 
-        template <typename T>
-        std::optional<T> read_object(const std::vector<std::byte>& data, const size_t offset)
-        {
-            if (offset > data.size() || sizeof(T) > data.size() - offset)
-            {
-                return std::nullopt;
-            }
-            T result{};
-            std::memcpy(&result, data.data() + offset, sizeof(result));
-            return result;
-        }
-
-        std::optional<size_t> rva_to_file_offset(const std::vector<std::byte>& image, const size_t nt_offset, const uint32_t rva)
-        {
-            const auto section_count = read_object<uint16_t>(image, nt_offset + 6);
-            const auto optional_size = read_object<uint16_t>(image, nt_offset + 20);
-            const auto header_size = read_object<uint32_t>(image, nt_offset + 24 + 60);
-            if (!section_count || !optional_size || !header_size)
-            {
-                return std::nullopt;
-            }
-            if (rva < *header_size)
-            {
-                return rva;
-            }
-
-            const auto first_section = nt_offset + 24 + *optional_size;
-            for (uint16_t index = 0; index < *section_count; ++index)
-            {
-                const auto section = first_section + index * 40;
-                const auto virtual_size = read_object<uint32_t>(image, section + 8);
-                const auto virtual_address = read_object<uint32_t>(image, section + 12);
-                const auto raw_size = read_object<uint32_t>(image, section + 16);
-                const auto raw_offset = read_object<uint32_t>(image, section + 20);
-                if (!virtual_size || !virtual_address || !raw_size || !raw_offset)
-                {
-                    return std::nullopt;
-                }
-                const auto mapped_size = std::max(*virtual_size, *raw_size);
-                if (rva >= *virtual_address && rva - *virtual_address < mapped_size)
-                {
-                    return static_cast<size_t>(*raw_offset) + (rva - *virtual_address);
-                }
-            }
-            return std::nullopt;
-        }
-
-        std::optional<uint32_t> find_resource_entry(const std::vector<std::byte>& image, const size_t resource_base,
-                                                    const uint32_t directory_offset, const std::optional<uint16_t> id)
-        {
-            const auto named_count = read_object<uint16_t>(image, resource_base + directory_offset + 12);
-            const auto id_count = read_object<uint16_t>(image, resource_base + directory_offset + 14);
-            if (!named_count || !id_count)
-            {
-                return std::nullopt;
-            }
-            const auto total = static_cast<uint32_t>(*named_count) + *id_count;
-            for (uint32_t index = 0; index < total; ++index)
-            {
-                const auto entry_offset = resource_base + directory_offset + 16 + index * 8;
-                const auto name = read_object<uint32_t>(image, entry_offset);
-                const auto target = read_object<uint32_t>(image, entry_offset + 4);
-                if (!name || !target)
-                {
-                    return std::nullopt;
-                }
-                if (!id || (!(*name & 0x80000000) && static_cast<uint16_t>(*name) == *id))
-                {
-                    return target;
-                }
-            }
-            return std::nullopt;
-        }
-
         std::optional<std::string> read_embedded_manifest(const std::vector<std::byte>& image, const uint16_t resource_id = 1)
         {
-            if (image.size() < 0x40)
-            {
-                return std::nullopt;
-            }
-            const auto nt_offset = read_object<uint32_t>(image, 0x3c);
-            if (!nt_offset)
-            {
-                return std::nullopt;
-            }
-            const auto signature = read_object<uint32_t>(image, *nt_offset);
-            if (!signature || *signature != 0x4550)
-            {
-                return std::nullopt;
-            }
-            const auto optional = static_cast<size_t>(*nt_offset) + 24;
-            const auto magic = read_object<uint16_t>(image, optional);
-            if (!magic || (*magic != 0x10b && *magic != 0x20b))
-            {
-                return std::nullopt;
-            }
-            const auto directories = optional + (*magic == 0x10b ? 96 : 112);
-            const auto resource_rva = read_object<uint32_t>(image, directories + 2 * 8);
-            if (!resource_rva || !*resource_rva)
-            {
-                return std::nullopt;
-            }
-            const auto resource_base = rva_to_file_offset(image, *nt_offset, *resource_rva);
-            if (!resource_base)
+            const winpe::resource_reader resources{image};
+            const auto manifests = resources.subdirectory({}, rt_manifest);
+            if (!manifests)
             {
                 return std::nullopt;
             }
 
-            const auto type = find_resource_entry(image, *resource_base, 0, static_cast<uint16_t>(rt_manifest));
-            if (!type || !(*type & 0x80000000))
+            auto languages = resources.subdirectory(*manifests, resource_id);
+            if (!languages)
+            {
+                languages = resources.subdirectory(*manifests, winpe::resource_position::first);
+                if (!languages)
+                {
+                    return std::nullopt;
+                }
+            }
+
+            const auto data = resources.data(*languages, winpe::resource_position::first);
+            if (!data)
             {
                 return std::nullopt;
             }
-            auto name = find_resource_entry(image, *resource_base, *type & 0x7fffffff, resource_id);
-            if (!name)
-            {
-                name = find_resource_entry(image, *resource_base, *type & 0x7fffffff, std::nullopt);
-            }
-            if (!name || !(*name & 0x80000000))
-            {
-                return std::nullopt;
-            }
-            const auto language = find_resource_entry(image, *resource_base, *name & 0x7fffffff, std::nullopt);
-            if (!language || (*language & 0x80000000))
-            {
-                return std::nullopt;
-            }
-            const auto data_entry = *resource_base + *language;
-            const auto data_rva = read_object<uint32_t>(image, data_entry);
-            const auto data_size = read_object<uint32_t>(image, data_entry + 4);
-            if (!data_rva || !data_size)
-            {
-                return std::nullopt;
-            }
-            const auto data_offset = rva_to_file_offset(image, *nt_offset, *data_rva);
-            if (!data_offset || *data_offset > image.size() || *data_size > image.size() - *data_offset)
-            {
-                return std::nullopt;
-            }
-            const auto manifest_begin = std::next(image.begin(), static_cast<std::ptrdiff_t>(*data_offset));
-            const auto manifest_end = std::next(manifest_begin, static_cast<std::ptrdiff_t>(*data_size));
-            std::vector<std::byte> manifest(manifest_begin, manifest_end);
-            return decode_manifest_text(manifest);
+
+            return decode_manifest_text(*data);
         }
 
         std::optional<std::string> read_embedded_manifest(const file_system& file_system, const windows_path& path,

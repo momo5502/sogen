@@ -11,6 +11,7 @@
 #include "../window_hooks.hpp"
 #include "../window_show_orchestrator.hpp"
 #include "windows-emulator/user_callback_dispatch.hpp"
+#include <platform/win_pe_resources.hpp>
 #include <limits>
 #include <unordered_set>
 
@@ -2640,6 +2641,8 @@ namespace sogen
         uint64_t handle_NtGdiSelectBrushLocal(const syscall_context& c, hdc dc, uint32_t brush, emulator_pointer old_brush_ptr);
         gdi_bitmap_surface* get_dc_present_surface(const syscall_context& c, hdc dc, uint32_t& present_handle);
         void draw_system_button_glyph(const syscall_context& c, hdc dc, int x, int y, uint32_t index);
+        BOOL draw_icon_bitmap(const syscall_context& c, hdc dc, int x, int y, hbitmap color_handle, hbitmap mask_handle, uint32_t cx,
+                              uint32_t cy, uint64_t flicker_brush, bool draw_mask, bool draw_image);
         BOOL handle_NtUserRemoveMenu(const syscall_context& c, hmenu menu, UINT position, UINT flags);
         BOOL handle_NtUserSetDialogPointer(const syscall_context& c, hwnd hwnd, emulator_pointer ptr);
         BOOL handle_NtUserSetDialogSystemMenu(const syscall_context& c, hwnd hwnd);
@@ -4115,6 +4118,96 @@ namespace sogen
                         (id >= k_idc_no && id <= k_idc_last_system) || id == k_idc_pin || id == k_idc_person);
             }
 
+            bool decode_stock_icon(const std::span<const std::byte> image, gdi_bitmap_surface& color, gdi_bitmap_surface& mask)
+            {
+                constexpr auto side = k_stock_cursor_size;
+                constexpr auto stride = side * sizeof(uint32_t);
+                constexpr auto mask_stride = side / 8;
+                EMU_BITMAPINFOHEADER dib{};
+                if (image.size() < sizeof(dib) + side * (stride + mask_stride))
+                {
+                    return false;
+                }
+                std::memcpy(&dib, image.data(), sizeof(dib));
+                if (dib.biSize != sizeof(dib) || dib.biWidth != side || dib.biHeight != side * 2 || dib.biBitCount != 32 ||
+                    dib.biCompression != 0)
+                {
+                    return false;
+                }
+
+                const auto pixels = image.subspan(sizeof(dib));
+                const auto bits = pixels.subspan(side * stride);
+                for (uint32_t y = 0; y < side; ++y)
+                {
+                    const auto row = side - 1 - y;
+                    std::memcpy(color.pixels.data() + y * side, pixels.data() + row * stride, stride);
+                    for (uint32_t x = 0; x < side; ++x)
+                    {
+                        const auto byte = std::to_integer<uint8_t>(bits[row * mask_stride + x / 8]);
+                        mask.pixels[y * side + x] = (byte & (0x80u >> (x % 8))) ? 0xFFFFFFFFu : 0xFF000000u;
+                    }
+                }
+                return true;
+            }
+
+            void load_icon_group(const std::span<const std::byte> image, const uint16_t group_id, gdi_bitmap_surface& color,
+                                 gdi_bitmap_surface& mask)
+            {
+                constexpr uint32_t group_icon = 14;
+                constexpr uint32_t icon = 3;
+                constexpr auto language = winpe::resource_position::first_numeric;
+
+                const winpe::resource_reader resources{image};
+                const auto group = resources.find(group_icon, group_id, language);
+
+                std::array<uint16_t, 3> header{};
+                if (!group || group->size() < sizeof(header))
+                {
+                    return;
+                }
+                std::memcpy(header.data(), group->data(), sizeof(header));
+                const auto entries = group->subspan(sizeof(header));
+
+                constexpr size_t entry_size = 14;
+                if (header[0] != 0 || header[1] != 1 || header[2] > entries.size() / entry_size)
+                {
+                    return;
+                }
+
+                for (size_t i = 0; i < header[2]; ++i)
+                {
+                    const utils::safe_buffer_accessor<const std::byte> entry{entries.subspan(i * entry_size, entry_size)};
+                    if (entry.as<uint8_t>(0).get() != color.width || entry.as<uint8_t>(1).get() != color.height ||
+                        entry.as<uint16_t>(6).get() != 32)
+                    {
+                        continue;
+                    }
+
+                    const auto icon_image = resources.find(icon, entry.as<uint16_t>(12).get(), language);
+                    if (icon_image && decode_stock_icon(*icon_image, color, mask))
+                    {
+                        return;
+                    }
+                }
+            }
+
+            void load_stock_icon(const syscall_context& c, const cursor_icon& cursor)
+            {
+                // USER32's RT_GROUP_ICON order differs from the OIC_* numbering for warning and error.
+                constexpr std::array<uint16_t, 7> groups{100, 103, 102, 101, 104, 105, 106};
+
+                const auto* module = c.win_emu.mod_manager.find_by_name("user32.dll");
+                if (!module || !cursor.color || !cursor.mask)
+                {
+                    return;
+                }
+
+                const auto image = c.win_emu.file_sys.read_file(module->module_path);
+                auto& surfaces = c.proc.gdi_bitmap_surfaces;
+                load_icon_group(image, groups.at(cursor.resource_id - k_oic_sample), surfaces.at(static_cast<uint32_t>(cursor.color)),
+                                surfaces.at(static_cast<uint32_t>(cursor.mask)));
+            }
+
             hicon create_stock_cursor(const syscall_context& c, const uint16_t type, cursor_resource resource)
             {
                 auto [handle, cursor] = c.proc.cursor_icons.create(c.win_emu.memory);
@@ -4130,6 +4223,7 @@ namespace sogen
                 cursor.color = handle_NtGdiCreateBitmap(c, cursor.width, k_stock_cursor_size, 1, 32, 0);
                 if (cursor.type == k_cursor_type_icon)
                 {
+                    load_stock_icon(c, cursor);
                     cursor.hotspot_x = k_stock_cursor_size / 2;
                     cursor.hotspot_y = k_stock_cursor_size / 2;
                 }
@@ -4344,13 +4438,32 @@ namespace sogen
             return TRUE;
         }
 
-        // Minimal stub: report success so icon/static (SS_ICON) paint completes. Rendering the actual
-        // system icon pixels is a separate task; for now the icon area is left unpainted.
-        BOOL handle_NtUserDrawIconEx(const syscall_context&, const hdc /*dc*/, const int /*x*/, const int /*y*/, const hicon icon,
-                                     const int /*cx*/, const int /*cy*/, const UINT /*istep*/, const uint64_t /*flicker_brush*/,
-                                     const UINT /*di_flags*/)
+        BOOL handle_NtUserDrawIconEx(const syscall_context& c, const hdc dc, const int x, const int y, const hicon icon, const int cx,
+                                     const int cy, const UINT /*istep*/, const uint64_t flicker_brush, const UINT di_flags)
         {
-            return icon != 0 ? TRUE : FALSE;
+            constexpr UINT di_mask = 1;
+            constexpr UINT di_image = 2;
+            constexpr UINT di_defaultsize = 8;
+            const auto* cursor = c.proc.cursor_icons.get(icon);
+            if (!cursor || cx < 0 || cy < 0)
+            {
+                return FALSE;
+            }
+
+            // TODO: Stock cursor handles select a host cursor, but their bitmaps currently have no decoded pixels.
+            if (cursor->type == k_cursor_type_cursor && (cursor->flags & k_cursorf_lrshared) != 0 &&
+                cursor->module_name == k_stock_cursor_module && cursor->resource_name.empty() &&
+                is_system_resource_id(cursor->type, cursor->resource_id))
+            {
+                return TRUE;
+            }
+
+            const auto default_size = (di_flags & di_defaultsize) ? k_stock_cursor_size : 0u;
+            const auto width = cx ? static_cast<uint32_t>(cx) : default_size;
+            const auto height = cy ? static_cast<uint32_t>(cy) : default_size;
+            (void)handle_NtGdiFlush(c);
+            return draw_icon_bitmap(c, dc, x, y, cursor->color, cursor->mask, width, height, flicker_brush, (di_flags & di_mask) != 0,
+                                    (di_flags & di_image) != 0);
         }
 
         uint64_t handle_NtUserFindWindowEx(const syscall_context& c, const hwnd parent, const hwnd child_after,
