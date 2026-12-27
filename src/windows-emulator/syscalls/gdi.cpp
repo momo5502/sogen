@@ -4614,6 +4614,7 @@ namespace sogen
             {
                 return 0;
             }
+
             auto& fonts = c.proc.gdi_font_resources;
             try
             {
@@ -4622,6 +4623,7 @@ namespace sogen
                 {
                     return 0;
                 }
+
                 uint32_t count{};
                 const auto handle = fonts.add_memory_font(std::move(bytes), count);
                 if (handle && !num_fonts.try_write(count))
@@ -4629,6 +4631,7 @@ namespace sogen
                     fonts.remove_memory_font(handle);
                     return 0;
                 }
+
                 return handle;
             }
             catch (...)
@@ -4651,8 +4654,11 @@ namespace sogen
 
         BOOL handle_NtGdiRemoveFontMemResourceEx(const syscall_context& c, const uint64_t font_handle)
         {
-            return font_handle <= UINT32_MAX && c.proc.gdi_font_resources.remove_memory_font(static_cast<uint32_t>(font_handle)) ? TRUE
-                                                                                                                                 : FALSE;
+            if (font_handle > UINT32_MAX)
+            {
+                return FALSE;
+            }
+            return c.proc.gdi_font_resources.remove_memory_font(static_cast<uint32_t>(font_handle)) ? TRUE : FALSE;
         }
 
         uint64_t handle_NtGdiCreateCompatibleBitmap(const syscall_context& c, const hdc /*dc*/, const uint32_t width, const uint32_t height)
@@ -5933,6 +5939,7 @@ namespace sogen
                 {
                     return result;
                 }
+
                 if (const auto font = make_font_source(c).select(*logfont))
                 {
                     try
@@ -5957,6 +5964,7 @@ namespace sogen
                         return result;
                     }
                 }
+
                 return result;
             }
         }
@@ -5967,6 +5975,7 @@ namespace sogen
             {
                 return 0;
             }
+
             const auto tm = dc_text_metrics(c, dc).text;
             c.emu.write_memory(ptm, &tm, k_textmetric_size);
             return 1;
@@ -6274,17 +6283,20 @@ namespace sogen
                                                                        const UINT format)
             {
                 constexpr UINT ggo_glyph_index = 0x80;
+
                 const auto request = logfont_for_dc(c, dc);
                 if (!request)
                 {
                     return {};
                 }
+
                 const auto indexed = (format & ggo_glyph_index) != 0;
                 const auto font = make_font_source(c).select(*request, indexed ? 0 : character);
                 if (!font)
                 {
                     return {};
                 }
+
                 try
                 {
                     auto& fonts = c.proc.gdi_font_resources;
@@ -6323,10 +6335,12 @@ namespace sogen
             const glyph_outline_metrics metrics{
                 .width = glyph_width,
                 .height = glyph_height,
-                .origin = {glyph ? glyph->left : 0, glyph ? glyph->top : 12},
+                .origin = {.x = glyph ? glyph->left : 0, .y = glyph ? glyph->top : 12},
                 .advance_x = static_cast<int16_t>(glyph ? (glyph->metrics.advance_x_26_6 + 32) / 64 : 8),
             };
+
             c.emu.write_memory(glyph_metrics, &metrics, sizeof(metrics));
+
             if (glyph_format == ggo_metrics)
             {
                 return 0;
@@ -6424,10 +6438,20 @@ namespace sogen
                         fallback.push_back(pixel ? 255 : 0);
                     }
                 }
+
                 const auto& coverage = glyph ? glyph->coverage : fallback;
                 const auto mono = glyph_format == ggo_bitmap;
                 const auto stride = mono ? ((glyph_width + 31) / 32) * 4 : ((glyph_width + 3) & ~3u);
-                const auto levels = glyph_format == ggo_gray2_bitmap ? 4u : glyph_format == ggo_gray4_bitmap ? 16u : 64u;
+                auto levels = 64u;
+                if (glyph_format == ggo_gray2_bitmap)
+                {
+                    levels = 4u;
+                }
+                else if (glyph_format == ggo_gray4_bitmap)
+                {
+                    levels = 16u;
+                }
+
                 for (uint32_t y = 0; y < glyph_height; ++y)
                 {
                     for (uint32_t x = 0; x < glyph_width; ++x)
@@ -6443,8 +6467,10 @@ namespace sogen
                         }
                     }
                 }
+
                 c.emu.write_memory(buffer, bitmap.data(), bitmap.size());
             }
+
             return required_size;
         }
 

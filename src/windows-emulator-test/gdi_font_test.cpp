@@ -44,7 +44,7 @@ namespace sogen::test
                 ASSERT_TRUE(output.good());
             }
 
-            EMU_LOGFONTW request(const std::u16string_view family = u"Sogen Fixture", const LONG height = -16)
+            static EMU_LOGFONTW request(const std::u16string_view family = u"Sogen Fixture", const LONG height = -16)
             {
                 EMU_LOGFONTW result{};
                 result.lfHeight = height;
@@ -70,7 +70,7 @@ namespace sogen::test
     TEST_F(GdiFontTest, MemoryFontsOverrideInstalledFacesUntilRemoved)
     {
         this->store("fixture.ttf", font_fixture::make_font(u"Sogen Fixture", false));
-        const auto request = this->request();
+        const auto request = GdiFontTest::request();
         const auto installed = this->resolve(request);
         ASSERT_TRUE(installed);
         EXPECT_EQ(this->fonts.glyph_index(*installed, U'\x4E2D'), 0u);
@@ -97,7 +97,7 @@ namespace sogen::test
     TEST_F(GdiFontTest, ReadsCmapMetricsAndDistinctOwnedBitmaps)
     {
         this->store("fixture.ttf", font_fixture::make_font());
-        const auto font = this->resolve(this->request());
+        const auto font = this->resolve(request());
         ASSERT_TRUE(font);
         EXPECT_EQ(this->fonts.family_name(*font), u"Sogen Fixture");
         EXPECT_EQ(this->fonts.glyph_index(*font, U'A'), 1u);
@@ -139,7 +139,7 @@ namespace sogen::test
         font_fixture::word(hdmx, 12, 0x0b0b);
         this->store("device.ttf", font_fixture::make_font(u"Device", true, false, {{"VDMX", vdmx}, {"hdmx", hdmx}}));
 
-        const auto font = this->resolve(this->request(u"Device", -11));
+        const auto font = this->resolve(request(u"Device", -11));
         ASSERT_TRUE(font);
         const auto metrics = this->fonts.metrics(*font);
         EXPECT_EQ(metrics.ascent, 11);
@@ -148,9 +148,9 @@ namespace sogen::test
         EXPECT_EQ(this->fonts.glyph_metrics(*font, 1).advance_x_26_6, 7 * 64);
         EXPECT_EQ(this->fonts.rasterize(*font, 1)->metrics.advance_x_26_6, 7 * 64);
 
-        EXPECT_EQ(this->resolve(this->request(u"Device", 13)), font);
-        EXPECT_EQ(this->resolve(this->request(u"Device", 14)), font);
-        const auto other = this->resolve(this->request(u"Device", -16));
+        EXPECT_EQ(this->resolve(request(u"Device", 13)), font);
+        EXPECT_EQ(this->resolve(request(u"Device", 14)), font);
+        const auto other = this->resolve(request(u"Device", -16));
         ASSERT_TRUE(other);
         EXPECT_EQ(this->fonts.metrics(*other).height, 20);
         EXPECT_EQ(this->fonts.glyph_metrics(*other, 1).advance_x_26_6, 8 * 64);
@@ -159,10 +159,10 @@ namespace sogen::test
     TEST_F(GdiFontTest, SeparatesSizesStylesAndCellHeightFromEmHeight)
     {
         this->store("fixture.ttf", font_fixture::make_font());
-        const auto small = this->resolve(this->request());
-        const auto large = this->resolve(this->request(u"Sogen Fixture", -32));
-        const auto cell = this->resolve(this->request(u"Sogen Fixture", 20));
-        const auto em = this->resolve(this->request(u"Sogen Fixture", -20));
+        const auto small = this->resolve(request());
+        const auto large = this->resolve(request(u"Sogen Fixture", -32));
+        const auto cell = this->resolve(request(u"Sogen Fixture", 20));
+        const auto em = this->resolve(request(u"Sogen Fixture", -20));
         ASSERT_TRUE(small && large && cell && em);
         EXPECT_EQ(cell->pixel_height, 16u);
         EXPECT_EQ(em->pixel_height, 20u);
@@ -172,7 +172,7 @@ namespace sogen::test
         EXPECT_EQ(cached, this->fonts.rasterize(*small, 2));
         EXPECT_NE(cached, this->fonts.rasterize(*large, 2));
 
-        auto bold_request = this->request();
+        auto bold_request = request();
         bold_request.lfWeight = FW_BOLD;
         bold_request.lfItalic = 1;
         const auto bold = this->resolve(bold_request);
@@ -187,8 +187,8 @@ namespace sogen::test
     {
         this->store("a.ttf", font_fixture::make_font());
         this->store("b.ttf", font_fixture::make_font(u"Sogen Fixture", true, true));
-        const auto regular = this->resolve(this->request());
-        auto bold_request = this->request();
+        const auto regular = this->resolve(request());
+        auto bold_request = request();
         bold_request.lfWeight = FW_BOLD;
         const auto bold = this->resolve(bold_request);
         ASSERT_TRUE(regular && bold);
@@ -201,15 +201,15 @@ namespace sogen::test
         const std::u16string chinese_name = u"\x4E2D\x6587\x5B57\x4F53";
         this->store("msyh.ttc", font_fixture::make_collection(
                                     {font_fixture::make_font(u"Fixture Latin", false), font_fixture::make_font(chinese_name)}));
-        const auto latin = this->resolve(this->request(u"Fixture Latin"));
-        const auto chinese = this->resolve(this->request(chinese_name));
+        const auto latin = this->resolve(request(u"Fixture Latin"));
+        const auto chinese = this->resolve(request(chinese_name));
         ASSERT_TRUE(latin && chinese);
         EXPECT_EQ(latin->face, 0u);
         EXPECT_EQ(chinese->face, 1u);
         EXPECT_EQ(latin->file, chinese->file);
         EXPECT_EQ(this->fonts.glyph_index(*latin, U'\x4E2D'), 0u);
         EXPECT_EQ(this->fonts.glyph_index(*chinese, U'\x4E2D'), 2u);
-        const auto fallback = this->resolve(this->request(u"Fixture Latin"), U'\x4E2D');
+        const auto fallback = this->resolve(request(u"Fixture Latin"), U'\x4E2D');
         ASSERT_TRUE(fallback);
         EXPECT_EQ(fallback->file, chinese->file);
         EXPECT_EQ(fallback->face, 1u);
@@ -222,13 +222,13 @@ namespace sogen::test
         utils::buffer_serializer before{};
         this->fonts.serialize(before);
 
-        EXPECT_FALSE(this->resolve(this->request(), U'\U0010FFFF'));
-        EXPECT_FALSE(this->resolve(this->request(), U'\U0010FFFE'));
+        EXPECT_FALSE(this->resolve(request(), U'\U0010FFFF'));
+        EXPECT_FALSE(this->resolve(request(), U'\U0010FFFE'));
         utils::buffer_serializer after{};
         this->fonts.serialize(after);
         EXPECT_EQ(before.get_buffer(), after.get_buffer());
 
-        const auto font = this->resolve(this->request(), U'A');
+        const auto font = this->resolve(request(), U'A');
         ASSERT_TRUE(font);
         EXPECT_NE(this->fonts.glyph_index(*font, U'A'), 0u);
     }
@@ -237,7 +237,7 @@ namespace sogen::test
     {
         this->store("fixture.ttc",
                     font_fixture::make_collection({font_fixture::make_font(u"First", false), font_fixture::make_font(u"Second")}));
-        const auto request = this->request(u"Second");
+        const auto request = GdiFontTest::request(u"Second");
         const auto font = this->resolve(request);
         ASSERT_TRUE(font);
         const auto original = this->fonts.rasterize(*font, 2);
@@ -259,19 +259,19 @@ namespace sogen::test
     TEST_F(GdiFontTest, RejectsCorruptFontFile)
     {
         this->store("broken.ttf", font_fixture::bytes(32));
-        EXPECT_FALSE(this->resolve(this->request()));
+        EXPECT_FALSE(this->resolve(request()));
     }
 
     TEST_F(GdiFontTest, RejectsInvalidReferencesAndPreservesStateOnFailedRestore)
     {
         this->store("fixture.ttf", font_fixture::make_font());
-        const auto font = this->resolve(this->request());
+        const auto font = this->resolve(request());
         ASSERT_TRUE(font);
         auto invalid = *font;
         invalid.face = 99;
         EXPECT_THROW(this->fonts.metrics(invalid), std::invalid_argument);
         EXPECT_THROW(this->fonts.rasterize(*font, 65535), std::invalid_argument);
-        EXPECT_THROW(this->resolve(this->request(u"Sogen Fixture", std::numeric_limits<LONG>::min())), std::invalid_argument);
+        EXPECT_THROW(this->resolve(request(u"Sogen Fixture", std::numeric_limits<LONG>::min())), std::invalid_argument);
 
         utils::buffer_serializer corrupt{};
         corrupt.write(uint32_t{129});

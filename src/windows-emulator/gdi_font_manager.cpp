@@ -147,6 +147,7 @@ namespace sogen
                 const auto x = table[ratio + 1];
                 const auto low = table[ratio + 2];
                 const auto high = table[ratio + 3];
+
                 // GDI's display has square pixels. The all-zero ratio is the catch-all.
                 if (table[ratio] != 1 || (x == 0 ? low != 0 || high != 0 : x < low || x > high))
                 {
@@ -158,11 +159,13 @@ namespace sogen
                 {
                     return {};
                 }
+
                 const auto count = word(group);
                 if (group + 4 + count * 6 > length)
                 {
                     return {};
                 }
+
                 std::vector<vdmx_record> records;
                 for (size_t j = 0; j < count; ++j)
                 {
@@ -179,7 +182,7 @@ namespace sogen
                     {
                         break;
                     }
-                    records.push_back({ppem, ascent, static_cast<int16_t>(-bottom)});
+                    records.push_back({.ppem = ppem, .ascent = ascent, .descent = static_cast<int16_t>(-bottom)});
                 }
                 return records;
             }
@@ -382,6 +385,7 @@ namespace sogen
             {
                 throw std::invalid_argument("Font size exceeds limit");
             }
+
             auto em_height = height;
             if (request.lfHeight > 0)
             {
@@ -391,6 +395,7 @@ namespace sogen
                     throw std::invalid_argument("Invalid font height");
                 }
                 em_height = std::max<int64_t>(1, height * face->units_per_EM / cell);
+
                 uint16_t previous_ppem{};
                 for (const auto& record : physical.vdmx)
                 {
@@ -411,6 +416,7 @@ namespace sogen
                     previous_ppem = record.ppem;
                 }
             }
+
             int64_t em_width = 0;
             if (width != 0)
             {
@@ -422,10 +428,12 @@ namespace sogen
                 }
                 em_width = std::max<int64_t>(1, width * face->units_per_EM / average);
             }
+
             if (em_height > maximum_pixels || em_width > maximum_pixels)
             {
                 throw std::invalid_argument("Scaled font size exceeds limit");
             }
+
             return {.file = file,
                     .face = index,
                     .pixel_width = static_cast<uint32_t>(em_width),
