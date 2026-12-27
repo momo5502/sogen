@@ -125,6 +125,37 @@ namespace sogen::test
         EXPECT_EQ(square->coverage, saved);
     }
 
+    TEST_F(GdiFontTest, UsesDeviceMetricsForMatchingPixelSizes)
+    {
+        font_fixture::bytes vdmx;
+        for (const uint16_t value : std::array<uint16_t, 14>{1, 1, 1, 0x0101, 0x0101, 12, 2, 0x0b0c, 11, 11, 0xfffe, 12, 12, 0xfffd})
+        {
+            font_fixture::append_word(vdmx, value);
+        }
+        font_fixture::bytes hdmx(16);
+        font_fixture::word(hdmx, 2, 1);
+        font_fixture::dword(hdmx, 4, 8);
+        font_fixture::dword(hdmx, 8, 0x0b0b0607);
+        font_fixture::word(hdmx, 12, 0x0b0b);
+        this->store("device.ttf", font_fixture::make_font(u"Device", true, false, {{"VDMX", vdmx}, {"hdmx", hdmx}}));
+
+        const auto font = this->resolve(this->request(u"Device", -11));
+        ASSERT_TRUE(font);
+        const auto metrics = this->fonts.metrics(*font);
+        EXPECT_EQ(metrics.ascent, 11);
+        EXPECT_EQ(metrics.descent, 2);
+        EXPECT_EQ(metrics.height, 13);
+        EXPECT_EQ(this->fonts.glyph_metrics(*font, 1).advance_x_26_6, 7 * 64);
+        EXPECT_EQ(this->fonts.rasterize(*font, 1)->metrics.advance_x_26_6, 7 * 64);
+
+        EXPECT_EQ(this->resolve(this->request(u"Device", 13)), font);
+        EXPECT_EQ(this->resolve(this->request(u"Device", 14)), font);
+        const auto other = this->resolve(this->request(u"Device", -16));
+        ASSERT_TRUE(other);
+        EXPECT_EQ(this->fonts.metrics(*other).height, 20);
+        EXPECT_EQ(this->fonts.glyph_metrics(*other, 1).advance_x_26_6, 8 * 64);
+    }
+
     TEST_F(GdiFontTest, SeparatesSizesStylesAndCellHeightFromEmHeight)
     {
         this->store("fixture.ttf", font_fixture::make_font());

@@ -207,6 +207,16 @@ namespace sogen
 
     namespace system_parameters
     {
+        EMU_LOGFONTW ui_font(const uint32_t dpi)
+        {
+            EMU_LOGFONTW font{};
+            font.lfHeight = -static_cast<LONG>(9ull * dpi / 72ull);
+            font.lfWeight = FW_NORMAL;
+            font.lfCharSet = DEFAULT_CHARSET;
+            std::ranges::copy(u"Segoe UI", font.lfFaceName);
+            return font;
+        }
+
         namespace
         {
             namespace spi_action

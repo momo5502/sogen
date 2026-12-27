@@ -6,6 +6,7 @@
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
+#include FT_TRUETYPE_TAGS_H
 #include FT_SFNT_NAMES_H
 #include FT_TRUETYPE_TABLES_H
 #include FT_SYNTHESIS_H
@@ -110,9 +111,86 @@ namespace sogen
             return result;
         }
 
+        struct vdmx_record
+        {
+            uint16_t ppem;
+            int16_t ascent;
+            int16_t descent;
+        };
+
+        std::vector<vdmx_record> read_vdmx(FT_Face face)
+        {
+            FT_ULong length{};
+            if (FT_Load_Sfnt_Table(face, TTAG_VDMX, 0, nullptr, &length) != 0 || length < 6)
+            {
+                return {};
+            }
+
+            // OpenType VDMX uses 16-bit group offsets and at most 65535 six-byte records per group.
+            length = std::min<FT_ULong>(length, 65535 + 4 + 65535 * 6);
+            std::vector<FT_Byte> table(length);
+            if (FT_Load_Sfnt_Table(face, TTAG_VDMX, 0, table.data(), &length) != 0)
+            {
+                return {};
+            }
+            const auto word = [&](const size_t offset) { return static_cast<uint16_t>((table[offset] << 8) | table[offset + 1]); };
+            const size_t ratios = word(4);
+            const auto header_size = 6 + ratios * 6;
+            if (word(0) > 1 || word(2) == 0 || header_size > length)
+            {
+                return {};
+            }
+
+            for (size_t i = 0; i < ratios; ++i)
+            {
+                const auto ratio = 6 + i * 4;
+                const auto x = table[ratio + 1];
+                const auto low = table[ratio + 2];
+                const auto high = table[ratio + 3];
+                // GDI's display has square pixels. The all-zero ratio is the catch-all.
+                if (table[ratio] != 1 || (x == 0 ? low != 0 || high != 0 : x < low || x > high))
+                {
+                    continue;
+                }
+
+                const size_t group = word(6 + ratios * 4 + i * 2);
+                if (group < header_size || group + 4 > length)
+                {
+                    return {};
+                }
+                const auto count = word(group);
+                if (group + 4 + count * 6 > length)
+                {
+                    return {};
+                }
+                std::vector<vdmx_record> records;
+                for (size_t j = 0; j < count; ++j)
+                {
+                    const auto entry = group + 4 + j * 6;
+                    const auto ppem = word(entry);
+                    const auto ascent = static_cast<int16_t>(word(entry + 2));
+                    const auto bottom = static_cast<int16_t>(word(entry + 4));
+                    if (!ppem || (!records.empty() && ppem <= records.back().ppem) || ascent <= 0 || bottom > 0 ||
+                        bottom == std::numeric_limits<int16_t>::min())
+                    {
+                        return {};
+                    }
+                    if (ppem > maximum_pixels)
+                    {
+                        break;
+                    }
+                    records.push_back({ppem, ascent, static_cast<int16_t>(-bottom)});
+                }
+                return records;
+            }
+            return {};
+        }
+
         struct physical_face
         {
             face_pointer handle{};
+            std::vector<vdmx_record> vdmx{};
+            bool has_hdmx{};
             std::u16string family{};
             std::set<std::u16string> names{};
         };
@@ -213,6 +291,9 @@ namespace sogen
                     throw std::invalid_argument("Unsupported font face");
                 }
                 require_ft(FT_Select_Charmap(raw, FT_ENCODING_UNICODE));
+                face.vdmx = read_vdmx(raw);
+                FT_ULong hdmx_size{};
+                face.has_hdmx = FT_Load_Sfnt_Table(raw, TTAG_hdmx, 0, nullptr, &hdmx_size) == 0 && hdmx_size >= 8;
                 const auto names = FT_Get_Sfnt_Name_Count(raw);
                 for (FT_UInt i = 0; i < std::min<FT_UInt>(names, 4096); ++i)
                 {
@@ -291,8 +372,10 @@ namespace sogen
             return family;
         }
 
-        gdi_font_reference sized_reference(const uint32_t file, const uint32_t index, FT_Face face, const EMU_LOGFONTW& request)
+        gdi_font_reference sized_reference(const uint32_t file, const uint32_t index, const physical_face& physical,
+                                           const EMU_LOGFONTW& request)
         {
+            auto* const face = physical.handle.get();
             const auto height = request.lfHeight == 0 ? int64_t{16} : std::abs(static_cast<int64_t>(request.lfHeight));
             const auto width = std::abs(static_cast<int64_t>(request.lfWidth));
             if (height > maximum_pixels || width > maximum_pixels)
@@ -308,6 +391,25 @@ namespace sogen
                     throw std::invalid_argument("Invalid font height");
                 }
                 em_height = std::max<int64_t>(1, height * face->units_per_EM / cell);
+                uint16_t previous_ppem{};
+                for (const auto& record : physical.vdmx)
+                {
+                    const auto cell_height = record.ascent + record.descent;
+                    if (cell_height == height)
+                    {
+                        em_height = record.ppem;
+                        break;
+                    }
+                    if (cell_height > height)
+                    {
+                        if (previous_ppem && record.ppem == previous_ppem + 1)
+                        {
+                            em_height = previous_ppem;
+                        }
+                        break;
+                    }
+                    previous_ppem = record.ppem;
+                }
             }
             int64_t em_width = 0;
             if (width != 0)
@@ -463,7 +565,7 @@ namespace sogen
             return id;
         }
 
-        FT_Face face(const gdi_font_reference& ref)
+        const physical_face& face(const gdi_font_reference& ref)
         {
             const auto file = this->files.find(ref.file);
             if (file == this->files.end() || ref.face >= file->second->faces.size() || ref.pixel_height == 0 ||
@@ -471,19 +573,23 @@ namespace sogen
             {
                 throw std::invalid_argument("Invalid font reference");
             }
-            auto* result = file->second->faces[ref.face].handle.get();
-            require_ft(FT_Set_Pixel_Sizes(result, ref.pixel_width, ref.pixel_height));
+            const auto& result = file->second->faces[ref.face];
+            require_ft(FT_Set_Pixel_Sizes(result.handle.get(), ref.pixel_width, ref.pixel_height));
             return result;
         }
 
         FT_GlyphSlot load(const gdi_font_reference& ref, const uint32_t index)
         {
-            auto* const current = this->face(ref);
+            const auto& physical = this->face(ref);
+            auto* const current = physical.handle.get();
             if (index >= static_cast<uint32_t>(current->num_glyphs))
             {
                 throw std::invalid_argument("Invalid glyph index");
             }
-            require_ft(FT_Load_Glyph(current, index, FT_LOAD_NO_BITMAP | FT_LOAD_TARGET_NORMAL));
+            // FreeType's auto-hinter and subpixel hinting bypass hdmx. Use classic grid fitting
+            // for these faces while keeping grayscale rasterization in FT_Render_Glyph.
+            const auto hinting = physical.has_hdmx ? FT_LOAD_TARGET_MONO | FT_LOAD_NO_AUTOHINT : FT_LOAD_TARGET_NORMAL;
+            require_ft(FT_Load_Glyph(current, index, FT_LOAD_NO_BITMAP | hinting));
             if (current->glyph->format != FT_GLYPH_FORMAT_OUTLINE)
             {
                 throw std::runtime_error("Unsupported glyph outline format");
@@ -531,7 +637,7 @@ namespace sogen
                                        ((request.lfItalic != 0) != ((flags & FT_STYLE_FLAG_ITALIC) != 0) ? 1u : 0u);
                 if (score < best)
                 {
-                    result = sized_reference(id, i, face.handle.get(), request);
+                    result = sized_reference(id, i, face, request);
                     best = score;
                 }
             }
@@ -840,19 +946,24 @@ namespace sogen
         {
             return 0;
         }
-        return FT_Get_Char_Index(this->get().face(font), static_cast<FT_ULong>(character));
+        return FT_Get_Char_Index(this->get().face(font).handle.get(), static_cast<FT_ULong>(character));
     }
 
     gdi_font_metrics gdi_font_manager::metrics(const gdi_font_reference& font)
     {
-        auto* const face = this->get().face(font);
+        const auto& physical = this->get().face(font);
+        auto* const face = physical.handle.get();
         const auto* os2 = static_cast<const TT_OS2*>(FT_Get_Sfnt_Table(face, ft_sfnt_os2));
         const auto average = os2 && os2->xAvgCharWidth > 0 ? os2->xAvgCharWidth : face->max_advance_width;
         const auto scale_y = [face](const FT_Short units) { return pixels(FT_MulFix(units, face->size->metrics.y_scale)); };
         const bool has_typo = os2 && os2->version != 0xFFFF && os2->sTypoAscender > os2->sTypoDescender;
-        return {.ascent = pixels(face->size->metrics.ascender),
-                .descent = -pixels(face->size->metrics.descender),
-                .height = pixels(face->size->metrics.height),
+        const auto record = std::ranges::lower_bound(physical.vdmx, font.pixel_height, {}, &vdmx_record::ppem);
+        const bool use_vdmx = record != physical.vdmx.end() && record->ppem == font.pixel_height;
+        const auto ascent = use_vdmx ? record->ascent : pixels(face->size->metrics.ascender);
+        const auto descent = use_vdmx ? record->descent : -pixels(face->size->metrics.descender);
+        return {.ascent = ascent,
+                .descent = descent,
+                .height = use_vdmx ? ascent + descent : pixels(face->size->metrics.height),
                 .average_width = pixels(FT_MulFix(average, face->size->metrics.x_scale)),
                 .maximum_width = pixels(face->size->metrics.max_advance),
                 .fixed_pitch = FT_IS_FIXED_WIDTH(face) != 0,
@@ -950,8 +1061,7 @@ namespace sogen
 
     std::u16string gdi_font_manager::family_name(const gdi_font_reference& font)
     {
-        (void)this->get().face(font);
-        return this->impl_->files.at(font.file)->faces.at(font.face).family;
+        return this->get().face(font).family;
     }
 
     void gdi_font_manager::clear()
@@ -1024,13 +1134,14 @@ namespace sogen
             }
             const auto ref = read_reference(buffer);
             auto& state = restored.get();
-            auto* const face = state.face(ref);
+            const auto& face = state.face(ref);
             EMU_LOGFONTW request{};
             request.lfHeight = key.height;
             request.lfWidth = key.width;
             request.lfWeight = key.weight;
             request.lfItalic = key.italic ? 1 : 0;
-            if (sized_reference(ref.file, ref.face, face, request) != ref || (character != 0 && FT_Get_Char_Index(face, character) == 0))
+            if (sized_reference(ref.file, ref.face, face, request) != ref ||
+                (character != 0 && FT_Get_Char_Index(face.handle.get(), character) == 0))
             {
                 throw std::invalid_argument("Inconsistent saved font selection");
             }

@@ -1,6 +1,7 @@
 #pragma once
 #include "emulator_utils.hpp"
 #include "handles.hpp"
+#include "system_parameters.hpp"
 
 #include <array>
 
@@ -38,14 +39,13 @@ namespace sogen
             const emulator_object<USER_SERVERINFO> srv_obj(*memory_, server_info_addr_);
             srv_obj.access([&](USER_SERVERINFO& srv) {
                 srv.cHandleEntries = MAX_HANDLES - 1; //
-                srv.defaultFontHeightScale = -11;
-                srv.defaultFontWidthScale = 0;
                 srv.dpi96DialogBaseUnitWidth = 8;
                 srv.dpi96DialogBaseUnitHeight = 16;
                 // Nonzero, so a thread's still empty CLIENTINFO key caches never pass for current.
                 srv.keyStateGeneration = 1;
                 srv.asyncKeyStateGeneration = 1;
                 srv.systemDpi = 96;
+                srv.messageFont = system_parameters::ui_font(srv.systemDpi);
                 srv.systemMetrics[0] = 1920;  // SM_CXSCREEN
                 srv.systemMetrics[1] = 1080;  // SM_CYSCREEN
                 srv.systemMetrics[2] = 17;    // SM_CXVSCROLL

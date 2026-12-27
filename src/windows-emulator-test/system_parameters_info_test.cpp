@@ -365,6 +365,12 @@ namespace sogen::test
         ASSERT_TRUE(this->query(spi_get_nonclientmetrics, ncm_without_padded_border_size, this->out));
         const auto system_metrics = this->emu.memory.read_memory<EMU_NONCLIENTMETRICS>(this->out);
         EXPECT_EQ(ncm_without_padded_border_size, system_metrics.cbSize);
+        const auto shared_font = this->emu.process.user_handles.get_server_info().read().messageFont;
+        EXPECT_EQ(-12, shared_font.lfHeight);
+        EXPECT_EQ(FW_NORMAL, shared_font.lfWeight);
+        EXPECT_EQ(DEFAULT_CHARSET, shared_font.lfCharSet);
+        EXPECT_EQ(std::u16string_view{u"Segoe UI"}, std::u16string_view{shared_font.lfFaceName});
+        EXPECT_EQ(0, std::memcmp(&shared_font, &system_metrics.lfMessageFont, sizeof(shared_font)));
         EXPECT_EQ(19, system_metrics.iMenuWidth);
         EXPECT_EQ(0xCCCCCCCC, static_cast<uint32_t>(system_metrics.iPaddedBorderWidth));
 
