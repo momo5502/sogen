@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <span>
+#include <utility>
 #include <vector>
 
 #include <platform/platform.hpp>
@@ -18,6 +20,14 @@ namespace sogen
 
 namespace sogen::gdi
 {
+    inline RECT translate_clip_rect(const RECT& rect, const int64_t x, const int64_t y)
+    {
+        const auto clamp = [](const int64_t value) {
+            return static_cast<LONG>(std::clamp<int64_t>(value, std::numeric_limits<LONG>::min(), std::numeric_limits<LONG>::max()));
+        };
+        return {.left = clamp(rect.left + x), .top = clamp(rect.top + y), .right = clamp(rect.right + x), .bottom = clamp(rect.bottom + y)};
+    }
+
     // The pixels a drawing call may change, as non-overlapping rectangles in surface coordinates.
     class clip_region
     {
@@ -41,6 +51,26 @@ namespace sogen::gdi
                 rect = intersection(rect, area);
             }
             this->remove_empty();
+        }
+
+        void intersect(const std::span<const RECT> areas, const POINT origin)
+        {
+            if (areas.size() == 1)
+            {
+                this->intersect(translate_clip_rect(areas.front(), origin.x, origin.y));
+                return;
+            }
+
+            clip_region result{};
+            for (const auto& area : areas)
+            {
+                const auto translated = translate_clip_rect(area, origin.x, origin.y);
+                for (const auto& rect : this->rects())
+                {
+                    result.append_if_not_empty(intersection(rect, translated));
+                }
+            }
+            *this = std::move(result);
         }
 
         void subtract(const RECT& area)

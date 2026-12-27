@@ -178,6 +178,13 @@ namespace sogen
 
             constexpr uint32_t k_gdi_dc_attr_hbrush_offset = 0xA0;
             constexpr uint32_t k_gdi_dc_attr_hpen_offset = 0xA8;
+            constexpr uint32_t k_gdi_dc_attr_dpi_scale_value_offset = 0x88;
+            constexpr uint32_t k_gdi_dc_attr_graphics_mode_offset = 0xD0;
+            constexpr uint32_t k_gdi_dc_attr_background_mode_byte_offset = 0xD5;
+            constexpr uint32_t k_gdi_dc_attr_fill_mode_byte_offset = 0xD6;
+            constexpr uint32_t k_gdi_dc_attr_stretch_mode_byte_offset = 0xD7;
+            constexpr uint32_t k_gdi_dc_attr_fill_mode_offset = 0xE4;
+            constexpr uint32_t k_gdi_dc_attr_stretch_mode_offset = 0xE8;
             constexpr uint32_t k_gdi_dc_attr_dc_brush_color_offset = 0xC4; // SetDCBrushColor
             constexpr uint32_t k_gdi_dc_attr_dc_pen_color_offset = 0xCC;   // SetDCPenColor
             constexpr uint32_t k_gdi_dc_attr_realized_background_color_offset = 0xB0;
@@ -294,9 +301,11 @@ namespace sogen
             constexpr int16_t k_gdi_batch_cmd_text_out = 2;
             constexpr int16_t k_gdi_batch_cmd_text_out_rect = 3;
             constexpr int16_t k_gdi_batch_cmd_poly_pat_blt = 1;
+            constexpr int16_t k_gdi_batch_cmd_select_clip_region = 5;
             constexpr int16_t k_gdi_batch_cmd_select_font = 6;
             constexpr int16_t k_gdi_batch_cmd_delete_object = 7;
             constexpr int16_t k_gdi_batch_cmd_delete_region = 8;
+            constexpr uint32_t k_gdi_batch_clip_null_region = 0x08000000u;
             constexpr uint32_t k_gdibs_no_rect = 0x80000000u;
             constexpr uint32_t k_ps_solid = 0;
             constexpr uint32_t k_ps_null = 5;
@@ -446,6 +455,15 @@ namespace sogen
                 int16_t size{};
                 int16_t cmd{};
             };
+
+            struct gdi_batch_select_clip_region
+            {
+                gdi_batch_header header{};
+                uint32_t mode{};
+                RECT rect{};
+            };
+
+            static_assert(sizeof(gdi_batch_select_clip_region) == 0x18);
 
             struct gdi_batch_select_font
             {
@@ -987,7 +1005,7 @@ namespace sogen
                 return is_empty_rect(rect) ? std::vector<RECT>{} : std::vector<RECT>{rect};
             }
 
-            RECT region_bounds(const std::vector<RECT>& rects)
+            RECT region_bounds(const std::span<const RECT> rects)
             {
                 if (rects.empty())
                 {
@@ -1411,7 +1429,165 @@ namespace sogen
                 return &surface;
             }
 
-            // Like resolve_dc_surface, plus the part of the surface the DC may change; only for the surface a call draws into.
+            bool has_window_surface(const process_context& proc, const gdi_dc_state& state)
+            {
+                return state.selected_bitmap == 0 && state.target_window != 0 &&
+                       state.target_window != proc.default_desktop_window_handle.bits;
+            }
+
+            std::optional<RECT> dc_device_bounds(const process_context& proc, const gdi_dc_state& state)
+            {
+                if (state.selected_bitmap != 0)
+                {
+                    const auto bitmap = proc.gdi_bitmap_surfaces.find(state.selected_bitmap);
+                    if (bitmap == proc.gdi_bitmap_surfaces.end())
+                    {
+                        return std::nullopt;
+                    }
+                    return RECT{.left = 0,
+                                .top = 0,
+                                .right = static_cast<LONG>(bitmap->second.width),
+                                .bottom = static_cast<LONG>(bitmap->second.height)};
+                }
+                if (!has_window_surface(proc, state))
+                {
+                    return RECT{.left = 0,
+                                .top = 0,
+                                .right = static_cast<LONG>(proc.display_width),
+                                .bottom = static_cast<LONG>(proc.display_height)};
+                }
+
+                const auto* target = proc.windows.get(state.target_window);
+                POINT origin{};
+                const auto* root = target ? gdi::resolve_surface_root(proc, *target, origin) : nullptr;
+                if (!root)
+                {
+                    return std::nullopt;
+                }
+                return gdi::translate_clip_rect({.left = 0, .top = 0, .right = root->width, .bottom = root->height},
+                                                -static_cast<int64_t>(origin.x) - root->client_x_offset(),
+                                                -static_cast<int64_t>(origin.y) - root->client_y_offset());
+            }
+
+            std::optional<gdi::clip_region> get_system_dc_clip(const syscall_context& c, const gdi_dc_state& state,
+                                                               const std::optional<POINT> surface_origin = std::nullopt)
+            {
+                const auto origin = surface_origin.value_or(POINT{});
+                gdi::clip_region visible{};
+                if (has_window_surface(c.proc, state))
+                {
+                    const auto* target = c.proc.windows.get(state.target_window);
+                    POINT root_origin{};
+                    if (!target || (!surface_origin && !gdi::resolve_surface_root(c.proc, *target, root_origin)))
+                    {
+                        return std::nullopt;
+                    }
+                    visible = gdi::window_clip(c.win_emu, *target, origin, gdi::window_clip_mode::dc);
+                }
+                else
+                {
+                    const auto bounds = dc_device_bounds(c.proc, state);
+                    if (!bounds)
+                    {
+                        return std::nullopt;
+                    }
+                    visible = gdi::clip_region{*bounds};
+                }
+                if (state.paint_update_rect)
+                {
+                    visible.intersect(gdi::translate_clip_rect(*state.paint_update_rect, origin.x, origin.y));
+                }
+                return visible;
+            }
+
+            std::optional<gdi::clip_region> get_effective_dc_clip(const syscall_context& c, const gdi_dc_state& state,
+                                                                  const std::optional<POINT> surface_origin = std::nullopt)
+            {
+                auto visible = get_system_dc_clip(c, state, surface_origin);
+                if (visible && state.application_clip_region)
+                {
+                    visible->intersect(*state.application_clip_region, surface_origin.value_or(POINT{}));
+                }
+                return visible;
+            }
+
+            int32_t effective_clip_complexity(const std::span<const RECT> rects)
+            {
+                if (rects.empty())
+                {
+                    return NULLREGION;
+                }
+
+                const auto area = [](const RECT& rect) {
+                    const auto width = static_cast<uint64_t>(static_cast<int64_t>(rect.right) - rect.left);
+                    const auto height = static_cast<uint64_t>(static_cast<int64_t>(rect.bottom) - rect.top);
+                    return width * height;
+                };
+                uint64_t covered_area = 0;
+                for (const auto& rect : rects)
+                {
+                    covered_area += area(rect);
+                }
+                return covered_area == area(region_bounds(rects)) ? SIMPLEREGION : COMPLEXREGION;
+            }
+
+            int32_t effective_dc_clip_complexity(const syscall_context& c, const gdi_dc_state& state)
+            {
+                const auto clip = get_effective_dc_clip(c, state);
+                return clip ? effective_clip_complexity(clip->rects()) : RGN_ERROR;
+            }
+
+            bool select_dc_clip_region(const syscall_context& c, gdi_dc_state& state, std::optional<std::vector<RECT>> clip,
+                                       const uint32_t mode)
+            {
+                if (mode < RGN_AND || mode > RGN_COPY || (!clip && mode != RGN_COPY))
+                {
+                    return false;
+                }
+
+                if (!clip)
+                {
+                    state.application_clip_region.reset();
+                    return true;
+                }
+
+                if (mode != RGN_COPY && state.application_clip_region)
+                {
+                    *clip = combine_regions(*state.application_clip_region, *clip, static_cast<int32_t>(mode));
+                }
+                else if (mode != RGN_COPY && mode != RGN_AND)
+                {
+                    const auto bounds = dc_device_bounds(c.proc, state);
+                    if (!bounds)
+                    {
+                        return false;
+                    }
+                    *clip = combine_regions(rect_region(*bounds), *clip, static_cast<int32_t>(mode));
+                }
+
+                state.application_clip_region = std::move(clip);
+                return true;
+            }
+
+            bool select_batched_clip_region(const syscall_context& c, gdi_dc_state& state, const gdi_batch_select_clip_region& selection)
+            {
+                const auto mode = selection.mode & ~k_gdi_batch_clip_null_region;
+                if ((selection.mode & k_gdi_batch_clip_null_region) != 0)
+                {
+                    return select_dc_clip_region(c, state, std::nullopt, mode);
+                }
+
+                // GreExtSelectClipRgnLocked accepts nonempty rectangles with signed 28-bit coordinates.
+                const auto& rect = selection.rect;
+                const auto valid_coordinate = [](const LONG coordinate) { return coordinate >= -(1 << 27) && coordinate < (1 << 27); };
+                if (is_empty_rect(rect) || !std::ranges::all_of(std::array{rect.left, rect.top, rect.right, rect.bottom}, valid_coordinate))
+                {
+                    return false;
+                }
+
+                return select_dc_clip_region(c, state, rect_region(rect), mode);
+            }
+
             gdi_bitmap_surface* resolve_dc_draw_target(const syscall_context& c, const hdc dc, int32_t& origin_x, int32_t& origin_y,
                                                        uint32_t& present_handle, gdi::clip_region& visible)
             {
@@ -1422,9 +1598,7 @@ namespace sogen
                 }
 
                 const auto& dc_state = c.proc.gdi_dc_states.at(static_cast<uint32_t>(dc));
-                const auto* target = dc_state.selected_bitmap == 0 ? c.proc.windows.get(dc_state.target_window) : nullptr;
-                visible = target ? gdi::window_clip(c.win_emu, *target, POINT{.x = origin_x, .y = origin_y}, gdi::window_clip_mode::dc)
-                                 : gdi::clip_region::whole(surface->width, surface->height);
+                visible = get_effective_dc_clip(c, dc_state, POINT{.x = origin_x, .y = origin_y}).value_or(gdi::clip_region{});
                 return surface;
             }
 
@@ -2500,7 +2674,18 @@ namespace sogen
                         break;
                     }
 
-                    if (header->cmd == k_gdi_batch_cmd_select_font && static_cast<size_t>(header->size) >= sizeof(gdi_batch_select_font))
+                    if (dc_state && header->cmd == k_gdi_batch_cmd_select_clip_region &&
+                        static_cast<size_t>(header->size) >= sizeof(gdi_batch_select_clip_region))
+                    {
+                        gdi_batch_select_clip_region selection{};
+                        std::memcpy(&selection, bytes + offset, sizeof(selection));
+                        if (select_batched_clip_region(c, *dc_state, selection) && surface)
+                        {
+                            visible = get_effective_dc_clip(c, *dc_state, POINT{.x = origin_x, .y = origin_y}).value_or(gdi::clip_region{});
+                        }
+                    }
+                    else if (header->cmd == k_gdi_batch_cmd_select_font &&
+                             static_cast<size_t>(header->size) >= sizeof(gdi_batch_select_font))
                     {
                         gdi_batch_select_font selection{};
                         std::memcpy(&selection, bytes + offset, sizeof(selection));
@@ -3013,6 +3198,33 @@ namespace sogen
                 return mapping;
             }
 
+            std::optional<RECT> map_dc_clip_rect(const syscall_context& c, const hdc dc, const RECT& rect, const bool to_device)
+            {
+                const auto attr = find_mapping_dc_attr(c, dc);
+                const auto mapping = attr ? load_dc_mapping(c, *attr) : std::nullopt;
+                if (!mapping)
+                {
+                    return std::nullopt;
+                }
+
+                const auto convert = to_device ? gdi::logical_to_device : gdi::device_to_logical;
+                const auto first = convert(*mapping, {rect.left, rect.top});
+                const auto second = convert(*mapping, {rect.right, rect.bottom});
+                if (!first || !second)
+                {
+                    return std::nullopt;
+                }
+
+                if (!to_device)
+                {
+                    return RECT{.left = first->x, .top = first->y, .right = second->x, .bottom = second->y};
+                }
+                return RECT{.left = std::min(first->x, second->x),
+                            .top = std::min(first->y, second->y),
+                            .right = std::max(first->x, second->x),
+                            .bottom = std::max(first->y, second->y)};
+            }
+
             // gdi32 trusts its cached matrices whenever flXform is clean, so a change made here has to stay dirty.
             bool store_dc_mapping(const syscall_context& c, const uint64_t dc_attr, const gdi::dc_mapping& mapping)
             {
@@ -3049,6 +3261,22 @@ namespace sogen
                 c.emu.write_memory(dc_attr + k_gdi_dc_attr_dirty_offset, &k_gdi_dirty_charset, sizeof(k_gdi_dirty_charset));
                 initialize_dc_mapping(c, dc_attr);
                 c.emu.write_memory(dc_attr + k_gdi_dc_attr_rop2_offset, &k_r2_copypen, sizeof(k_r2_copypen));
+
+                constexpr int32_t compatible_graphics_mode = 1;
+                constexpr int32_t alternate_fill_mode = 1;
+                constexpr int32_t black_on_white_stretch_mode = 1;
+                constexpr uint32_t default_dpi_scale_value = 1;
+                constexpr std::array<uint8_t, 3> default_dc_modes{k_bk_mode_opaque, alternate_fill_mode, black_on_white_stretch_mode};
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_dpi_scale_value_offset, &default_dpi_scale_value,
+                                   sizeof(default_dpi_scale_value));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_graphics_mode_offset, &compatible_graphics_mode,
+                                   sizeof(compatible_graphics_mode));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_background_mode_byte_offset, &default_dc_modes[0], sizeof(default_dc_modes[0]));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_fill_mode_byte_offset, &default_dc_modes[1], sizeof(default_dc_modes[1]));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_stretch_mode_byte_offset, &default_dc_modes[2], sizeof(default_dc_modes[2]));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_fill_mode_offset, &alternate_fill_mode, sizeof(alternate_fill_mode));
+                c.emu.write_memory(dc_attr + k_gdi_dc_attr_stretch_mode_offset, &black_on_white_stretch_mode,
+                                   sizeof(black_on_white_stretch_mode));
 
                 constexpr uint32_t white = 0x00FFFFFFu;
                 c.emu.write_memory(dc_attr + k_gdi_dc_attr_dc_brush_color_offset, &white, sizeof(white));
@@ -3177,8 +3405,25 @@ namespace sogen
             {
                 switch (index)
                 {
+                case 0: // DRIVERVERSION
+                    return 0x4000;
                 case 2: // TECHNOLOGY
                     return 1;
+                case 16: // NUMBRUSHES
+                case 18: // NUMPENS
+                    return std::numeric_limits<uint32_t>::max();
+                case 28: // CURVECAPS
+                    return 0x1FF;
+                case 30: // LINECAPS
+                    return 0xFE;
+                case 32: // POLYGONALCAPS
+                    return 0xFF;
+                case 34: // TEXTCAPS
+                    return 0x7807;
+                case 106: // NUMRESERVED
+                    return 20;
+                case 108: // COLORRES
+                    return 24;
                 case 4: // HORZSIZE
                     return (proc.display_width * 254) / (k_default_dpi * 10);
                 case 6: // VERTSIZE
@@ -5291,19 +5536,22 @@ namespace sogen
             return c.emu.try_write_memory(result, &origin, sizeof(origin)) ? TRUE : FALSE;
         }
 
-        BOOL handle_NtGdiGetDCDword(const syscall_context& c, const hdc dc, const uint32_t /*index*/, const emulator_pointer result)
+        BOOL handle_NtGdiGetDCDword(const syscall_context& c, const hdc dc, const uint32_t index, const emulator_pointer result)
         {
-            if (dc == 0 || result == 0)
+            if (dc == 0 || result == 0 || index > 8)
             {
                 return FALSE;
             }
 
-            // gdi32 only falls back to this syscall for DC dwords it does not cache client-side
-            // (e.g. GdiGetIsMemDc). 0 is the correct default for the control paint path: the paint
-            // DC is a real (non-memory) DC, so "is memory DC" is false.
-            uint32_t value = 0;
-            c.emu.write_memory(result, &value, sizeof(value));
-            return TRUE;
+            const auto dc_state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (dc_state == c.proc.gdi_dc_states.end())
+            {
+                return FALSE;
+            }
+
+            constexpr uint32_t is_memory_dc_index = 7;
+            const uint32_t value = index == is_memory_dc_index && dc_state->second.is_memory_dc ? 1 : 0;
+            return c.emu.try_write_memory(result, &value, sizeof(value)) ? TRUE : FALSE;
         }
 
         BOOL handle_NtGdiSetBrushOrg(const syscall_context& c, const hdc dc, const int /*x*/, const int /*y*/, const emulator_pointer prev)
@@ -6362,9 +6610,66 @@ namespace sogen
             return combine_regions(*first, *second, RGN_XOR).empty() ? TRUE : FALSE;
         }
 
-        int32_t handle_NtGdiGetRandomRgn(const syscall_context&, const hdc dc, const uint64_t region, const LONG /*index*/)
+        int32_t handle_NtGdiGetRandomRgn(const syscall_context& c, const hdc dc, const uint64_t region, const LONG index)
         {
-            return (dc != 0 && region != 0) ? 1 : 0;
+            constexpr LONG cliprgn = 1;
+            constexpr LONG apirgn = 3;
+            constexpr LONG sysrgn = 4;
+            if (index == 5)
+            {
+                return 0;
+            }
+
+            const auto dc_state_it = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (dc_state_it == c.proc.gdi_dc_states.end())
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return -1;
+            }
+
+            uint64_t region_attr = 0;
+            if (!get_gdi_object_address(c, static_cast<uint32_t>(region), k_gdi_region_type, region_attr))
+            {
+                return -1;
+            }
+
+            const auto& dc_state = dc_state_it->second;
+            if (index == cliprgn || index == apirgn)
+            {
+                if (!dc_state.application_clip_region)
+                {
+                    return 0;
+                }
+
+                return store_gdi_region(c, static_cast<uint32_t>(region), *dc_state.application_clip_region) == RGN_ERROR ? -1 : 1;
+            }
+            if (index != sysrgn)
+            {
+                return 0;
+            }
+
+            const auto visible = get_system_dc_clip(c, dc_state);
+            if (!visible)
+            {
+                return -1;
+            }
+
+            drawing_offset screen_origin{};
+            if (has_window_surface(c.proc, dc_state))
+            {
+                const auto* target = c.proc.windows.get(dc_state.target_window);
+                const auto origin = c.proc.window_screen_origin(*target);
+                screen_origin.x = static_cast<int64_t>(origin.x) + target->client_x_offset();
+                screen_origin.y = static_cast<int64_t>(origin.y) + target->client_y_offset();
+            }
+
+            auto screen_rects = combine_regions(visible->rects(), {}, RGN_COPY);
+            for (auto& rect : screen_rects)
+            {
+                rect = screen_origin.translate(rect);
+            }
+
+            return store_gdi_region(c, static_cast<uint32_t>(region), std::move(screen_rects)) == RGN_ERROR ? -1 : 1;
         }
 
         int32_t handle_NtGdiGetRgnBox(const syscall_context& c, const handle region, const emulator_pointer output)
@@ -6430,7 +6735,7 @@ namespace sogen
 
         int32_t handle_NtGdiGetAppClipBox(const syscall_context& c, const hdc dc, const emulator_object<RECT> rect)
         {
-            if (dc == 0 || !rect)
+            if (!rect)
             {
                 return 0;
             }
@@ -6438,36 +6743,30 @@ namespace sogen
             const auto dc_it = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
             if (dc_it == c.proc.gdi_dc_states.end())
             {
-                return 0;
+                set_guest_last_error(c, k_error_invalid_handle);
+                return RGN_ERROR;
             }
 
-            RECT clip_rect{};
-            const auto& dc_state = dc_it->second;
-
-            if (dc_state.selected_bitmap != 0)
+            const auto clip = get_effective_dc_clip(c, dc_it->second);
+            if (!clip)
             {
-                const auto bmp_it = c.proc.gdi_bitmap_surfaces.find(dc_state.selected_bitmap);
-                if (bmp_it == c.proc.gdi_bitmap_surfaces.end())
-                {
-                    return 0;
-                }
-
-                clip_rect.right = static_cast<LONG>(bmp_it->second.width);
-                clip_rect.bottom = static_cast<LONG>(bmp_it->second.height);
-                rect.write(clip_rect);
-                return 2;
+                return RGN_ERROR;
             }
 
-            const auto* win = dc_state.target_window != 0 ? c.proc.windows.get(dc_state.target_window) : nullptr;
-            if (!win)
+            if (clip->rects().empty())
             {
-                return 0;
+                rect.write(RECT{});
+                return NULLREGION;
             }
 
-            clip_rect.right = win->width;
-            clip_rect.bottom = win->height;
-            rect.write(clip_rect);
-            return 2;
+            const auto bounds = map_dc_clip_rect(c, dc, region_bounds(clip->rects()), false);
+            if (!bounds)
+            {
+                return RGN_ERROR;
+            }
+
+            rect.write(*bounds);
+            return effective_clip_complexity(clip->rects());
         }
 
         int32_t handle_NtGdiExcludeClipRect(const syscall_context&, const hdc dc, const LONG /*x_left*/, const LONG /*y_top*/,
@@ -6476,21 +6775,34 @@ namespace sogen
             return dc != 0 ? 2 : 0;
         }
 
-        int32_t handle_NtGdiIntersectClipRect(const syscall_context&, const hdc dc, const LONG /*x_left*/, const LONG /*y_top*/,
-                                              const LONG /*x_right*/, const LONG /*y_bottom*/)
+        int32_t handle_NtGdiIntersectClipRect(const syscall_context& c, const hdc dc, const LONG x_left, const LONG y_top,
+                                              const LONG x_right, const LONG y_bottom)
         {
-            return dc != 0 ? 2 : 0;
+            const auto dc_state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (dc_state == c.proc.gdi_dc_states.end())
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return RGN_ERROR;
+            }
+
+            auto& state = dc_state->second;
+            const RECT rect{.left = x_left, .top = y_top, .right = x_right, .bottom = y_bottom};
+            const auto mapped = map_dc_clip_rect(c, dc, rect, true);
+            if (!mapped)
+            {
+                return RGN_ERROR;
+            }
+
+            // Windows reports COMPLEXREGION on the rectangular fast path, even for two disjoint nonempty rectangles.
+            const bool rectangular =
+                !state.application_clip_region || (state.application_clip_region->size() == 1 && !is_empty_rect(*mapped));
+            select_dc_clip_region(c, state, rect_region(*mapped), RGN_AND);
+            return rectangular || (state.application_clip_region && !state.application_clip_region->empty()) ? COMPLEXREGION : NULLREGION;
         }
 
         BOOL handle_NtGdiRectVisible(const syscall_context& c, const hdc dc, const emulator_object<RECT> rect)
         {
-            if (dc == 0 || !rect)
-            {
-                return FALSE;
-            }
-
-            RECT target = rect.read();
-            if (target.left >= target.right || target.top >= target.bottom)
+            if (!rect)
             {
                 return FALSE;
             }
@@ -6498,39 +6810,25 @@ namespace sogen
             const auto dc_it = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
             if (dc_it == c.proc.gdi_dc_states.end())
             {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return -1;
+            }
+
+            const auto clip = get_effective_dc_clip(c, dc_it->second);
+            if (!clip)
+            {
                 return FALSE;
             }
 
-            RECT clip{};
-            const auto& dc_state = dc_it->second;
-            if (dc_state.selected_bitmap != 0)
+            const auto mapped = map_dc_clip_rect(c, dc, rect.read(), true);
+            if (!mapped)
             {
-                const auto bmp_it = c.proc.gdi_bitmap_surfaces.find(dc_state.selected_bitmap);
-                if (bmp_it == c.proc.gdi_bitmap_surfaces.end())
-                {
-                    return FALSE;
-                }
-
-                clip.right = static_cast<LONG>(bmp_it->second.width);
-                clip.bottom = static_cast<LONG>(bmp_it->second.height);
-            }
-            else
-            {
-                const auto* win = dc_state.target_window != 0 ? c.proc.windows.get(dc_state.target_window) : nullptr;
-                if (!win)
-                {
-                    return FALSE;
-                }
-
-                clip.right = win->width;
-                clip.bottom = win->height;
+                return FALSE;
             }
 
-            const LONG visible_left = (std::max)(target.left, clip.left);
-            const LONG visible_top = (std::max)(target.top, clip.top);
-            const LONG visible_right = (std::min)(target.right, clip.right);
-            const LONG visible_bottom = (std::min)(target.bottom, clip.bottom);
-            return (visible_left < visible_right && visible_top < visible_bottom) ? TRUE : FALSE;
+            return std::ranges::any_of(clip->rects(), [&](const RECT& area) {
+                return mapped->left < area.right && mapped->right > area.left && mapped->top < area.bottom && mapped->bottom > area.top;
+            });
         }
 
         uint32_t handle_NtGdiGetCharSet(const syscall_context& c, const hdc dc)
@@ -6544,9 +6842,33 @@ namespace sogen
             return info->packed();
         }
 
-        int32_t handle_NtGdiExtSelectClipRgn(const syscall_context&, const hdc dc, const uint64_t /*region*/, const LONG /*mode*/)
+        uint32_t handle_NtGdiGetSystemPaletteUse(const syscall_context&, const hdc)
         {
-            return dc != 0 ? 1 : -1;
+            return 0;
+        }
+
+        int32_t handle_NtGdiExtSelectClipRgn(const syscall_context& c, const hdc dc, const uint64_t region, const LONG mode)
+        {
+            const auto dc_state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc));
+            if (dc_state == c.proc.gdi_dc_states.end())
+            {
+                set_guest_last_error(c, k_error_invalid_handle);
+                return RGN_ERROR;
+            }
+            if (mode < RGN_AND || mode > RGN_COPY)
+            {
+                set_guest_last_error(c, k_error_invalid_parameter);
+                return RGN_ERROR;
+            }
+
+            auto clip = region == 0 ? std::nullopt : read_gdi_region(c, static_cast<uint32_t>(region));
+            auto& state = dc_state->second;
+            if ((region != 0 && !clip) || !select_dc_clip_region(c, state, std::move(clip), static_cast<uint32_t>(mode)))
+            {
+                return RGN_ERROR;
+            }
+
+            return effective_dc_clip_complexity(c, state);
         }
 
         BOOL handle_NtGdiLineTo(const syscall_context& c, const hdc dc, const LONG x_end, const LONG y_end)
@@ -9950,7 +10272,8 @@ namespace sogen
             int32_t origin_x = 0;
             int32_t origin_y = 0;
             uint32_t present_handle = 0;
-            auto* surface = resolve_dc_surface(c, dc, origin_x, origin_y, present_handle);
+            gdi::clip_region visible{};
+            auto* surface = resolve_dc_draw_target(c, dc, origin_x, origin_y, present_handle, visible);
             if (!surface)
             {
                 return clr_invalid;
@@ -9959,6 +10282,10 @@ namespace sogen
             const auto position = device_position(c, dc, x, y);
             const int64_t sx = position.x + origin_x;
             const int64_t sy = position.y + origin_y;
+            if (!visible.contains(sx, sy))
+            {
+                return clr_invalid;
+            }
             const auto area = clamped_to_surface(*surface, sx, sy, sx + 1, sy + 1);
             if (area.left >= area.right || area.top >= area.bottom || !transfer_dib(c, *surface, area, dib_transfer::load))
             {

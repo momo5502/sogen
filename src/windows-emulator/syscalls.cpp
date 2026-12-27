@@ -1067,6 +1067,7 @@ namespace sogen
         int32_t handle_NtGdiIntersectClipRect(const syscall_context& c, hdc dc, LONG x_left, LONG y_top, LONG x_right, LONG y_bottom);
         BOOL handle_NtGdiRectVisible(const syscall_context& c, hdc dc, emulator_object<RECT> rect);
         uint32_t handle_NtGdiGetCharSet(const syscall_context& c, hdc dc);
+        uint32_t handle_NtGdiGetSystemPaletteUse(const syscall_context& c, hdc dc);
         int32_t handle_NtGdiExtSelectClipRgn(const syscall_context& c, hdc dc, uint64_t region, LONG mode);
         BOOL handle_NtGdiLineTo(const syscall_context& c, hdc dc, LONG x_end, LONG y_end);
         BOOL handle_NtGdiRectangle(const syscall_context& c, hdc dc, LONG left, LONG top, LONG right, LONG bottom);
@@ -2138,6 +2139,7 @@ namespace sogen
         add_handler(NtGdiIntersectClipRect);
         add_handler(NtGdiRectVisible);
         add_handler(NtGdiGetCharSet);
+        add_handler(NtGdiGetSystemPaletteUse);
         add_handler(NtGdiExtSelectClipRgn);
         add_handler(NtGdiLineTo);
         add_handler(NtGdiRectangle);
