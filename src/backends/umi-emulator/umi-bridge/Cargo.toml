@@ -7,4 +7,4 @@ edition = "2024"
 crate-type = ["staticlib"]
 
 [dependencies]
-umi = { git = "https://github.com/momo5502/umi", rev = "6504098d8df070c20299d809f7f5d2a8bd18de69" }
+umi = { git = "https://github.com/momo5502/umi", rev = "7f8343d4cc901f35e998a55fe9cc3f7462625476" }
