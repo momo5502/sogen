@@ -385,6 +385,10 @@ namespace sogen::test
     TEST_F(SectionViewLifetimeTest, SnapshotRestoresUnviewedNamedStorageAfterExternalWrites)
     {
         auto backing = utils::shared_host_buffer::create_named(section_size);
+        if (backing.name().empty())
+        {
+            GTEST_SKIP() << "This host has no named shared memory";
+        }
         auto external = utils::shared_host_buffer::open_named(backing.name(), section_size);
         ASSERT_TRUE(external.has_value());
         backing.data()[0] = 0x42;
