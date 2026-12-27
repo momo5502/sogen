@@ -372,6 +372,35 @@ namespace sogen::test
         EXPECT_EQ(fields.read(0), fields.read(1));
     }
 
+    TEST_F(InformationClassTest, ProcessDebugObjectHandleOfAnUndebuggedProcessIsNull)
+    {
+        mapped_module module{};
+        this->emu->mod_manager.executable = &module;
+        const emulator_object<handle> debug_object{this->emu->memory, this->data().address};
+
+        for (const uint32_t length : {0u, 4u, 16u})
+        {
+            debug_object.write(garbage_handle);
+            EXPECT_EQ(STATUS_INFO_LENGTH_MISMATCH,
+                      this->query_process(CURRENT_PROCESS, ProcessDebugObjectHandle, {.address = this->data().address, .length = length}))
+                << length;
+            EXPECT_EQ(garbage_handle, debug_object.read()) << length;
+        }
+
+        EXPECT_EQ(STATUS_PORT_NOT_SET,
+                  this->query_process(CURRENT_PROCESS, ProcessDebugObjectHandle, {.address = this->data().address, .length = 8}));
+        EXPECT_EQ(NULL_HANDLE, debug_object.read());
+        EXPECT_EQ(8u, this->returned_length());
+
+        debug_object.write(garbage_handle);
+        EXPECT_EQ(STATUS_PORT_NOT_SET,
+                  syscalls::handle_NtQueryInformationProcess(this->context(), CURRENT_PROCESS, ProcessDebugObjectHandle,
+                                                             this->data().address, 8, {this->emu->memory}));
+        EXPECT_EQ(NULL_HANDLE, debug_object.read());
+
+        this->emu->mod_manager.executable = nullptr;
+    }
+
     // The output's probe takes a guard page's guard and fails the query with STATUS_GUARD_PAGE_VIOLATION; the next query
     // finds an ordinary page (19041 on the host).
     TEST_F(InformationClassTest, QueryProcessOutputOnAGuardPageFailsWithItsGuard)
