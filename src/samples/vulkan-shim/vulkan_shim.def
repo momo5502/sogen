@@ -96,6 +96,7 @@ EXPORTS
     vkCmdSetDepthBounds
     vkCmdSetDepthBoundsTestEnable
     vkCmdSetDepthClipEnableEXT
+    vkCmdSetDepthClipNegativeOneToOneEXT
     vkCmdSetDepthCompareOp
     vkCmdSetDepthTestEnable
     vkCmdSetDepthWriteEnable

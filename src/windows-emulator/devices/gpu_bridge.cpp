@@ -4033,6 +4033,7 @@ namespace sogen
                     .subpass = request.subpass,
                     .pipeline_layout = request.pipeline_layout,
                     .stages = stages,
+                    .depth_clip_negative_one_to_one = request.depth_clip_negative_one_to_one != 0,
                     .tessellation = tessellation,
                     .flags = request.flags,
                     .library_parts = request.library_parts,

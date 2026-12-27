@@ -867,6 +867,7 @@ namespace sogen
             uint32_t subpass{};
             uint64_t pipeline_layout{};
             std::span<const pipeline_stage> stages{};
+            bool depth_clip_negative_one_to_one{};
             tessellation_state tessellation{};
             uint64_t flags{};         // VkPipelineCreateFlags2
             uint32_t library_parts{}; // VkGraphicsPipelineLibraryFlagsEXT this pipeline defines
