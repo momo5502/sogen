@@ -3626,7 +3626,6 @@ namespace sogen
             if (const auto dc_state = c.proc.gdi_dc_states.find(static_cast<uint32_t>(dc)); dc_state != c.proc.gdi_dc_states.end())
             {
                 dc_state->second.paint_update_rect = win->update_pending ? win->update_rect : RECT{};
-                dc_state->second.has_paint_update_rect = true;
             }
 
             validate_window(*win);

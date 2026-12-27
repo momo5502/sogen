@@ -1493,9 +1493,9 @@ namespace sogen
                     }
                     visible = gdi::clip_region{*bounds};
                 }
-                if (state.has_paint_update_rect)
+                if (state.paint_update_rect)
                 {
-                    visible.intersect(gdi::translate_clip_rect(state.paint_update_rect, origin.x, origin.y));
+                    visible.intersect(gdi::translate_clip_rect(*state.paint_update_rect, origin.x, origin.y));
                 }
                 return visible;
             }
@@ -1504,9 +1504,9 @@ namespace sogen
                                                                   const std::optional<POINT> surface_origin = std::nullopt)
             {
                 auto visible = get_system_dc_clip(c, state, surface_origin);
-                if (visible && state.has_application_clip_region)
+                if (visible && state.application_clip_region)
                 {
-                    visible->intersect(state.application_clip_region, surface_origin.value_or(POINT{}));
+                    visible->intersect(*state.application_clip_region, surface_origin.value_or(POINT{}));
                 }
                 return visible;
             }
@@ -1547,14 +1547,13 @@ namespace sogen
 
                 if (!clip)
                 {
-                    state.application_clip_region.clear();
-                    state.has_application_clip_region = false;
+                    state.application_clip_region.reset();
                     return true;
                 }
 
-                if (mode != RGN_COPY && state.has_application_clip_region)
+                if (mode != RGN_COPY && state.application_clip_region)
                 {
-                    *clip = combine_regions(state.application_clip_region, *clip, static_cast<int32_t>(mode));
+                    *clip = combine_regions(*state.application_clip_region, *clip, static_cast<int32_t>(mode));
                 }
                 else if (mode != RGN_COPY && mode != RGN_AND)
                 {
@@ -1566,8 +1565,7 @@ namespace sogen
                     *clip = combine_regions(rect_region(*bounds), *clip, static_cast<int32_t>(mode));
                 }
 
-                state.application_clip_region = std::move(*clip);
-                state.has_application_clip_region = true;
+                state.application_clip_region = std::move(clip);
                 return true;
             }
 
@@ -6638,12 +6636,12 @@ namespace sogen
             const auto& dc_state = dc_state_it->second;
             if (index == cliprgn || index == apirgn)
             {
-                if (!dc_state.has_application_clip_region)
+                if (!dc_state.application_clip_region)
                 {
                     return 0;
                 }
 
-                return store_gdi_region(c, static_cast<uint32_t>(region), dc_state.application_clip_region) == RGN_ERROR ? -1 : 1;
+                return store_gdi_region(c, static_cast<uint32_t>(region), *dc_state.application_clip_region) == RGN_ERROR ? -1 : 1;
             }
             if (index != sysrgn)
             {
@@ -6797,9 +6795,9 @@ namespace sogen
 
             // Windows reports COMPLEXREGION on the rectangular fast path, even for two disjoint nonempty rectangles.
             const bool rectangular =
-                !state.has_application_clip_region || (state.application_clip_region.size() == 1 && !is_empty_rect(*mapped));
+                !state.application_clip_region || (state.application_clip_region->size() == 1 && !is_empty_rect(*mapped));
             select_dc_clip_region(c, state, rect_region(*mapped), RGN_AND);
-            return rectangular || !state.application_clip_region.empty() ? COMPLEXREGION : NULLREGION;
+            return rectangular || (state.application_clip_region && !state.application_clip_region->empty()) ? COMPLEXREGION : NULLREGION;
         }
 
         BOOL handle_NtGdiRectVisible(const syscall_context& c, const hdc dc, const emulator_object<RECT> rect)

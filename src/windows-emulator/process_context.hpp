@@ -224,10 +224,8 @@ namespace sogen
         bool is_memory_dc{};
         // Retrieved with GetDC and friends, which hand out the desktop window's DC for no window.
         bool is_window_dc{};
-        RECT paint_update_rect{};
-        bool has_paint_update_rect{};
-        bool has_application_clip_region{};
-        std::vector<RECT> application_clip_region{};
+        std::optional<RECT> paint_update_rect{};
+        std::optional<std::vector<RECT>> application_clip_region{};
         gdi_dc_bounds application_bounds{};
         gdi_dc_bounds window_manager_bounds{};
 
@@ -240,10 +238,8 @@ namespace sogen
             buffer.write(this->current_y);
             buffer.write(this->is_memory_dc);
             buffer.write(this->is_window_dc);
-            buffer.write(this->paint_update_rect);
-            buffer.write(this->has_paint_update_rect);
-            buffer.write(this->has_application_clip_region);
-            buffer.write(this->application_clip_region);
+            buffer.write_optional(this->paint_update_rect);
+            buffer.write_optional(this->application_clip_region);
             this->application_bounds.serialize(buffer);
             this->window_manager_bounds.serialize(buffer);
         }
@@ -257,10 +253,8 @@ namespace sogen
             buffer.read(this->current_y);
             buffer.read(this->is_memory_dc);
             buffer.read(this->is_window_dc);
-            buffer.read(this->paint_update_rect);
-            buffer.read(this->has_paint_update_rect);
-            buffer.read(this->has_application_clip_region);
-            buffer.read(this->application_clip_region);
+            buffer.read_optional(this->paint_update_rect);
+            buffer.read_optional(this->application_clip_region);
             this->application_bounds.deserialize(buffer);
             this->window_manager_bounds.deserialize(buffer);
         }
