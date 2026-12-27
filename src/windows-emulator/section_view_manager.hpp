@@ -11,6 +11,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 #include <cstdint>
 
@@ -67,7 +68,8 @@ namespace sogen
         void add_reference(uint64_t storage_id);
         void release_storage(uint64_t storage_id);
         size_t storage_size(uint64_t storage_id) const;
-        const utils::shared_host_buffer* storage_memory(uint64_t storage_id) const;
+        std::optional<std::span<const uint8_t>> storage_data(uint64_t storage_id) const;
+        std::string_view storage_name(uint64_t storage_id) const;
 
         // Maps the view at address, or in place of a placeholder there, when it is nonzero.
         uint64_t map_view(memory_manager& memory, uint64_t storage_id, uint64_t offset, size_t size, nt_memory_permission permissions,
@@ -76,7 +78,8 @@ namespace sogen
         bool contains(uint64_t address, uint64_t size) const;
 
         void serialize(utils::buffer_serializer& buffer, const memory_manager& memory) const;
-        void deserialize(utils::buffer_deserializer& buffer);
+        void capture_snapshot();
+        void deserialize(utils::buffer_deserializer& buffer, bool is_snapshot = false);
         void restore_views(memory_manager& memory);
 
       private:
@@ -87,6 +90,8 @@ namespace sogen
             std::optional<file_identity> file{};
             std::u16string file_name{};
             file_stamp stamp{};
+            // Views and named backings can be written without a manager call, so they stay dirty across restores.
+            bool snapshot_dirty{true};
         };
 
         struct view
