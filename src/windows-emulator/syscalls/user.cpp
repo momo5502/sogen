@@ -6424,19 +6424,44 @@ namespace sogen
                 return handle_default_window_proc_message(c, *win, msg, w_param, l_param, ansi);
             }
 
-            const bool cross_thread = win->thread_id != c.thread().id;
-            const bool wait_for_reply = cross_thread && (type == FNID_SENDMESSAGE || type == FNID_SENDMESSAGEFF);
-
             // xxxSendMessageCallback defers this combination even on the owning thread.
             send_message_callback_info info{};
             const bool deferred_notification = type == FNID_SENDMESSAGECALLBACK && result_info != 0 &&
                                                c.win_emu.memory.try_read_memory(result_info, &info, sizeof(info)) && info.callback == 0 &&
                                                info.data == 1;
 
-            if (wait_for_reply || deferred_notification)
+            if (win->thread_id != c.thread().id || deferred_notification)
             {
                 auto* target = c.proc.find_thread_by_id(win->thread_id);
-                if (!target || target->is_terminated())
+                if (!target)
+                {
+                    return FALSE;
+                }
+
+                const bool wait_for_reply = type == FNID_SENDMESSAGE || type == FNID_SENDMESSAGEFF;
+
+                if (type == FNID_SENDMESSAGECALLBACK)
+                {
+                    // TODO: This is a bit incorrect. We're supposed to wait until the message is received, but this is fine for a first
+                    //       minimal version.
+                    if (!deferred_notification)
+                    {
+                        sogen::msg queued_message{};
+                        queued_message.window = hwnd;
+                        queued_message.message = msg;
+                        queued_message.wParam = w_param;
+                        queued_message.lParam = l_param;
+                        target->post_message(c.win_emu, queued_message);
+                        return TRUE;
+                    }
+                }
+                else if (!wait_for_reply)
+                {
+                    c.win_emu.log.warn("Unsupported deferred NtUserMessageCall type: 0x%X\n", static_cast<unsigned int>(type));
+                    return FALSE;
+                }
+
+                if (target->is_terminated())
                 {
                     return FALSE;
                 }
@@ -6461,29 +6486,6 @@ namespace sogen
                     return 0;
                 }
                 return TRUE;
-            }
-
-            if (cross_thread)
-            {
-                // TODO: This is a bit incorrect. We're supposed to wait until the message is received, but this is fine for a first
-                //       minimal version.
-                if (type == FNID_SENDMESSAGECALLBACK)
-                {
-                    if (auto* t = c.proc.find_thread_by_id(win->thread_id))
-                    {
-                        sogen::msg queued_message{};
-                        queued_message.window = hwnd;
-                        queued_message.message = msg;
-                        queued_message.wParam = w_param;
-                        queued_message.lParam = l_param;
-                        t->post_message(c.win_emu, queued_message);
-                        return TRUE;
-                    }
-                    return FALSE;
-                }
-
-                c.win_emu.log.warn("Unsupported cross-thread NtUserMessageCall type: 0x%X\n", static_cast<unsigned int>(type));
-                return 0;
             }
 
             const auto prepared = prepare_message_text(c, *win, msg, w_param, l_param, ansi);
