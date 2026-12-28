@@ -6482,7 +6482,7 @@ namespace sogen
                     return FALSE;
                 }
 
-                c.win_emu.log.warn("Unsupported cross-thread NtUserMessageCall type: 0x%X\n", type);
+                c.win_emu.log.warn("Unsupported cross-thread NtUserMessageCall type: 0x%X\n", static_cast<unsigned int>(type));
                 return 0;
             }
 

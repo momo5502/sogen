@@ -40,7 +40,7 @@ namespace sogen
             const auto size = static_cast<uint32_t>(aligned_size);
             auto& memory = c.win_emu.memory;
             const auto address = memory.allocate_memory(size, memory_permission::read_write, false, 0,
-                                                        memory_region_kind::private_allocation, highest_address);
+                                                        memory_region_kind::pagefile_section_view, highest_address);
             if (!address)
             {
                 buffers.erase(entry);

@@ -25,6 +25,9 @@ namespace sogen::syscalls
     NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
     NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context& c, emulator_pointer channel, emulator_object<uint32_t> size,
                                                 emulator_pointer buffer);
+    NTSTATUS handle_NtDCompositionDestroyChannel(const syscall_context& c, uint32_t channel_id);
+    NTSTATUS handle_NtFreeVirtualMemory(const syscall_context& c, handle process_handle, emulator_object<uint64_t> base_address,
+                                        emulator_object<uint64_t> region_size, uint32_t free_type);
     NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
                                              uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
     NTSTATUS handle_NtDCompositionGetFrameStatistics(const syscall_context& c, emulator_pointer statistics, emulator_pointer details);
@@ -244,6 +247,30 @@ namespace sogen::test
         ASSERT_NE(0u, buffer);
         EXPECT_EQ(0u, buffer % 4096);
         EXPECT_TRUE(win_emu.memory.try_write_memory(buffer, inputs.data(), sizeof(inputs)));
+    }
+
+    TEST(DxgkSubmissionTest, CompositionBufferCannotBeFreedBeforeChannelDestruction)
+    {
+        auto win_emu = make_emulator();
+        const syscall_context c{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = win_emu.process};
+        auto& memory = win_emu.memory;
+        const auto storage = memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, storage);
+        const emulator_object<uint32_t> channel{memory, storage};
+        const emulator_object<uint32_t> size{memory, channel.end()};
+        const emulator_object<uint64_t> buffer{memory, size.end()};
+        const emulator_object<uint64_t> release_size{memory, buffer.end()};
+        size.write(0x1000);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDCompositionCreateChannel(c, channel.value(), size, buffer.value()));
+
+        const auto address = buffer.read();
+        release_size.write(0);
+        EXPECT_EQ(STATUS_UNABLE_TO_DELETE_SECTION,
+                  syscalls::handle_NtFreeVirtualMemory(c, CURRENT_PROCESS, buffer, release_size, MEM_RELEASE));
+        const emulator_object<uint32_t> command{memory, address};
+        EXPECT_TRUE(command.try_write(1));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDCompositionDestroyChannel(c, channel.read()));
+        EXPECT_FALSE(memory.get_region_info(address).is_reserved);
     }
 
     TEST(DxgkSubmissionTest, FinishEventResetBeforeSchedulerPassStillCompletesSubmission)
