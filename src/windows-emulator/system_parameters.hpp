@@ -43,6 +43,7 @@ namespace sogen
 
     namespace system_parameters
     {
+        EMU_LOGFONTW ui_font(uint32_t dpi);
         BOOL fail_with(const syscall_context& c, DWORD error);
         bool is_misaligned_output(const syscall_context& c, uint64_t value);
         BOOL write_output(const syscall_context& c, uint64_t value, const void* data, size_t size);

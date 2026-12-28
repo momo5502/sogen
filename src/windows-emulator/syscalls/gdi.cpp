@@ -4606,22 +4606,38 @@ namespace sogen
             return TRUE;
         }
 
-        uint64_t handle_NtGdiAddFontMemResourceEx(const syscall_context& c, const emulator_pointer /*buffer*/,
-                                                  const uint32_t /*buffer_size*/, const emulator_pointer /*design_vector*/,
-                                                  const uint32_t /*design_vector_size*/, const emulator_object<uint32_t> num_fonts)
+        uint64_t handle_NtGdiAddFontMemResourceEx(const syscall_context& c, const emulator_pointer buffer, const uint32_t buffer_size,
+                                                  const emulator_pointer /*design_vector*/, const uint32_t /*design_vector_size*/,
+                                                  const emulator_object<uint32_t> num_fonts)
         {
-            const auto handle_value = allocate_gdi_object(c, k_gdi_font_type, k_gdi_font_attr_size);
-            if (handle_value == 0)
+            if (!buffer || !buffer_size || buffer_size > gdi_font_manager::maximum_file_bytes || !num_fonts)
             {
                 return 0;
             }
 
-            if (num_fonts)
+            auto& fonts = c.proc.gdi_font_resources;
+            try
             {
-                num_fonts.write(1);
-            }
+                std::vector<std::byte> bytes(buffer_size);
+                if (!c.win_emu.memory.try_read_memory(buffer, bytes.data(), bytes.size()))
+                {
+                    return 0;
+                }
 
-            return handle_value;
+                uint32_t count{};
+                const auto handle = fonts.add_memory_font(std::move(bytes), count);
+                if (handle && !num_fonts.try_write(count))
+                {
+                    fonts.remove_memory_font(handle);
+                    return 0;
+                }
+
+                return handle;
+            }
+            catch (...)
+            {
+                return 0;
+            }
         }
 
         int32_t handle_NtGdiAddFontResourceW(const syscall_context&, const emulator_pointer files, const uint32_t character_count,
@@ -4636,9 +4652,13 @@ namespace sogen
             return static_cast<int32_t>(file_count);
         }
 
-        BOOL handle_NtGdiRemoveFontMemResourceEx(const syscall_context& /*c*/, const uint64_t font_handle)
+        BOOL handle_NtGdiRemoveFontMemResourceEx(const syscall_context& c, const uint64_t font_handle)
         {
-            return font_handle != 0 ? TRUE : FALSE;
+            if (font_handle > UINT32_MAX)
+            {
+                return FALSE;
+            }
+            return c.proc.gdi_font_resources.remove_memory_font(static_cast<uint32_t>(font_handle)) ? TRUE : FALSE;
         }
 
         uint64_t handle_NtGdiCreateCompatibleBitmap(const syscall_context& c, const hdc /*dc*/, const uint32_t width, const uint32_t height)
@@ -5884,6 +5904,71 @@ namespace sogen
             return 0;
         }
 
+        namespace
+        {
+            static_assert(offsetof(EMU_NEWTEXTMETRICW, ntmFlags) == k_textmetric_size);
+
+            struct dc_font_metrics
+            {
+                EMU_NEWTEXTMETRICW text{};
+                uint32_t units_per_em{2048};
+                int32_t typo_ascent{k_default_font_ascent};
+                int32_t typo_descent{-static_cast<int32_t>(k_default_font_descent)};
+                int32_t typo_line_gap{};
+            };
+
+            dc_font_metrics dc_text_metrics(const syscall_context& c, const hdc dc)
+            {
+                dc_font_metrics result{};
+                auto& tm = result.text;
+                tm.tmHeight = k_default_font_height;
+                tm.tmAscent = k_default_font_ascent;
+                tm.tmDescent = k_default_font_descent;
+                tm.tmAveCharWidth = k_default_font_width;
+                tm.tmMaxCharWidth = k_default_font_width;
+                tm.tmWeight = k_default_font_weight;
+                tm.tmFirstChar = u' ';
+                tm.tmLastChar = u'~';
+                tm.tmDefaultChar = u'?';
+                tm.tmBreakChar = u' ';
+                const auto charset = get_dc_charset(c, dc);
+                tm.tmCharSet = charset ? charset->charset : DEFAULT_CHARSET;
+
+                const auto logfont = logfont_for_dc(c, dc);
+                if (!logfont)
+                {
+                    return result;
+                }
+
+                if (const auto font = make_font_source(c).select(*logfont))
+                {
+                    try
+                    {
+                        const auto metrics = c.proc.gdi_font_resources.metrics(*font);
+                        result.units_per_em = metrics.units_per_em;
+                        result.typo_ascent = metrics.typo_ascent;
+                        result.typo_descent = metrics.typo_descent;
+                        result.typo_line_gap = metrics.typo_line_gap;
+                        tm.tmHeight = metrics.ascent + metrics.descent;
+                        tm.tmAscent = metrics.ascent;
+                        tm.tmDescent = metrics.descent;
+                        tm.tmInternalLeading = std::max(0, metrics.ascent + metrics.descent - static_cast<int32_t>(font->pixel_height));
+                        tm.tmExternalLeading = std::max(0, metrics.height - metrics.ascent - metrics.descent);
+                        tm.tmAveCharWidth = metrics.average_width;
+                        tm.tmMaxCharWidth = metrics.maximum_width;
+                        tm.tmWeight = logfont->lfWeight;
+                        tm.tmItalic = logfont->lfItalic;
+                    }
+                    catch (...)
+                    {
+                        return result;
+                    }
+                }
+
+                return result;
+            }
+        }
+
         uint32_t handle_NtGdiGetTextMetricsW(const syscall_context& c, const hdc dc, const emulator_pointer ptm, const uint32_t cj)
         {
             if (dc == 0 || ptm == 0 || cj < k_textmetric_size)
@@ -5891,83 +5976,8 @@ namespace sogen
                 return 0;
             }
 
-            std::array<uint8_t, k_textmetric_size> zeroed{};
-            c.emu.write_memory(ptm, zeroed.data(), zeroed.size());
-
-            auto tm_height = static_cast<int32_t>(k_default_font_height);
-            auto tm_ascent = static_cast<int32_t>(k_default_font_ascent);
-            auto tm_descent = static_cast<int32_t>(k_default_font_descent);
-            auto tm_internal_leading = 0;
-            auto tm_external_leading = 0;
-            auto tm_ave_char_width = static_cast<int32_t>(k_default_font_width);
-            auto tm_max_char_width = static_cast<int32_t>(k_default_font_width);
-            auto tm_weight = static_cast<int32_t>(k_default_font_weight);
-            auto tm_italic = uint8_t{0};
-
-            if (const auto handle = current_dc_font_handle(c, dc))
-            {
-                if (const auto logfont = logfont_for_handle(c, *handle))
-                {
-                    try
-                    {
-                        const auto source = make_font_source(c);
-                        if (const auto font = source.select(*logfont))
-                        {
-                            const auto metrics = c.proc.gdi_font_resources.metrics(*font);
-                            tm_height = metrics.ascent + metrics.descent;
-                            tm_ascent = metrics.ascent;
-                            tm_descent = metrics.descent;
-                            tm_internal_leading = std::max(0, tm_height - static_cast<int32_t>(font->pixel_height));
-                            tm_external_leading = std::max(0, metrics.height - tm_height);
-                            tm_ave_char_width = metrics.average_width;
-                            tm_max_char_width = metrics.maximum_width;
-                            tm_weight = logfont->lfWeight;
-                            tm_italic = logfont->lfItalic;
-                        }
-                    }
-                    catch (...)
-                    {
-                    }
-                }
-            }
-
-            const auto write_u32 = [&](const uint32_t offset, const uint32_t value) {
-                if (offset + sizeof(uint32_t) <= cj)
-                {
-                    c.emu.write_memory(ptm + offset, &value, sizeof(value));
-                }
-            };
-
-            const auto write_u16 = [&](const uint32_t offset, const uint16_t value) {
-                if (offset + sizeof(uint16_t) <= cj)
-                {
-                    c.emu.write_memory(ptm + offset, &value, sizeof(value));
-                }
-            };
-
-            const auto write_u8 = [&](const uint32_t offset, const uint8_t value) {
-                if (offset + sizeof(uint8_t) <= cj)
-                {
-                    c.emu.write_memory(ptm + offset, &value, sizeof(value));
-                }
-            };
-
-            write_u32(0x00, static_cast<uint32_t>(tm_height));
-            write_u32(0x04, static_cast<uint32_t>(tm_ascent));
-            write_u32(0x08, static_cast<uint32_t>(tm_descent));
-            write_u32(0x0C, static_cast<uint32_t>(tm_internal_leading));
-            write_u32(0x10, static_cast<uint32_t>(tm_external_leading));
-            write_u32(0x14, static_cast<uint32_t>(tm_ave_char_width));
-            write_u32(0x18, static_cast<uint32_t>(tm_max_char_width));
-            write_u32(0x1C, static_cast<uint32_t>(tm_weight));
-            write_u16(0x2C, 0x20);
-            write_u16(0x2E, 0x7E);
-            write_u16(0x30, 0x3F);
-            write_u16(0x32, 0x20);
-            write_u8(0x34, tm_italic);
-            const auto charset = get_dc_charset(c, dc);
-            write_u8(0x38, charset ? charset->charset : DEFAULT_CHARSET);
-
+            const auto tm = dc_text_metrics(c, dc).text;
+            c.emu.write_memory(ptm, &tm, k_textmetric_size);
             return 1;
         }
 
@@ -6256,6 +6266,50 @@ namespace sogen
             }
         }
 
+        namespace
+        {
+            struct glyph_outline_metrics
+            {
+                uint32_t width{};
+                uint32_t height{};
+                POINT origin{};
+                int16_t advance_x{};
+                int16_t advance_y{};
+            };
+
+            static_assert(sizeof(glyph_outline_metrics) == 20);
+
+            std::shared_ptr<const gdi_glyph_bitmap> rasterize_dc_glyph(const syscall_context& c, const hdc dc, const UINT character,
+                                                                       const UINT format)
+            {
+                constexpr UINT ggo_glyph_index = 0x80;
+
+                const auto request = logfont_for_dc(c, dc);
+                if (!request)
+                {
+                    return {};
+                }
+
+                const auto indexed = (format & ggo_glyph_index) != 0;
+                const auto font = make_font_source(c).select(*request, indexed ? 0 : character);
+                if (!font)
+                {
+                    return {};
+                }
+
+                try
+                {
+                    auto& fonts = c.proc.gdi_font_resources;
+                    const auto index = indexed ? character : fonts.glyph_index(*font, character);
+                    return fonts.rasterize(*font, index);
+                }
+                catch (...)
+                {
+                    return {};
+                }
+            }
+        }
+
         uint32_t handle_NtGdiGetGlyphOutline(const syscall_context& c, const hdc dc, const UINT character, const UINT format,
                                              const emulator_pointer glyph_metrics, const DWORD buffer_size, const emulator_pointer buffer,
                                              const emulator_pointer mat2)
@@ -6268,33 +6322,25 @@ namespace sogen
             static constexpr uint32_t ggo_gray4_bitmap = 5;
             static constexpr uint32_t ggo_gray8_bitmap = 6;
             static constexpr uint32_t format_mask = 0x7;
-            static constexpr uint32_t glyph_width = 8;
-            static constexpr uint32_t glyph_height = 16;
-            static constexpr int32_t glyph_ascent = 12;
 
             if (dc == 0 || glyph_metrics == 0 || mat2 == 0)
             {
                 return gdi_error;
             }
 
-            const auto write_u32 = [&](const uint32_t offset, const uint32_t value) {
-                c.emu.write_memory(glyph_metrics + offset, &value, sizeof(value));
-            };
-            const auto write_i32 = [&](const uint32_t offset, const int32_t value) {
-                c.emu.write_memory(glyph_metrics + offset, &value, sizeof(value));
-            };
-            const auto write_i16 = [&](const uint32_t offset, const int16_t value) {
-                c.emu.write_memory(glyph_metrics + offset, &value, sizeof(value));
-            };
-
-            write_u32(0x00, glyph_width);
-            write_u32(0x04, glyph_height);
-            write_i32(0x08, 0);
-            write_i32(0x0C, glyph_ascent);
-            write_i16(0x10, static_cast<int16_t>(glyph_width));
-            write_i16(0x12, 0);
-
             const auto glyph_format = format & format_mask;
+            const auto glyph = glyph_format == ggo_native ? nullptr : rasterize_dc_glyph(c, dc, character, format);
+            const uint32_t glyph_width = glyph ? glyph->width : 8;
+            const uint32_t glyph_height = glyph ? glyph->height : 16;
+            const glyph_outline_metrics metrics{
+                .width = glyph_width,
+                .height = glyph_height,
+                .origin = {.x = glyph ? glyph->left : 0, .y = glyph ? glyph->top : 12},
+                .advance_x = static_cast<int16_t>(glyph ? (glyph->metrics.advance_x_26_6 + 32) / 64 : 8),
+            };
+
+            c.emu.write_memory(glyph_metrics, &metrics, sizeof(metrics));
+
             if (glyph_format == ggo_metrics)
             {
                 return 0;
@@ -6346,7 +6392,7 @@ namespace sogen
             case ggo_gray2_bitmap:
             case ggo_gray4_bitmap:
             case ggo_gray8_bitmap:
-                required_size = glyph_width * glyph_height;
+                required_size = ((glyph_width + 3) & ~3u) * glyph_height;
                 break;
             case ggo_native:
                 native_outline = make_native_outline();
@@ -6373,54 +6419,58 @@ namespace sogen
             else
             {
                 std::vector<uint8_t> bitmap(required_size);
-                gdi_bitmap_surface glyph_surface{
-                    .width = glyph_width,
-                    .height = glyph_height,
-                    .pixels = std::vector<uint32_t>(glyph_width * glyph_height),
-                };
-                const auto glyph_character = static_cast<char16_t>(
-                    character >= debug_font::first_codepoint && character <= debug_font::last_codepoint ? character : u'.');
-                draw_text(c, glyph_surface, gdi::clip_region::whole(glyph_width, glyph_height), {},
-                          std::u16string_view{&glyph_character, 1}, 0xFFFFFFFFu, nullptr, {}, false);
 
-                if (glyph_format == ggo_bitmap)
+                std::vector<uint8_t> fallback;
+                if (!glyph)
                 {
-                    constexpr auto row_size = ((glyph_width + 31) / 32) * 4;
-                    for (uint32_t y = 0; y < glyph_height; ++y)
+                    gdi_bitmap_surface glyph_surface{
+                        .width = 8,
+                        .height = 16,
+                        .pixels = std::vector<uint32_t>(8 * 16),
+                    };
+                    const auto glyph_character = static_cast<char16_t>(
+                        character >= debug_font::first_codepoint && character <= debug_font::last_codepoint ? character : u'.');
+                    draw_text(c, glyph_surface, gdi::clip_region::whole(8, 16), {}, std::u16string_view{&glyph_character, 1}, 0xFFFFFFFFu,
+                              nullptr, {}, false);
+
+                    for (const auto pixel : glyph_surface.pixels)
                     {
-                        for (uint32_t x = 0; x < glyph_width; ++x)
+                        fallback.push_back(pixel ? 255 : 0);
+                    }
+                }
+
+                const auto& coverage = glyph ? glyph->coverage : fallback;
+                const auto mono = glyph_format == ggo_bitmap;
+                const auto stride = mono ? ((glyph_width + 31) / 32) * 4 : ((glyph_width + 3) & ~3u);
+                auto levels = 64u;
+                if (glyph_format == ggo_gray2_bitmap)
+                {
+                    levels = 4u;
+                }
+                else if (glyph_format == ggo_gray4_bitmap)
+                {
+                    levels = 16u;
+                }
+
+                for (uint32_t y = 0; y < glyph_height; ++y)
+                {
+                    for (uint32_t x = 0; x < glyph_width; ++x)
+                    {
+                        const auto alpha = coverage[y * glyph_width + x];
+                        if (!mono)
                         {
-                            if (glyph_surface.pixels[y * glyph_width + x] != 0)
-                            {
-                                bitmap[y * row_size + x / 8] |= static_cast<uint8_t>(0x80u >> (x % 8));
-                            }
+                            bitmap[y * stride + x] = static_cast<uint8_t>((alpha * levels + 127) / 255);
+                        }
+                        else if (alpha >= 128)
+                        {
+                            bitmap[y * stride + x / 8] |= static_cast<uint8_t>(0x80u >> (x % 8));
                         }
                     }
                 }
-                else
-                {
-                    uint8_t intensity = 64;
-                    if (glyph_format == ggo_gray2_bitmap)
-                    {
-                        intensity = 4;
-                    }
-                    else if (glyph_format == ggo_gray4_bitmap)
-                    {
-                        intensity = 16;
-                    }
-                    for (uint32_t y = 0; y < glyph_height; ++y)
-                    {
-                        for (uint32_t x = 0; x < glyph_width; ++x)
-                        {
-                            if (glyph_surface.pixels[y * glyph_width + x] != 0)
-                            {
-                                bitmap[y * glyph_width + x] = intensity;
-                            }
-                        }
-                    }
-                }
+
                 c.emu.write_memory(buffer, bitmap.data(), bitmap.size());
             }
+
             return required_size;
         }
 
@@ -6474,12 +6524,6 @@ namespace sogen
             const auto write_i32 = [&](const uint32_t offset, const int32_t value) {
                 c.emu.write_memory(metrics + offset, &value, sizeof(value));
             };
-            const auto write_u16 = [&](const uint32_t offset, const uint16_t value) {
-                c.emu.write_memory(metrics + offset, &value, sizeof(value));
-            };
-            const auto write_u8 = [&](const uint32_t offset, const uint8_t value) {
-                c.emu.write_memory(metrics + offset, &value, sizeof(value));
-            };
             const auto write_offset = [&](const uint32_t pointer_offset, const uint32_t string_offset_value) {
                 const auto value64 = static_cast<uint64_t>(string_offset_value);
                 c.emu.write_memory(metrics + pointer_offset, &value64, sizeof(value64));
@@ -6487,43 +6531,34 @@ namespace sogen
 
             write_u32(0x00, required_size);
 
-            const auto tm = k_outline_text_metric_text_metric_offset;
-            write_u32(tm + 0x00, k_default_font_height);
-            write_u32(tm + 0x04, k_default_font_ascent);
-            write_u32(tm + 0x08, k_default_font_descent);
-            write_u32(tm + 0x14, k_default_font_width);
-            write_u32(tm + 0x18, k_default_font_width);
-            write_u32(tm + 0x1C, k_default_font_weight);
-            write_u16(tm + 0x2C, 0x20);
-            write_u16(tm + 0x2E, 0x7E);
-            write_u16(tm + 0x30, 0x3F);
-            write_u16(tm + 0x32, 0x20);
-            write_u8(tm + 0x38, 0x01);
+            const auto font_metrics = dc_text_metrics(c, dc);
+            const auto& tm = font_metrics.text;
+            c.emu.write_memory(metrics + k_outline_text_metric_text_metric_offset, &tm, k_textmetric_size);
 
-            write_u32(0x60, 2048);
-            write_i32(0x64, k_default_font_ascent);
-            write_i32(0x68, -static_cast<int32_t>(k_default_font_descent));
-            write_u32(0x6C, 0);
-            write_u32(0x70, k_default_font_ascent);
-            write_u32(0x74, k_default_font_height / 2);
+            write_u32(0x60, font_metrics.units_per_em);
+            write_i32(0x64, font_metrics.typo_ascent);
+            write_i32(0x68, font_metrics.typo_descent);
+            write_i32(0x6C, font_metrics.typo_line_gap);
+            write_i32(0x70, tm.tmAscent);
+            write_i32(0x74, tm.tmHeight / 2);
             write_i32(0x78, 0);
-            write_i32(0x7C, -static_cast<int32_t>(k_default_font_descent));
-            write_i32(0x80, k_default_font_width);
-            write_i32(0x84, k_default_font_ascent);
-            write_i32(0x88, k_default_font_ascent);
-            write_i32(0x8C, -static_cast<int32_t>(k_default_font_descent));
-            write_u32(0x90, 0);
+            write_i32(0x7C, tm.tmAscent);
+            write_i32(0x80, tm.tmMaxCharWidth);
+            write_i32(0x84, -tm.tmDescent);
+            write_i32(0x88, tm.tmAscent);
+            write_i32(0x8C, -tm.tmDescent);
+            write_i32(0x90, tm.tmExternalLeading);
             write_u32(0x94, 8);
-            write_i32(0x98, k_default_font_width / 2);
-            write_i32(0x9C, k_default_font_height / 2);
+            write_i32(0x98, tm.tmAveCharWidth / 2);
+            write_i32(0x9C, tm.tmHeight / 2);
             write_i32(0xA0, 0);
-            write_i32(0xA4, -static_cast<int32_t>(k_default_font_descent / 2));
-            write_i32(0xA8, k_default_font_width / 2);
-            write_i32(0xAC, k_default_font_height / 2);
+            write_i32(0xA4, -tm.tmDescent / 2);
+            write_i32(0xA8, tm.tmAveCharWidth / 2);
+            write_i32(0xAC, tm.tmHeight / 2);
             write_i32(0xB0, 0);
-            write_i32(0xB4, k_default_font_ascent / 2);
+            write_i32(0xB4, tm.tmAscent / 2);
             write_u32(0xB8, 1);
-            write_i32(0xBC, k_default_font_height / 3);
+            write_i32(0xBC, tm.tmHeight / 3);
             write_i32(0xC0, 1);
             write_i32(0xC4, -1);
 

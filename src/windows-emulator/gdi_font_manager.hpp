@@ -33,6 +33,10 @@ namespace sogen
         int32_t average_width{};
         int32_t maximum_width{};
         bool fixed_pitch{};
+        uint32_t units_per_em{};
+        int32_t typo_ascent{};
+        int32_t typo_descent{};
+        int32_t typo_line_gap{};
     };
 
     struct gdi_glyph_metrics
@@ -72,6 +76,10 @@ namespace sogen
         gdi_glyph_metrics glyph_metrics(const gdi_font_reference& font, uint32_t index);
         std::shared_ptr<const gdi_glyph_bitmap> rasterize(const gdi_font_reference& font, uint32_t index);
         std::u16string family_name(const gdi_font_reference& font);
+
+        static constexpr size_t maximum_file_bytes = 64u << 20;
+        uint32_t add_memory_font(std::vector<std::byte> bytes, uint32_t& count);
+        bool remove_memory_font(uint32_t handle);
 
         void clear();
         void serialize(utils::buffer_serializer& buffer) const;

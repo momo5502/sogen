@@ -1,5 +1,7 @@
 #pragma once
 
+#include "gdi.hpp"
+
 #include <cstddef>
 #include <cstdint>
 
@@ -64,9 +66,8 @@ namespace sogen
         uint8_t pad_1254[0x4];
         uint64_t ahbrSystem[USER_SERVERINFO_BRUSH_SLOT_COUNT];
         uint8_t pad_1358[0x34];
-        int32_t defaultFontHeightScale;
-        int32_t defaultFontWidthScale;
-        uint8_t pad_1394[0x74];
+        EMU_LOGFONTW messageFont;
+        uint8_t pad_13e8[0x20];
         uint32_t dpi96DialogBaseUnitWidth;
         uint32_t dpi96DialogBaseUnitHeight;
         uint8_t pad_1410[0x738];
@@ -90,8 +91,7 @@ namespace sogen
     static_assert(offsetof(USER_SERVERINFO, dpiDependentSystemMetrics) == 0x8EC);
     static_assert(offsetof(USER_SERVERINFO, systemColors) == 0x11D8);
     static_assert(offsetof(USER_SERVERINFO, ahbrSystem) == 0x1258);
-    static_assert(offsetof(USER_SERVERINFO, defaultFontHeightScale) == 0x138C);
-    static_assert(offsetof(USER_SERVERINFO, defaultFontWidthScale) == 0x1390);
+    static_assert(offsetof(USER_SERVERINFO, messageFont) == 0x138C);
     static_assert(offsetof(USER_SERVERINFO, dpi96DialogBaseUnitWidth) == 0x1408);
     static_assert(offsetof(USER_SERVERINFO, captureCount) == 0x1B50);
     static_assert(offsetof(USER_SERVERINFO, dpi96DialogBaseUnitHeight) == 0x140C);

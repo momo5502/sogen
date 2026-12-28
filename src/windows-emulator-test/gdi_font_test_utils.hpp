@@ -97,14 +97,18 @@ namespace sogen::test::font_fixture
     }
 
     // This synthetic OpenType fixture contains no bytes from a published font.
-    inline bytes make_font(const std::u16string& family = u"Sogen Fixture", const bool chinese = true, const bool bold = false)
+    inline bytes make_font(const std::u16string& family = u"Sogen Fixture", const bool chinese = true, const bool bold = false,
+                           std::map<std::string, bytes> tables = {})
     {
-        std::map<std::string, bytes> tables{};
         auto& head = tables["head"];
         head.resize(54);
         dword(head, 0, 0x10000);
         dword(head, 4, 0x10000);
         dword(head, 12, 0x5F0F3CF5);
+        if (tables.contains("hdmx"))
+        {
+            word(head, 16, 0x10);
+        }
         word(head, 18, 1024);
         word(head, 40, 1024);
         word(head, 42, 768);
@@ -182,8 +186,9 @@ namespace sogen::test::font_fixture
         word(os2, 62, bold ? 0x20 : 0x40);
         word(os2, 64, 0x41);
         word(os2, 66, chinese ? 0x6587 : 0x41);
-        word(os2, 68, 1024);
-        word(os2, 70, static_cast<uint16_t>(-256));
+        word(os2, 68, 832);
+        word(os2, 70, static_cast<uint16_t>(-192));
+        word(os2, 72, 128);
         word(os2, 74, 1024);
         word(os2, 76, 256);
         auto& post = tables["post"];

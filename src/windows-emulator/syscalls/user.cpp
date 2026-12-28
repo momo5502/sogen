@@ -10982,19 +10982,9 @@ namespace sogen
                 return static_cast<LONG>((static_cast<int64_t>(value) * dpi + k_default_dpi / 2) / k_default_dpi);
             }
 
-            // The metrics and logfonts a Windows 11 desktop reports at 96 DPI.
-            void fill_ui_logfont(EMU_LOGFONTW& font, const uint32_t dpi)
-            {
-                font.lfHeight = -static_cast<LONG>(9ull * dpi / 72ull);
-                font.lfWeight = FW_NORMAL;
-                font.lfCharSet = DEFAULT_CHARSET;
-                std::ranges::copy(u"Segoe UI", font.lfFaceName);
-            }
-
             BOOL write_icontitle_logfont(const syscall_context& c, const emulator_pointer value, const uint32_t dpi)
             {
-                EMU_LOGFONTW font{};
-                fill_ui_logfont(font, dpi);
+                const auto font = system_parameters::ui_font(dpi);
                 return write_output(c, value, &font, sizeof(font));
             }
 
@@ -11005,7 +10995,7 @@ namespace sogen
                 metrics.iHorzSpacing = scale_to_dpi(75, dpi);
                 metrics.iVertSpacing = scale_to_dpi(75, dpi);
                 metrics.iTitleWrap = TRUE;
-                fill_ui_logfont(metrics.lfFont, dpi);
+                metrics.lfFont = system_parameters::ui_font(dpi);
                 return write_output(c, value, &metrics, sizeof(metrics));
             }
 
@@ -11032,11 +11022,12 @@ namespace sogen
                 metrics.iMenuWidth = scale_to_dpi(19, dpi);
                 metrics.iMenuHeight = scale_to_dpi(19, dpi);
                 metrics.iPaddedBorderWidth = padded_border_width;
-                fill_ui_logfont(metrics.lfCaptionFont, dpi);
-                fill_ui_logfont(metrics.lfSmCaptionFont, dpi);
-                fill_ui_logfont(metrics.lfMenuFont, dpi);
-                fill_ui_logfont(metrics.lfStatusFont, dpi);
-                fill_ui_logfont(metrics.lfMessageFont, dpi);
+                const auto font = system_parameters::ui_font(dpi);
+                metrics.lfCaptionFont = font;
+                metrics.lfSmCaptionFont = font;
+                metrics.lfMenuFont = font;
+                metrics.lfStatusFont = font;
+                metrics.lfMessageFont = font;
 
                 return write_output(c, value, &metrics, length);
             }
