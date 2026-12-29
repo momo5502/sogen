@@ -888,8 +888,11 @@ namespace sogen
                 max = std::max(import_thunk, max);
             }
 
+            const size_t pointer_size = c.win_emu->process.is_wow64_process ? sizeof(uint32_t) : sizeof(uint64_t);
+            const auto import_table_size = max - min + pointer_size;
+
             c.win_emu->emu().hook_memory_write(
-                min, max - min,
+                min, import_table_size,
                 c.win_emu->dispatch_memory_access([&c](cpu_interface&, const uint64_t address, const void* value, size_t size) {
                     const auto& watched_module = *c.win_emu->mod_manager.executable;
 
@@ -914,7 +917,8 @@ namespace sogen
                 }));
 
             c.win_emu->emu().hook_memory_read(
-                min, max - min, c.win_emu->dispatch_memory_access([&c](cpu_interface&, const uint64_t address, const void*, size_t) {
+                min, import_table_size,
+                c.win_emu->dispatch_memory_access([&c, pointer_size](cpu_interface&, const uint64_t address, const void*, size_t) {
                     const auto rip = c.win_emu->active_cpu().read_instruction_pointer();
                     const auto& watched_module = *c.win_emu->mod_manager.executable;
                     const auto accessor_module = get_module_if_interesting(c.win_emu->mod_manager, c.settings->modules, rip);
@@ -931,7 +935,7 @@ namespace sogen
                     }
 
                     accessed_import access{};
-                    access.address = c.win_emu->memory.read_memory<uint64_t>(address);
+                    c.win_emu->memory.read_memory(address, &access.address, pointer_size);
                     access.access_context = c.make_execution_context();
                     access.import_name = sym->second.name;
                     access.import_module = watched_module.imported_modules.at(sym->second.module_index);
