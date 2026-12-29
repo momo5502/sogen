@@ -9470,7 +9470,7 @@ namespace sogen
             auto* thread = c.vcpu.active_thread;
             const auto current_bits = thread->get_message_queue_status(c.win_emu) & flags;
             const auto changed_bits = thread->queue_status_changed_bits & flags;
-            return current_bits | (changed_bits << 16);
+            return changed_bits | (current_bits << 16);
         }
 
         uint32_t handle_NtUserGetQueueStatus(const syscall_context& c, const UINT flags)

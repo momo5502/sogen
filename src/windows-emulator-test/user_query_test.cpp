@@ -19,6 +19,7 @@ namespace sogen::syscalls
     DWORD handle_NtUserMsgWaitForMultipleObjectsEx(const syscall_context& c, ULONG count, emulator_object<handle> handles, DWORD timeout,
                                                    DWORD wake_mask, DWORD flags);
     uint32_t handle_NtUserGetQueueStatus(const syscall_context& c, UINT flags);
+    uint32_t handle_NtUserGetQueueStatusReadonly(const syscall_context& c, UINT flags);
     BOOL handle_NtUserGetMessage(const syscall_context& c, emulator_object<msg> message, hwnd window, UINT filter_min, UINT filter_max);
     BOOL handle_NtUserPostMessage(const syscall_context& c, hwnd window, UINT message, uint64_t w_param, uint64_t l_param);
     BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd window, UINT filter_min, UINT filter_max,
@@ -205,7 +206,7 @@ namespace sogen::test
         const auto window = this->create_top_level_window();
         const auto c = this->context();
         const emulator_object<msg> message{this->emu.memory, this->storage};
-        const auto status = [&] { return syscalls::handle_NtUserGetQueueStatus(c, mask) & mask; };
+        const auto status = [&] { return syscalls::handle_NtUserGetQueueStatus(c, mask) >> 16; };
         const auto check = [&](const UINT id, const DWORD input_status, const wparam posted_value, const wparam input_value) {
             SCOPED_TRACE(id);
             ASSERT_TRUE(syscalls::handle_NtUserPostMessage(c, window, id, posted_value, 0));
@@ -223,6 +224,20 @@ namespace sogen::test
 
         check(WM_KEYDOWN, QS_KEY, 'A', 'B');
         check(WM_MOUSEMOVE, QS_MOUSEMOVE, MK_SHIFT, MK_CONTROL);
+    }
+
+    TEST_F(UserQueryTest, QueueStatusReportsCurrentAndChangedBits)
+    {
+        constexpr UINT mask = QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
+        constexpr UINT current = mask << 16;
+        const auto c = this->context();
+        c.thread().post_message(this->emu, {.window = 0, .message = k_wm_app, .wParam = 0, .lParam = 0});
+
+        EXPECT_EQ(current | mask, syscalls::handle_NtUserGetQueueStatusReadonly(c, mask));
+        EXPECT_EQ((QS_POSTMESSAGE << 16) | QS_POSTMESSAGE, syscalls::handle_NtUserGetQueueStatus(c, QS_POSTMESSAGE));
+        EXPECT_EQ(current | QS_ALLPOSTMESSAGE, syscalls::handle_NtUserGetQueueStatusReadonly(c, mask));
+        EXPECT_EQ(current | QS_ALLPOSTMESSAGE, syscalls::handle_NtUserGetQueueStatus(c, mask));
+        EXPECT_EQ(current, syscalls::handle_NtUserGetQueueStatusReadonly(c, mask));
     }
 
     TEST_F(UserQueryTest, MessageWaitHonorsTimerChangesWithoutCurrentInput)
