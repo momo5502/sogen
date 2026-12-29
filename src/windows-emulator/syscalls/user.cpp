@@ -6882,11 +6882,24 @@ namespace sogen
                                       const UINT msg_filter_min, const UINT msg_filter_max, const UINT remove_message)
         {
             const auto queue_mask = remove_message >> 16;
+            auto& t = c.thread();
 
-            const bool should_dispatch_sent_message = !queue_mask || (queue_mask & QS_SENDMESSAGE);
-            if (should_dispatch_sent_message && dispatch_pending_sent_window_message(c, callback_id::NtUserPeekMessage))
+            if (!t.pending_sent_messages.empty())
             {
-                return {};
+                if (queue_mask && !(queue_mask & QS_SENDMESSAGE))
+                {
+                    t.acknowledge_message_retrieval_changes(msg_filter_min, msg_filter_max, queue_mask);
+                    if (!(remove_message & PM_NOYIELD))
+                    {
+                        dispatch_pending_sent_window_message(c, callback_id::NtUserPeekMessage);
+                    }
+                    return FALSE;
+                }
+
+                if (dispatch_pending_sent_window_message(c, callback_id::NtUserPeekMessage))
+                {
+                    return {};
+                }
             }
 
             if (dispatch_low_level_hook(c, callback_id::NtUserPeekMessage))
@@ -6894,7 +6907,6 @@ namespace sogen
                 return {};
             }
 
-            auto& t = c.thread();
             c.win_emu.apply_input_activation(t);
             if (dispatch_pointer_hit_test(c, callback_id::NtUserPeekMessage))
             {
@@ -6938,6 +6950,13 @@ namespace sogen
             else if (c.current_completion_state)
             {
                 complete_active_sent_window_message(c);
+
+                const auto queue_mask = remove_message >> 16;
+                if (queue_mask && !(queue_mask & QS_SENDMESSAGE))
+                {
+                    dispatch_pending_sent_window_message(c, callback_id::NtUserPeekMessage);
+                    return FALSE;
+                }
             }
             else
             {

@@ -931,6 +931,7 @@ namespace sogen
         bool synthesize_due_user_timer(windows_emulator& win_emu, hwnd hwnd_filter = 0, UINT filter_min = 0, UINT filter_max = 0);
 
         uint32_t get_message_queue_status(windows_emulator& win_emu);
+        void acknowledge_message_retrieval_changes(UINT filter_min, UINT filter_max, UINT queue_mask);
         bool has_pending_message(windows_emulator& win_emu, hwnd hwnd_filter = 0, UINT filter_min = 0, UINT filter_max = 0);
         std::optional<msg> peek_pending_message(windows_emulator& win_emu, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
                                                 message_retrieval_mode mode);

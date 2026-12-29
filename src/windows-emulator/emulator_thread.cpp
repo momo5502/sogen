@@ -1330,6 +1330,14 @@ namespace sogen
         return status;
     }
 
+    void emulator_thread::acknowledge_message_retrieval_changes(const UINT filter_min, const UINT filter_max, const UINT queue_mask)
+    {
+        if (const auto changed = this->queue_status_changed_bits & get_message_retrieval_mask(queue_mask))
+        {
+            this->clear_queue_status_changed(get_filter_queue_status_bits(filter_min, filter_max, changed));
+        }
+    }
+
     namespace
     {
         bool window_matches_filter(const process_context& process, const hwnd target, const hwnd filter)
@@ -1510,10 +1518,7 @@ namespace sogen
         const auto mask = get_message_retrieval_mask(queue_mask);
         const bool remove = mode != message_retrieval_mode::peek;
         const auto message = this->select_pending_message(win_emu, hwnd_filter, filter_min, filter_max, mask, remove);
-        if (const auto changed = this->queue_status_changed_bits & mask)
-        {
-            this->clear_queue_status_changed(get_filter_queue_status_bits(filter_min, filter_max, changed));
-        }
+        this->acknowledge_message_retrieval_changes(filter_min, filter_max, queue_mask);
 
         // Native Windows keeps this token through dispatch, but invalidates it on the next removal,
         // except when GetMessage retrieves WM_QUIT.
