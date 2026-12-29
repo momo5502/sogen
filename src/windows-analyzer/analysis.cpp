@@ -476,6 +476,11 @@ namespace sogen
 
         void handle_module_load(const analysis_context& c, const mapped_module& mod)
         {
+            if (c.settings->skip_modules)
+            {
+                return;
+            }
+
             c.emit_observation<module_load_event>([&](auto& event) {
                 event.path = mod.module_path.string();
                 event.image_base = mod.image_base;
@@ -484,6 +489,11 @@ namespace sogen
 
         void handle_module_unload(const analysis_context& c, const mapped_module& mod)
         {
+            if (c.settings->skip_modules)
+            {
+                return;
+            }
+
             c.emit_observation<module_unload_event>([&](auto& event) {
                 event.path = mod.module_path.string();
                 event.image_base = mod.image_base;
