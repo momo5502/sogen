@@ -36,8 +36,8 @@ export default defineConfig({
       injectRegister: false,
       registerType: "autoUpdate",
       manifest: {
-        theme_color: "#0279E8",
-        background_color: "#141416",
+        theme_color: "#1c1b1a",
+        background_color: "#1c1b1a",
       },
       workbox: {
         skipWaiting: true,
