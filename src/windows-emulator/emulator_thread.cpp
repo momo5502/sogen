@@ -9,6 +9,7 @@
 #include "object_wait_list.hpp"
 #include "syscall_utils.hpp"
 #include "window_hooks.hpp"
+#include <limits>
 
 namespace sogen
 {
@@ -732,6 +733,16 @@ namespace sogen
             return mask & ~QS_SENDMESSAGE;
         }
 
+        constexpr UINT message_filter_upper_bound(const UINT last)
+        {
+            return last != 0 ? last : std::numeric_limits<UINT>::max();
+        }
+
+        constexpr bool message_matches_filter(const UINT message, const UINT first, const UINT last)
+        {
+            return first <= message && message <= message_filter_upper_bound(last);
+        }
+
         UINT get_filter_queue_status_bits(const UINT first, const UINT last, const UINT mask)
         {
             if (!first && !last)
@@ -739,7 +750,8 @@ namespace sogen
                 return mask;
             }
 
-            const auto overlaps = [=](const UINT low, const UINT high) { return first <= high && last >= low; };
+            const auto upper_bound = message_filter_upper_bound(last);
+            const auto overlaps = [=](const UINT low, const UINT high) { return first <= high && upper_bound >= low; };
             UINT bits = QS_POSTMESSAGE | QS_HOTKEY;
             if (overlaps(WM_KEYDOWN, WM_UNICHAR))
             {
@@ -1288,7 +1300,7 @@ namespace sogen
                 continue;
             }
 
-            if ((filter_min != 0 || filter_max != 0) && (timer_message.message < filter_min || timer_message.message > filter_max))
+            if (!message_matches_filter(timer_message.message, filter_min, filter_max))
             {
                 continue;
             }
@@ -1427,7 +1439,7 @@ namespace sogen
                 continue;
             }
 
-            if ((filter_min != 0 || filter_max != 0) && (it->message < filter_min || it->message > filter_max))
+            if (!message_matches_filter(it->message, filter_min, filter_max))
             {
                 continue;
             }
@@ -1462,7 +1474,7 @@ namespace sogen
             return queued_message;
         }
 
-        if ((queue_mask & QS_PAINT) && ((filter_min == 0 && filter_max == 0) || (filter_min <= WM_PAINT && WM_PAINT <= filter_max)))
+        if ((queue_mask & QS_PAINT) && message_matches_filter(WM_PAINT, filter_min, filter_max))
         {
             for (auto& [index, win] : win_emu.process.windows)
             {

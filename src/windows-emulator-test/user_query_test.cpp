@@ -199,6 +199,40 @@ namespace sogen::test
         EXPECT_EQ(STATUS_TIMEOUT, this->poll_messages(QS_ALLPOSTMESSAGE, mwmo_inputavailable));
     }
 
+    TEST_F(UserQueryTest, PeekWithZeroMaximumAcknowledgesInputAtOrAboveTheMinimum)
+    {
+        constexpr UINT mask = QS_KEY | QS_MOUSEMOVE;
+        const auto window = this->create_top_level_window();
+        const auto c = this->context();
+        c.thread().set_focus_window(window);
+        this->emu.handle_ui_event({.window = window, .message = WM_KEYDOWN, .wParam = 'A'});
+        this->emu.handle_ui_event({.window = window, .message = WM_MOUSEMOVE});
+
+        const emulator_object<msg> message{this->emu.memory, this->storage};
+        ASSERT_EQ((mask << 16) | mask, syscalls::handle_NtUserGetQueueStatusReadonly(c, mask));
+        ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(c, message, window, WM_MOUSEMOVE, 0, PM_NOREMOVE | (QS_INPUT << 16)));
+        EXPECT_EQ(WM_MOUSEMOVE, message.read().message);
+        EXPECT_EQ((mask << 16) | QS_KEY, syscalls::handle_NtUserGetQueueStatusReadonly(c, mask));
+    }
+
+    TEST_F(UserQueryTest, PeekWithZeroMaximumRetrievesSynthesizedPaintAndTimerMessages)
+    {
+        const auto window = this->create_top_level_window(0, WS_VISIBLE);
+        const auto c = this->context();
+        const emulator_object<msg> message{this->emu.memory, this->storage};
+        this->emu.process.windows.get(window)->internal_paint_pending = true;
+        ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(c, message, window, WM_PAINT, 0, PM_REMOVE | (QS_PAINT << 16)));
+        EXPECT_EQ(WM_PAINT, message.read().message);
+
+        auto& clock = this->emu.scheduling_clock();
+        constexpr auto interval = std::chrono::milliseconds{1};
+        const auto now = clock.steady_now();
+        c.thread().create_user_timer(c.proc, window, 1, 0, interval, now);
+        clock.continue_time_at(now + interval, clock.timestamp_counter());
+        ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(c, message, window, WM_TIMER, 0, PM_REMOVE));
+        EXPECT_EQ(WM_TIMER, message.read().message);
+    }
+
     TEST_F(UserQueryTest, PeekDistinguishesPostedMessagesFromInput)
     {
         constexpr UINT posted = QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
