@@ -298,6 +298,37 @@ namespace sogen::test
         EXPECT_EQ(STATUS_WAIT_0, this->poll_messages(mask, mwmo_inputavailable));
     }
 
+    TEST_F(UserQueryTest, ClientThreadInfoPublishesQueueBitsWithLastReadTickUnset)
+    {
+        constexpr uint32_t posted = QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
+        const auto c = this->context();
+        auto& thread = c.thread();
+        const auto client_info = thread.teb64->read().Win32ClientInfo.arr[12];
+        ASSERT_NE(0u, client_info);
+        const auto read_client_info = [&](const size_t offset) { return this->emu.memory.read_memory<uint32_t>(client_info + offset); };
+
+        auto& clock = this->emu.scheduling_clock();
+        const auto epoch = utils::clock::steady_time_point{};
+        clock.continue_time_at(epoch + std::chrono::milliseconds{2007}, clock.timestamp_counter());
+        thread.post_message(this->emu, {.window = 0, .message = k_wm_app, .wParam = 0, .lParam = 0});
+        EXPECT_EQ(posted, read_client_info(0x04));
+        EXPECT_EQ(posted, read_client_info(0x08));
+
+        const emulator_object<msg> message{this->emu.memory, this->storage};
+        ASSERT_FALSE(syscalls::handle_NtUserPeekMessage(c, message, 0, k_wm_app + 1, k_wm_app + 1, PM_NOREMOVE));
+        EXPECT_EQ(0u, read_client_info(0x14));
+
+        syscalls::handle_NtUserGetQueueStatus(c, posted);
+        EXPECT_EQ(0u, read_client_info(0x04));
+        EXPECT_EQ(posted, read_client_info(0x08));
+
+        clock.continue_time_at(epoch + std::chrono::seconds{3}, clock.timestamp_counter());
+        ASSERT_TRUE(syscalls::handle_NtUserGetMessage(c, message, 0, 0, 0));
+        EXPECT_EQ(2007u, message.read().time);
+        EXPECT_EQ(0u, read_client_info(0x14));
+        EXPECT_EQ(0u, read_client_info(0x08));
+    }
+
     TEST_F(UserQueryTest, GuiResourcesRejectUnknownFlagsAndNonProcessHandles)
     {
         for (const DWORD flags : {5u, 8u, 0x10u, 0xFFFFFFFFu})
