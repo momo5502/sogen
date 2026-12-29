@@ -3674,19 +3674,28 @@ namespace sogen
                     return width_or_size != 0 && pitch >= width_or_size && byte_size >= pitch ? byte_size : 0;
                 }
 
-                if (kind == 3)
+                constexpr uint32_t texture_2d = 3;
+                constexpr uint32_t texture_3d = 4;
+                if (kind == texture_2d || kind == texture_3d)
                 {
                     if (width_or_size == 0 || height == 0 || pitch == 0)
                     {
                         return 0;
                     }
 
-                    const uint64_t minimum_size = static_cast<uint64_t>(pitch) * height;
-                    if (byte_size >= minimum_size && pitch >= uint64_t{width_or_size} * sizeof(uint32_t))
+                    const uint64_t slice_size = static_cast<uint64_t>(pitch) * height;
+                    if (kind == texture_3d)
+                    {
+                        const auto depth = c.emu.read_memory<uint32_t>(private_data + 0x0C);
+                        return depth != 0 && slice_size <= byte_size / depth ? byte_size : 0;
+                    }
+
+                    if (byte_size >= slice_size && pitch >= uint64_t{width_or_size} * sizeof(uint32_t))
                     {
                         surface = {.width = width_or_size, .height = height, .pitch = pitch};
                     }
-                    return byte_size >= minimum_size ? byte_size : 0;
+
+                    return byte_size >= slice_size ? byte_size : 0;
                 }
 
                 return 0;

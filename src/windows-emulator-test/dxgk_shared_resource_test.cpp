@@ -98,6 +98,29 @@ namespace sogen::test
         };
     }
 
+    TEST_F(DxgkSharedResourceTest, WarpVolumeTextureBacksEveryDepthSlice)
+    {
+        const std::array<uint32_t, 7> texture{4, 32, 32, 32, 28, 128, 131072};
+        this->emu.memory.write_memory(this->storage + 0x200, texture);
+
+        EMU_D3DDDI_ALLOCATIONINFO info{};
+        info.pPrivateDriverData = this->storage + 0x200;
+        info.PrivateDriverDataSize = sizeof(texture);
+        this->emu.memory.write_memory(this->storage + 0x100, info);
+
+        EMU_D3DKMT_CREATEALLOCATION create{};
+        create.hDevice = this->source_device;
+        create.NumAllocations = 1;
+        create.pAllocationInfo = this->storage + 0x100;
+        this->emu.memory.write_memory(this->storage, create);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtGdiDdDDICreateAllocation(this->context(), {this->emu.memory, this->storage}));
+
+        info = this->emu.memory.read_memory<EMU_D3DDDI_ALLOCATIONINFO>(this->storage + 0x100);
+        const auto* allocation = this->emu.process.dxgk.get_allocation(info.hAllocation);
+        ASSERT_NE(nullptr, allocation);
+        EXPECT_GE(allocation->backing_size, 32u * 32 * 32 * sizeof(uint32_t));
+    }
+
     TEST_F(DxgkSharedResourceTest, NtHandleQueryAndOpenRoundTripPrivateDataAndShareBacking)
     {
         const auto created = this->create_and_share();

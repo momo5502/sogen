@@ -8,22 +8,112 @@ namespace sogen
 
     namespace syscalls
     {
-        NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context&, const emulator_pointer channel,
-                                                    const emulator_object<uint32_t> size, const emulator_pointer buffer)
+        NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context& c, const emulator_pointer channel,
+                                                    const emulator_object<uint32_t> buffer_size, const emulator_pointer buffer_address)
         {
-            if (!channel || !size || !buffer)
+            if (!channel || !buffer_size || !buffer_address)
             {
                 return STATUS_INVALID_PARAMETER;
             }
 
-            if (!size.try_read())
+            const auto requested_size = buffer_size.try_read();
+            if (!requested_size)
             {
                 return STATUS_ACCESS_VIOLATION;
             }
 
-            // Win32k checks the input size before looking up the process or session connection.
-            // Sogen presents directly, so no guest DWM has registered a DirectComposition connection.
-            return STATUS_ACCESS_DENIED;
+            const auto aligned_size = page_align_up(*requested_size);
+            if (aligned_size == 0 || aligned_size > std::numeric_limits<uint32_t>::max())
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            const auto id = c.proc.next_dcomposition_channel_id;
+            if (id == 0)
+            {
+                return STATUS_NO_MEMORY;
+            }
+
+            auto& buffers = c.proc.dcomposition_channel_buffers;
+            const auto entry = buffers.try_emplace(id).first;
+            const auto highest_address = c.proc.is_wow64_process ? 0x7FFFFFFFULL : MAX_ALLOCATION_END_EXCL - 1;
+            const auto size = static_cast<uint32_t>(aligned_size);
+            auto& memory = c.win_emu.memory;
+            const auto address = memory.allocate_memory(size, memory_permission::read_write, false, 0,
+                                                        memory_region_kind::pagefile_section_view, highest_address);
+            if (!address)
+            {
+                buffers.erase(entry);
+                return STATUS_NO_MEMORY;
+            }
+
+            const auto address_written = c.proc.is_wow64_process
+                                             ? emulator_object<uint32_t>{c.emu, buffer_address}.try_write(static_cast<uint32_t>(address))
+                                             : emulator_object<uint64_t>{c.emu, buffer_address}.try_write(address);
+            if (!address_written || !buffer_size.try_write(size) || !emulator_object<uint32_t>{c.emu, channel}.try_write(id))
+            {
+                memory.release_memory(address, 0);
+                buffers.erase(entry);
+                return STATUS_ACCESS_VIOLATION;
+            }
+
+            entry->second = address;
+            ++c.proc.next_dcomposition_channel_id;
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtDCompositionDestroyChannel(const syscall_context& c, const uint32_t channel_id)
+        {
+            auto& buffers = c.proc.dcomposition_channel_buffers;
+            const auto entry = buffers.find(channel_id);
+            if (entry == buffers.end())
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            c.win_emu.memory.release_memory(entry->second, 0);
+            buffers.erase(entry);
+            return STATUS_SUCCESS;
+        }
+
+        NTSTATUS handle_NtDCompositionSetChannelConnectionId(const syscall_context& c, const uint32_t channel_id)
+        {
+            return c.proc.dcomposition_channel_buffers.contains(channel_id) ? STATUS_SUCCESS : STATUS_ACCESS_DENIED;
+        }
+
+        NTSTATUS handle_NtDCompositionCommitChannel(const syscall_context& c, const uint32_t channel_id,
+                                                    const emulator_object<ULONG> processed_commands,
+                                                    const emulator_object<BOOLEAN> commands_pending)
+        {
+            if (!c.proc.dcomposition_channel_buffers.contains(channel_id))
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            return processed_commands.try_write(0) && commands_pending.try_write(FALSE) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        }
+
+        NTSTATUS handle_NtDCompositionGetBatchId(const syscall_context& c, const uint32_t channel_id, ULONG,
+                                                 const emulator_object<ULONG> batch_id)
+        {
+            if (!c.proc.dcomposition_channel_buffers.contains(channel_id))
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            return batch_id.try_write(1) ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        }
+
+        NTSTATUS handle_NtDCompositionBoostCompositorClock()
+        {
+            return STATUS_SUCCESS;
+        }
+
+        BOOL handle_NtUserCreateDCompositionHwndTarget(const syscall_context& c)
+        {
+            constexpr uint32_t error_not_supported = 50;
+            set_guest_last_error(c, error_not_supported);
+            return FALSE;
         }
 
         NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, const handle surface_handle, const uint32_t flags,

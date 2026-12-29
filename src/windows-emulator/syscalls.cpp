@@ -942,7 +942,10 @@ namespace sogen
         BOOL handle_NtUserSetImeHotKey();
         int16_t handle_NtUserVkKeyScanEx();
         BOOL handle_NtUserSetLayeredWindowAttributes();
+        BOOL handle_NtUserGetLayeredWindowAttributes();
         BOOL handle_NtUserSetWindowFeedbackSetting();
+        BOOL handle_NtUserSetGestureConfig(const syscall_context& c, hwnd window, DWORD reserved, DWORD count, emulator_pointer configs,
+                                           DWORD size);
         BOOL handle_NtUserUpdateLayeredWindow(const syscall_context& c, hwnd window, hdc destination_dc, emulator_object<POINT> destination,
                                               emulator_object<SIZE> size, hdc source_dc, emulator_object<POINT> source, COLORREF color_key,
                                               emulator_pointer blend, DWORD flags, emulator_pointer dirty_rect);
@@ -1106,6 +1109,12 @@ namespace sogen
         NTSTATUS handle_NtDxgkGetProperties(const syscall_context& c, emulator_object<EMU_D3DKMT_GET_PROPERTIES> get_properties);
         NTSTATUS handle_NtDxgkSetProperties(const syscall_context& c, emulator_object<EMU_D3DKMT_GET_PROPERTIES> set_properties);
         NTSTATUS handle_NtGdiDdDDICloseAdapter();
+
+        NTSTATUS handle_NtGdiDdDDISetProcessDeviceRemovalSupport(const syscall_context&, const emulator_object<uint8_t> support)
+        {
+            return support.try_read() ? STATUS_SUCCESS : STATUS_ACCESS_VIOLATION;
+        }
+
         NTSTATUS handle_NtGdiDdDDIQueryAdapterInfo(const syscall_context& c, emulator_object<EMU_D3DKMT_QUERYADAPTERINFO> query_adapter);
         NTSTATUS handle_NtGdiDdDDICreateDevice(const syscall_context& c, emulator_object<EMU_D3DKMT_CREATEDEVICE> device_desc);
         NTSTATUS handle_NtGdiDdDDISetQueuedLimit(const syscall_context& c, emulator_object<EMU_D3DKMT_SETQUEUEDLIMIT> request);
@@ -1188,8 +1197,15 @@ namespace sogen
                                                             emulator_pointer present_history_token);
         NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context& c, emulator_pointer channel, emulator_object<uint32_t> size,
                                                     emulator_pointer buffer);
-
         NTSTATUS handle_NtQueryCompositionSurfaceStatistics(const syscall_context& c, handle surface_handle, emulator_pointer statistics);
+        NTSTATUS handle_NtDCompositionDestroyChannel(const syscall_context& c, uint32_t channel_id);
+        NTSTATUS handle_NtDCompositionSetChannelConnectionId(const syscall_context& c, uint32_t channel_id);
+        NTSTATUS handle_NtDCompositionCommitChannel(const syscall_context& c, uint32_t channel_id,
+                                                    emulator_object<ULONG> processed_commands, emulator_object<BOOLEAN> commands_pending);
+        NTSTATUS handle_NtDCompositionGetBatchId(const syscall_context& c, uint32_t channel_id, ULONG type,
+                                                 emulator_object<ULONG> batch_id);
+        NTSTATUS handle_NtDCompositionBoostCompositorClock();
+        BOOL handle_NtUserCreateDCompositionHwndTarget(const syscall_context& c);
 
         // syscalls/trace.cpp:
         NTSTATUS handle_NtTraceControl(const syscall_context& c, ULONG function_code, uint64_t input_buffer, ULONG input_buffer_length,
@@ -2484,6 +2500,7 @@ namespace sogen
         add_handler(NtDxgkGetProperties);
         add_handler(NtDxgkSetProperties);
         add_handler(NtGdiDdDDICloseAdapter);
+        add_handler(NtGdiDdDDISetProcessDeviceRemovalSupport);
         add_handler(NtGdiDdDDIQueryAdapterInfo);
         add_handler(NtGdiDdDDICreateDevice);
         add_handler(NtGdiDdDDISetQueuedLimit);
@@ -2541,6 +2558,12 @@ namespace sogen
         add_handler(NtUnBindCompositionSurface);
         add_handler(NtNotifyPresentToCompositionSurface);
         add_handler(NtDCompositionCreateChannel);
+        add_handler(NtDCompositionDestroyChannel);
+        add_handler(NtDCompositionSetChannelConnectionId);
+        add_handler(NtDCompositionCommitChannel);
+        add_handler(NtDCompositionGetBatchId);
+        add_handler(NtDCompositionBoostCompositorClock);
+        add_handler(NtUserCreateDCompositionHwndTarget);
         add_handler(NtQueryCompositionSurfaceStatistics);
         add_handler(NtGdiSelectFont);
         add_handler(NtGdiFillRgn);
@@ -2661,7 +2684,9 @@ namespace sogen
         add_handler(NtUserSetImeHotKey);
         add_handler(NtUserVkKeyScanEx);
         add_handler(NtUserSetLayeredWindowAttributes);
+        add_handler(NtUserGetLayeredWindowAttributes);
         add_handler(NtUserSetWindowFeedbackSetting);
+        add_handler(NtUserSetGestureConfig);
         add_handler(NtUserUpdateLayeredWindow);
         add_handler(NtUserIsChildWindowDpiMessageEnabled);
 

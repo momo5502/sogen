@@ -702,7 +702,8 @@ namespace sogen
             window.rcClient = window.rcWindow;
             window.fnid = 0x29D;   // FNID_DESKTOP
             window.windowBand = 1; // ZBID_DESKTOP
-            window.dpiContext = USER_DEFAULT_WINDOW_DPI_CONTEXT;
+            window.dpi = USER_DEFAULT_WINDOW_DPI;
+            window.dpiContext = USER_DEFAULT_DPI_CONTEXT;
             window.processId = this->process_id;
         });
 
@@ -735,7 +736,8 @@ namespace sogen
                 window.rcWindow = {.left = x, .top = y, .right = x + width, .bottom = y + height};
                 window.rcClient = window.rcWindow;
                 window.windowBand = 1; // ZBID_DESKTOP
-                window.dpiContext = USER_DEFAULT_WINDOW_DPI_CONTEXT;
+                window.dpi = USER_DEFAULT_WINDOW_DPI;
+                window.dpiContext = USER_DEFAULT_DPI_CONTEXT;
                 window.processId = this->process_id;
             });
             return handle;
@@ -1314,6 +1316,8 @@ namespace sogen
         buffer.write(this->events);
         buffer.write(this->dxgk_shared_objects);
         buffer.write(this->composition_surfaces);
+        buffer.write(this->next_dcomposition_channel_id);
+        buffer.write_map(this->dcomposition_channel_buffers);
         buffer.write(this->files);
         buffer.write_map(this->file_locks);
         buffer.write(this->sections);
@@ -1465,6 +1469,8 @@ namespace sogen
         buffer.read(this->events);
         buffer.read(this->dxgk_shared_objects);
         buffer.read(this->composition_surfaces);
+        buffer.read(this->next_dcomposition_channel_id);
+        buffer.read_map(this->dcomposition_channel_buffers);
         buffer.read(this->files);
         buffer.read_map(this->file_locks);
         buffer.read(this->sections);

@@ -2012,11 +2012,10 @@ namespace sogen
                                             const uint32_t apc_flags, const uint64_t apc_routine, const uint64_t apc_argument1,
                                             const uint64_t apc_argument2, const uint64_t apc_argument3)
         {
-            // QUEUE_USER_APC_CALLBACK_DATA_CONTEXT, which older MinGW headers do not define.
-            constexpr uint32_t apc_callback_data_context = 0x00010000;
-            constexpr uint32_t valid_apc_flags = QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC | apc_callback_data_context;
-            if (apc_flags & ~valid_apc_flags)
+            constexpr uint32_t known_apc_flags = QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC | apc_callback_data_context;
+            if (const auto unknown_flags = apc_flags & ~known_apc_flags)
             {
+                c.win_emu.log.warn("Unknown APC flags: %X\n", unknown_flags);
                 return STATUS_INVALID_PARAMETER;
             }
 
@@ -2027,11 +2026,10 @@ namespace sogen
                 return get_unresolved_handle_status(thread_handle, handle_types::thread);
             }
 
-            if (apc_flags)
+            // TODO: Deliver special user APCs without requiring an alertable wait.
+            if (const auto unsupported_flags = apc_flags & QUEUE_USER_APC_FLAGS_SPECIAL_USER_APC)
             {
-                c.win_emu.log.warn("Unsupported APC flags: %X\n", apc_flags);
-                // c.emu.stop();
-                // return STATUS_NOT_SUPPORTED;
+                c.win_emu.log.warn("Unsupported APC flags: %X\n", unsupported_flags);
             }
 
             thread->queue_user_apc({

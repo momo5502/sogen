@@ -25,6 +25,9 @@ namespace sogen::syscalls
     NTSTATUS handle_NtGdiDdDDIPresent(const syscall_context& c, emulator_object<EMU_D3DKMT_PRESENT> present_desc);
     NTSTATUS handle_NtDCompositionCreateChannel(const syscall_context& c, emulator_pointer channel, emulator_object<uint32_t> size,
                                                 emulator_pointer buffer);
+    NTSTATUS handle_NtDCompositionDestroyChannel(const syscall_context& c, uint32_t channel_id);
+    NTSTATUS handle_NtFreeVirtualMemory(const syscall_context& c, handle process_handle, emulator_object<uint64_t> base_address,
+                                        emulator_object<uint64_t> region_size, uint32_t free_type);
     NTSTATUS handle_NtBindCompositionSurface(const syscall_context& c, handle surface_handle, uint32_t flags, uint32_t window_mode,
                                              uint8_t bind_flags, emulator_pointer binding_info, emulator_object<uint64_t> binding_id);
     NTSTATUS handle_NtDCompositionGetFrameStatistics(const syscall_context& c, emulator_pointer statistics, emulator_pointer details);
@@ -48,8 +51,10 @@ namespace sogen::test
                   offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hLogicalSurface));
     static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hCompSurf) ==
                   offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hCompSurf));
+#if defined(NTDDI_WIN11_GE) && WDK_NTDDI_VERSION >= NTDDI_WIN11_GE
     static_assert(offsetof(EMU_D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN_PREFIX, hSyncObject) ==
                   offsetof(::D3DKMT_FLIPMODEL_PRESENTHISTORYTOKEN, hSyncObject));
+#endif
 #endif
 
     namespace
@@ -216,24 +221,56 @@ namespace sogen::test
         };
     }
 
-    TEST(DxgkSubmissionTest, ChannelRequiresACompositorConnectionEvenWithValidOutputs)
+    TEST(DxgkSubmissionTest, CompositionChannelReturnsAnAlignedGuestBufferAndA32BitId)
     {
         auto win_emu = make_emulator();
         const syscall_context c{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = win_emu.process};
         const auto address = win_emu.memory.allocate_memory(0x1000, memory_permission::read_write);
         ASSERT_NE(0u, address);
-        constexpr std::array<uint32_t, 4> inputs{0xABCD, 4095, 0x1234, 0x5678};
+        constexpr std::array<uint32_t, 6> inputs{0xABCD, 0x5678, 4095, 0x1234, 0, 0};
         win_emu.memory.write_memory(address, inputs);
         const auto create = [&](const uint64_t channel, const uint64_t size, const uint64_t buffer) {
             return syscalls::handle_NtDCompositionCreateChannel(c, channel, {win_emu.memory, size}, buffer);
         };
-        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(0, 1, address + 8));
-        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 0, address + 8));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(0, 1, address + 16));
+        EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 0, address + 16));
         EXPECT_EQ(STATUS_INVALID_PARAMETER, create(address, 1, 0));
-        EXPECT_EQ(STATUS_ACCESS_VIOLATION, create(address, 1, address + 8));
-        EXPECT_EQ(STATUS_ACCESS_DENIED, create(address, address + 4, address + 8));
-        EXPECT_EQ(STATUS_ACCESS_DENIED, create(1, address + 4, 1));
-        EXPECT_EQ(inputs, (win_emu.memory.read_memory<std::array<uint32_t, 4>>(address)));
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, create(address, 1, address + 16));
+        EXPECT_EQ(STATUS_ACCESS_VIOLATION, create(1, address + 8, 1));
+        EXPECT_EQ(inputs, (win_emu.memory.read_memory<std::array<uint32_t, 6>>(address)));
+
+        ASSERT_EQ(STATUS_SUCCESS, create(address, address + 8, address + 16));
+        EXPECT_NE(0u, win_emu.memory.read_memory<uint32_t>(address));
+        EXPECT_EQ(inputs[1], win_emu.memory.read_memory<uint32_t>(address + 4));
+        EXPECT_EQ(4096u, win_emu.memory.read_memory<uint32_t>(address + 8));
+        const auto buffer = win_emu.memory.read_memory<uint64_t>(address + 16);
+        ASSERT_NE(0u, buffer);
+        EXPECT_EQ(0u, buffer % 4096);
+        EXPECT_TRUE(win_emu.memory.try_write_memory(buffer, inputs.data(), sizeof(inputs)));
+    }
+
+    TEST(DxgkSubmissionTest, CompositionBufferCannotBeFreedBeforeChannelDestruction)
+    {
+        auto win_emu = make_emulator();
+        const syscall_context c{.win_emu = win_emu, .emu = win_emu.vcpu(0).cpu, .vcpu = win_emu.vcpu(0), .proc = win_emu.process};
+        auto& memory = win_emu.memory;
+        const auto storage = memory.allocate_memory(0x1000, memory_permission::read_write);
+        ASSERT_NE(0u, storage);
+        const emulator_object<uint32_t> channel{memory, storage};
+        const emulator_object<uint32_t> size{memory, channel.end()};
+        const emulator_object<uint64_t> buffer{memory, size.end()};
+        const emulator_object<uint64_t> release_size{memory, buffer.end()};
+        size.write(0x1000);
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDCompositionCreateChannel(c, channel.value(), size, buffer.value()));
+
+        const auto address = buffer.read();
+        release_size.write(0);
+        EXPECT_EQ(STATUS_UNABLE_TO_DELETE_SECTION,
+                  syscalls::handle_NtFreeVirtualMemory(c, CURRENT_PROCESS, buffer, release_size, MEM_RELEASE));
+        const emulator_object<uint32_t> command{memory, address};
+        EXPECT_TRUE(command.try_write(1));
+        ASSERT_EQ(STATUS_SUCCESS, syscalls::handle_NtDCompositionDestroyChannel(c, channel.read()));
+        EXPECT_FALSE(memory.get_region_info(address).is_reserved);
     }
 
     TEST(DxgkSubmissionTest, FinishEventResetBeforeSchedulerPassStillCompletesSubmission)

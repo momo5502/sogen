@@ -464,6 +464,17 @@ namespace sogen
         char16_t FileSystemName[10];
     } FILE_FS_ATTRIBUTE_INFORMATION, *PFILE_FS_ATTRIBUTE_INFORMATION;
 
+    typedef struct _FILE_FS_SECTOR_SIZE_INFORMATION
+    {
+        ULONG LogicalBytesPerSector;
+        ULONG PhysicalBytesPerSectorForAtomicity;
+        ULONG PhysicalBytesPerSectorForPerformance;
+        ULONG FileSystemEffectivePhysicalBytesPerSectorForAtomicity;
+        ULONG Flags;
+        ULONG ByteOffsetForSectorAlignment;
+        ULONG ByteOffsetForPartitionAlignment;
+    } FILE_FS_SECTOR_SIZE_INFORMATION;
+
     typedef struct _FILE_POSITION_INFORMATION
     {
         LARGE_INTEGER CurrentByteOffset;
