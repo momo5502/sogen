@@ -326,7 +326,7 @@ export function CfgView({
                   rx={4}
                   className={
                     active
-                      ? "fill-primary/30 stroke-primary shadow-[0_0_0_2px_rgba(59,130,246,0.45)]"
+                      ? "fill-primary/30 stroke-primary shadow-[0_0_0_2px_rgba(245,245,244,0.35)]"
                       : "fill-card stroke-border"
                   }
                   strokeWidth={active ? 2 : 1}

@@ -1,0 +1,25 @@
+.asciinema-player-theme-sogen {
+  --term-color-foreground: #d6d3d1;
+  --term-color-background: #0c0c0c;
+  --term-color-0: #0c0c0c;
+  --term-color-1: #c50f1f;
+  --term-color-2: #13a10e;
+  --term-color-3: #c19c00;
+  --term-color-4: #0037da;
+  --term-color-5: #881798;
+  --term-color-6: #3a96dd;
+  --term-color-7: #cccccc;
+  --term-color-8: #a3a3a3;
+  --term-color-9: #ff3131;
+  --term-color-10: #86c000;
+  --term-color-11: #ffb940;
+  --term-color-12: #3a96dd;
+  --term-color-13: #9750dd;
+  --term-color-14: #00adf7;
+  --term-color-15: #ececec;
+}
+
+.ap-player.asciinema-player-theme-sogen .ap-overlay-start .ap-play-button {
+  height: 52px;
+  opacity: 0.85;
+}

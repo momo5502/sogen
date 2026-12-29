@@ -39,12 +39,19 @@ function App() {
           <Routes>
             <Route path="*" element={<Navigate to="/" replace />} />
             <Route path="/" element={<LandingPage />} />
-            <Route path="/playground" element={<Playground />} />
+            <Route
+              path="/playground"
+              element={
+                <>
+                  <Playground />
+                  <InstallPrompt />
+                </>
+              }
+            />
             <Route path="/emulate/:encodedData?" element={<EmulateFile />} />
           </Routes>
         </HashRouter>
         <Spinner />
-        <InstallPrompt />
       </TooltipProvider>
     </ThemeProvider>
   );

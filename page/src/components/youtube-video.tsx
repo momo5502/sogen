@@ -1,8 +1,10 @@
-export interface FolderProps {
+export interface YoutubeVideoProps {
   id: string;
+  title: string;
+  startSeconds?: number;
 }
 
-export function YoutubeVideo(props: FolderProps) {
+export function YoutubeVideo(props: YoutubeVideoProps) {
   const style = `
 * {
   padding: 0;
@@ -43,14 +45,14 @@ span {
   return (
     <iframe
       className="w-full h-full"
-      title="Sogen Emulator Overview"
+      title={props.title}
       frameBorder="0"
       allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
       referrerPolicy="strict-origin-when-cross-origin"
       allowFullScreen
       srcDoc={`
         <style>${style}</style>
-        <a href="https://www.youtube.com/embed/${props.id}/?autoplay=1&rel=0&hl=en">
+        <a href="https://www.youtube.com/embed/${props.id}/?autoplay=1&rel=0&hl=en&start=${props.startSeconds ?? 0}">
             <img src="https://img.youtube.com/vi/${props.id}/maxresdefault.jpg">
             <div>
                 <span>&nbsp;▶</span>
