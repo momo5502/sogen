@@ -326,7 +326,7 @@ export function CfgView({
                   rx={4}
                   className={
                     active
-                      ? "fill-primary/30 stroke-primary shadow-[0_0_0_2px_rgba(59,130,246,0.45)]"
+                      ? "fill-secondary stroke-primary shadow-[0_0_0_2px_rgba(245,245,244,0.35)]"
                       : "fill-card stroke-border"
                   }
                   strokeWidth={active ? 2 : 1}
@@ -343,7 +343,7 @@ export function CfgView({
                           width={b.w - NODE_PAD * 2 + 8}
                           height={LINE_HEIGHT + 1}
                           rx={2}
-                          className="fill-primary/40"
+                          className="fill-primary/10"
                         />
                       )}
                       <text
@@ -374,9 +374,7 @@ export function CfgView({
                         <tspan
                           x={INSN_OPERAND_COL}
                           className={
-                            isCurrent
-                              ? "fill-muted-foreground"
-                              : "fill-slate-400"
+                            isCurrent ? "fill-stone-300" : "fill-slate-400"
                           }
                         >
                           {i.operands.slice(0, 22)}

@@ -416,7 +416,7 @@ export class Playground extends React.Component<
           description="Playground to test and run Sogen, a Windows and Linux user space emulator, right in your browser."
         />
         <div className="h-dvh flex flex-col">
-          <header className="flex shrink-0 items-center gap-2 border-b p-2 overflow-y-auto">
+          <header className="flex shrink-0 items-center gap-2 border-b bg-card p-2 overflow-y-auto">
             <a title="Home" href="#/">
               <Button
                 size="sm"
