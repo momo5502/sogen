@@ -1828,9 +1828,12 @@ namespace sogen
         this->client_thread_info->access([&](USER_CLIENTTHREADINFO& info) {
             info.flags = (info.flags & ~k_client_thread_info_sending_message) |
                          (this->active_sent_messages.empty() ? 0 : k_client_thread_info_sending_message);
-            info.change_bits = static_cast<uint16_t>(this->queue_status_changed_bits);
-            info.wake_bits =
-                static_cast<uint16_t>(this->message_queue_status_bits | (this->pending_sent_messages.empty() ? 0 : QS_SENDMESSAGE));
+            info.change_bits = this->queue_status_changed_bits;
+            info.wake_bits = this->message_queue_status_bits | (this->pending_sent_messages.empty() ? 0 : QS_SENDMESSAGE);
+            // TODO: Keep this zero until the client queue bits reflect pending paint and due timers. With a recent
+            // GetTickCount value, user32 can skip the PeekMessage syscall that synthesizes those messages. A timer
+            // can also become due while the guest is running, so armed timers need a way to force a queue scan.
+            info.last_message_read = 0;
             info.focus_window = this->focus_window;
             info.active_window = this->active_window;
         });
