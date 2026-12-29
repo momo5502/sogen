@@ -44,7 +44,7 @@ export default defineConfig({
         clientsClaim: true,
         maximumFileSizeToCacheInBytes: 256 * mb,
         cleanupOutdatedCaches: true,
-        globPatterns: ["**/*.{js,css,html,woff,woff2,wasm}"],
+        globPatterns: ["**/*.{js,css,html,woff,woff2,wasm,cast}"],
         globIgnores: ["root.zip"],
         navigateFallbackDenylist: [/^\/root\.zip$/],
         runtimeCaching: [
