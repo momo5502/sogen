@@ -20,6 +20,7 @@ namespace sogen::syscalls
                                                    DWORD wake_mask, DWORD flags);
     uint32_t handle_NtUserGetQueueStatus(const syscall_context& c, UINT flags);
     BOOL handle_NtUserGetMessage(const syscall_context& c, emulator_object<msg> message, hwnd window, UINT filter_min, UINT filter_max);
+    BOOL handle_NtUserPostMessage(const syscall_context& c, hwnd window, UINT message, uint64_t w_param, uint64_t l_param);
     BOOL handle_NtUserPeekMessage(const syscall_context& c, emulator_object<msg> message, hwnd window, UINT filter_min, UINT filter_max,
                                   UINT remove);
     uint32_t handle_NtUserGetKeyState(const syscall_context& c, int32_t virtual_key);
@@ -195,6 +196,33 @@ namespace sogen::test
 
         ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(this->context(), message, 0, k_wm_app, k_wm_app, PM_REMOVE));
         EXPECT_EQ(STATUS_TIMEOUT, this->poll_messages(QS_ALLPOSTMESSAGE, mwmo_inputavailable));
+    }
+
+    TEST_F(UserQueryTest, PeekDistinguishesPostedMessagesFromInput)
+    {
+        constexpr UINT posted = QS_POSTMESSAGE | QS_ALLPOSTMESSAGE;
+        constexpr UINT mask = posted | QS_INPUT;
+        const auto window = this->create_top_level_window();
+        const auto c = this->context();
+        const emulator_object<msg> message{this->emu.memory, this->storage};
+        const auto status = [&] { return syscalls::handle_NtUserGetQueueStatus(c, mask) & mask; };
+        const auto check = [&](const UINT id, const DWORD input_status, const wparam posted_value, const wparam input_value) {
+            SCOPED_TRACE(id);
+            ASSERT_TRUE(syscalls::handle_NtUserPostMessage(c, window, id, posted_value, 0));
+            EXPECT_EQ(posted, status());
+            this->emu.handle_ui_event({.window = window, .message = id, .wParam = input_value});
+            EXPECT_EQ(posted | input_status, status());
+
+            ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(c, message, window, id, id, PM_REMOVE | (QS_INPUT << 16)));
+            EXPECT_EQ(input_value, message.read().wParam);
+            EXPECT_EQ(posted, status());
+            ASSERT_TRUE(syscalls::handle_NtUserPeekMessage(c, message, window, id, id, PM_REMOVE | (QS_POSTMESSAGE << 16)));
+            EXPECT_EQ(posted_value, message.read().wParam);
+            EXPECT_EQ(0u, status());
+        };
+
+        check(WM_KEYDOWN, QS_KEY, 'A', 'B');
+        check(WM_MOUSEMOVE, QS_MOUSEMOVE, MK_SHIFT, MK_CONTROL);
     }
 
     TEST_F(UserQueryTest, MessageWaitHonorsTimerChangesWithoutCurrentInput)

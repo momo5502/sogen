@@ -811,6 +811,7 @@ namespace sogen
 
         struct queued_message : msg
         {
+            bool generated{};
             hit_test_state hit_test{};
         };
 
@@ -939,7 +940,7 @@ namespace sogen
                                                 UINT queue_mask, message_retrieval_mode mode);
         queued_message* pending_hit_test();
         std::optional<POINT> take_caption_release(const process_context& process, hwnd window);
-        void post_message(windows_emulator& win_emu, msg msg, bool try_coalesce = false);
+        void post_message(windows_emulator& win_emu, msg msg, bool generated = false);
         void post_raw_input(windows_emulator& win_emu, hwnd window, uint32_t token, const raw_input_payload& payload);
         const raw_input_payload* find_raw_input(emulator_pointer token) const;
         void clear_raw_input();
@@ -1240,11 +1241,11 @@ namespace sogen
         std::optional<retrieved_raw_input> last_raw_input_{};
 
         bool can_coalesce_message(const msg& msg) const;
-        std::optional<msg> select_pending_message(windows_emulator& win_emu, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
-                                                  UINT queue_mask, bool remove);
-        void untrack_queued_message(const msg& message);
-        std::optional<msg> peek_queued_message(const process_context& process, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
-                                               UINT queue_mask, bool remove);
+        std::optional<queued_message> select_pending_message(windows_emulator& win_emu, hwnd hwnd_filter, UINT filter_min, UINT filter_max,
+                                                             UINT queue_mask, bool remove);
+        void untrack_queued_message(const queued_message& message);
+        std::optional<queued_message> peek_queued_message(const process_context& process, hwnd hwnd_filter, UINT filter_min,
+                                                          UINT filter_max, UINT queue_mask, bool remove);
 
         void setup_registers(cpu_interface& emu, const process_context& context) const;
         void setup_wow64_registers(x86_64_cpu& emu, const process_context& context) const;
