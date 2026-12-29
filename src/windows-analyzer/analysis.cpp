@@ -194,6 +194,20 @@ namespace sogen
                 }
             };
 
+            const auto push_ansi_args = [&](const std::initializer_list<size_t> indices) {
+                for (const auto index : indices)
+                {
+                    push_detail(read_arg_as_string(*c.win_emu, index));
+                }
+            };
+
+            const auto push_wide_args = [&](const std::initializer_list<size_t> indices) {
+                for (const auto index : indices)
+                {
+                    push_detail(read_arg_as_string<char16_t>(*c.win_emu, index));
+                }
+            };
+
             if (function == "GetEnvironmentVariableA"      //
                 || function == "ExpandEnvironmentStringsA" //
                 || function == "LoadLibraryA")
@@ -218,6 +232,38 @@ namespace sogen
             {
                 push_detail(read_module_name(*c.win_emu, 0));
                 push_detail(read_arg_as_string(*c.win_emu, 1));
+            }
+            else if (function == "CreateFileA" || function == "DeleteFileA")
+            {
+                push_ansi_args({0});
+            }
+            else if (function == "CreateFileW" || function == "DeleteFileW")
+            {
+                push_wide_args({0});
+            }
+            else if (function == "MoveFileExA" || function == "CreateProcessA")
+            {
+                push_ansi_args({0, 1});
+            }
+            else if (function == "MoveFileExW" || function == "CreateProcessW")
+            {
+                push_wide_args({0, 1});
+            }
+            else if (function == "CreateServiceA")
+            {
+                push_ansi_args({1, 7});
+            }
+            else if (function == "CreateServiceW")
+            {
+                push_wide_args({1, 7});
+            }
+            else if (function == "InternetOpenUrlA")
+            {
+                push_ansi_args({1});
+            }
+            else if (function == "InternetOpenUrlW")
+            {
+                push_wide_args({1});
             }
             else if (function == "WinVerifyTrust")
             {
