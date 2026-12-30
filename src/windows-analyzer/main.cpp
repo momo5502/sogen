@@ -1013,10 +1013,6 @@ namespace sogen
             }
             const auto concise_logging = options.concise_logging;
             const auto win_emu = setup_emulator(options, args, emulator_interfaces{.processes = manager.get()});
-            if (options.network == network::network_mode::live)
-            {
-                win_emu->log.warn("Network mode is live: the guest can use the host network\n");
-            }
             if (registry_state)
             {
                 registry_state->load(win_emu->registry);
