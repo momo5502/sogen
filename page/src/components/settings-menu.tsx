@@ -190,6 +190,23 @@ export class SettingsMenu extends React.Component<SettingsMenuProps, Settings> {
             }
           />
         </div>
+        <div className="flex gap-4">
+          <Checkbox
+            id="settings-network"
+            disabled={isLinux}
+            checked={this.state.network === "live"}
+            onCheckedChange={(checked: boolean) => {
+              this.setState({ network: checked ? "live" : "offline" });
+            }}
+          />
+          <SettingsLabel
+            htmlFor="settings-network"
+            text={"Allow browser network access"}
+            tooltip={
+              "Permit guest HTTP(S) requests through browser fetch and resolve hostnames. Subject to browser CORS restrictions; disabled by default."
+            }
+          />
+        </div>
 
         <div className="flex gap-4">
           <Checkbox
