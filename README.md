@@ -45,13 +45,13 @@ You need Git, CMake 3.26.4 or newer, Ninja and a C++20 compiler. Rust is optiona
 
 To run your own program, copy it to `root/filesys/c`.
 
-Use `--network live` to allow network access. To let it write to a single folder, use `--mount ./out:c:/out:rw`. `--root-mode rw` lets it change the emulation root. The [file system documentation](docs/filesystem.md) explains the details.
+Use `--network live` to allow network access. To let it write to a single folder, create the folder and use `--mount ./out:c:/out:rw`. `--root-mode rw` lets it change the emulation root. The [file system documentation](docs/filesystem.md) explains the details.
 
 Windows ARM64 programs need an emulation root that was created with [create-root.bat](src/tools/create-root.bat) on a Windows ARM64 machine.
 
 ## Debugging
 
-Sogen's debugger is part of the emulator and doesn't attach to the program, so anti-debugging checks don't detect it. Start the analyzer with `-d` and connect with IDA Pro, GDB or another client that supports the GDB protocol.
+Sogen's debugger is part of the emulator and doesn't attach to the program, so checks for an attached debugger don't find it. Start the analyzer with `-d` and connect with IDA Pro, GDB or another client that supports the GDB protocol.
 
 <img src="https://momo5502.com/sogen/debugger.png" width="650" alt="IDA Pro debugging a process that runs in Sogen" />
 
