@@ -20,6 +20,7 @@ export interface Settings {
   environmentVariables: EnvironmentVariable[];
   commandLine: string;
   mode: EmulatorMode;
+  network: "offline" | "live";
 }
 
 export interface TranslatedSettings {
@@ -40,6 +41,7 @@ export function createDefaultSettings(): Settings {
     interestingModules: [],
     environmentVariables: [],
     commandLine: "",
+    network: "offline",
     mode: "windows",
   };
 }
@@ -78,6 +80,9 @@ export function translateSettings(settings: Settings): TranslatedSettings {
     }
   } else {
     switches.push("--root-mode", "rw");
+    if (settings.network === "live") {
+      switches.push("--network", "live");
+    }
 
     switch (settings.logging) {
       case "verbose":
