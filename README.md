@@ -7,84 +7,71 @@
 	<img src="https://img.shields.io/github/commit-activity/m/momo5502/sogen?color=FF3131"/>
 </h1>
 
-Sogen runs Windows, Linux and macOS programs without a real operating system, and lets you see and control everything they do.
+Sogen is a user-space emulator for Windows, Linux and macOS programs. It emulates programs at the CPU and syscall level. For Windows programs, it runs the real system DLLs, including ntdll and kernel32, instead of reimplementing the Windows API.
 
-Instead of reimplementing thousands of OS APIs, Sogen emulates programs at the CPU and syscall level and runs the **real system DLLs**, so behavior closely matches the real OS.
+You can use it to trace, hook and debug programs.
 
-Instructions, memory accesses, syscalls and API calls can be hooked, inspected or rewritten (the available hooks depend on the backend), runs can be made reproducible, and emulator state can be snapshotted and restored. Sogen is written in C++ and runs on the [CPU backend](#backends) that fits your use case, from full software emulation to hardware virtualization.
+[Try it in your browser](https://sogen.dev/#/playground) · [Build it yourself](#quick-start) · [Use it from Python](#python-bindings) · [Wiki](https://github.com/momo5502/sogen/wiki) · [Discord](https://discord.sogen.dev)
 
-Try it in the browser at <a href="https://sogen.dev">sogen.dev</a> or join the community on <a href="https://discord.sogen.dev">Discord</a>.  
-&nbsp;  
+<img src="https://momo5502.com/sogen/preview.svg" width="650" alt="Sogen logging the API calls and syscalls of a program" />
 
-## Key Features
+## Quick Start
 
-- **Real system DLLs**: runs the actual ntdll, kernel32 and user32, not reimplemented stubs
-- **Hook and rewrite**: intercept and change memory, instructions, syscalls and API calls
-- **Faithful Windows internals**: PE loading (relocations, TLS), Windows memory types, SEH, threading, the registry, filesystem and networking
-- **Snapshot and restore**: process state snapshots, fast in-memory snapshots and minidump loading
-- **Runs everywhere**: Windows, Linux, macOS, Android, iOS and the browser, on x86-64 and arm64
-- **Reproducible**: `--reproducible` stubs clocks and other sources of nondeterminism where the backend supports it
-- **Multiple backends**: choose between isolation, speed and analysis depth per use case, see [Backends](#backends)  
-&nbsp;  
+You need Git, CMake 3.26.4 or newer, Ninja and a C++20 compiler. Rust is optional and adds the icicle and Umi backends. On Windows, run the commands in an x64 Developer Command Prompt.
 
-## Preview
+1. Clone the code:
 
-<img src="https://momo5502.com/sogen/preview.svg" width="650" alt="Preview" />
+   ```bash
+   git clone --recurse-submodules https://github.com/momo5502/sogen.git
+   cd sogen
+   ```
 
-## Out-of-Process Debugging
+2. Build it:
 
-Debug with the tools you already know, like IDA Pro or GDB, over the GDB protocol, or use the built-in in-browser debugger.  
-The debugger runs at the emulator level, outside the guest process, so no debugger is attached that in-process anti-debug checks could find.
+   ```bash
+   cmake --workflow --preset=release
+   ```
 
-<img src="https://momo5502.com/sogen/debugger.png" width="650" alt="Debugging a process running in Sogen from an IDA Pro remote GDB session" />
-&nbsp;  
+3. Download an emulation root, which contains the system files and the registry of the emulated system. Extract [root.zip](https://sogen.dev/root.zip) into `build/release/artifacts`, where the built programs are, or [create your own](https://github.com/momo5502/sogen/wiki/Run-The-Emulator#emulation-root-environment).
 
-## GUI Apps and Games
+4. Run the test sample, which is part of the root:
 
-Native GUI apps run, with working windows, dialogs and controls.  
-GPU paravirtualization enables 3D acceleration on your real GPU, and the Hyper-V backend runs the code natively on your CPU, which is fast enough for games.  
-Direct3D 8/9/10/11 titles run through [DXVK](https://github.com/doitsujin/dxvk), which translates Direct3D to Vulkan on top of the GPU bridge.
+   ```bash
+   cd build/release/artifacts
+   ./analyzer -e root c:/test-sample.exe
+   ```
 
-<img src="https://momo5502.com/sogen/game.png" width="650" alt="A game running inside the Sogen emulator" />
-&nbsp;  
+   In a Windows command prompt, use `analyzer` instead of `./analyzer`. The sample reports a few failed tests, because programs have no network access and can't write files by default.
 
-## Backends
+To run your own program, copy it to `root/filesys/c`.
 
-Each backend trades off three properties:
+Use `--network live` to allow network access. To let it write to a single folder, create the folder and use `--mount ./out:c:/out:rw`. `--root-mode rw` lets it change the emulation root. The [file system documentation](docs/filesystem.md) explains the details.
 
-- **Security**: whether guest memory is isolated from the Sogen host process.
-- **Speed**: how guest code is executed.
-- **Analysis**: suitability for fine-grained instrumentation that the guest cannot observe. Hook availability alone does not imply transparency: hypervisor backends rely on traps and page protection that the guest can notice.
+Windows ARM64 programs need an emulation root that was created with [create-root.bat](src/tools/create-root.bat) on a Windows ARM64 machine.
 
-| Backend | Description | Security | Speed | Analysis |
-| --- | --- | --- | --- | --- |
-| [Unicorn](https://github.com/unicorn-engine/unicorn) | CPU emulator built on QEMU's code translation. Available on all platforms. | 🟢 Software-isolated | 🔴 Emulated | 🟢 Fine-grained hooks |
-| [icicle](https://github.com/icicle-emu/icicle-emu) | Rust CPU emulator with a JIT, designed for fuzzing. Available on all platforms in Rust-enabled builds. | 🟢 Software-isolated | 🔴 JIT-emulated | 🟢 Fine-grained hooks |
-| [WHP](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform) (Hyper-V) | Windows Hypervisor Platform: runs guest code in a Hyper-V partition. Available on Windows. | 🟢 Hardware-isolated | 🟢 Native | 🔴 Selective hooks |
-| [KVM](docs/kvm-backend.md) | Linux kernel hypervisor: runs guest code in a virtual machine. Available on x86-64 Linux. | 🟢 Hardware-isolated | 🟢 Native | 🔴 Syscall and CPU traps |
-| [Hypervisor.framework](docs/hvf-backend.md) | Apple's hypervisor API: runs guest code in a virtual machine. Available on macOS. | 🟢 Hardware-isolated for native guests | 🟢 Native | 🔴 Selective execution hooks |
-| [Umi](docs/umi-backend.md) | Same-ISA binary translator: runs guest code natively inside the Sogen process. Available on x86-64 Windows and Linux in Rust-enabled builds. | 🔴 Shared address space | 🟢 Translated native code | 🟡 Execution and CPU hooks; more planned |
-| [FEX](docs/fex-backend.md) | Binary translator from x86 and x86-64 to ARM64, inside the Sogen process. Available on Apple Silicon and Android. | 🔴 Shared address space | 🟢 JIT-translated | 🟡 Execution and CPU hooks |
-| [seccomp](docs/seccomp-backend.md) | Runs ARM64 guest code directly in the Sogen process and traps syscalls with seccomp. Available on ARM64 Linux and Android. | 🔴 Shared address space | 🟢 Native | 🟡 Execution hooks |
+## Debugging
 
-🟢 well suited · 🟡 limited · 🔴 not suited
+Sogen's debugger is part of the emulator and doesn't attach to the program, so checks for an attached debugger don't find it. Start the analyzer with `-d` and connect with IDA Pro, GDB or another client that supports the GDB protocol.
 
-In short: use Unicorn or icicle for detailed analysis, WHP, KVM or Hypervisor.framework for hardware-isolated execution at native speed, and Umi, FEX or seccomp when speed matters and sharing the host address space is acceptable. Heavy instrumentation, such as a hook on every instruction, slows down any backend.
+<img src="https://momo5502.com/sogen/debugger.png" width="650" alt="IDA Pro debugging a process that runs in Sogen" />
 
-Select a backend with `--backend <name>` in the analyzer or `backend=` in the Python bindings. Backends that share the host address space are not a sandbox: use an isolated backend for code you do not trust. The backend docs in [docs](docs) list the exact hook support and limitations of each one.  
-&nbsp;  
+You can also save the state of a running program and restore it later, load the minidump of a Windows process with `--minidump`, and use `--reproducible` to replace clocks and other sources of randomness, if the backend supports it.
+
+## Games
+
+Sogen can use Hyper-V to run a game's code directly on your CPU, and [GPU paravirtualization](docs/gpu-paravirtualization.md) to render its graphics on your GPU. Direct3D 8 to 11 games run through [DXVK](https://github.com/doitsujin/dxvk).
+
+On Android, you can install the [Sogen app from Google Play](https://play.google.com/store/apps/details?id=dev.sogen.app).
+
+<img src="https://momo5502.com/sogen/game.png" width="650" alt="A game running in Sogen" />
 
 ## Python Bindings
-
-Install with:
 
 ```bash
 pip install sogen
 ```
 
-Python bindings require an emulation root. You can download a ready-made root [here](https://sogen.dev/root.zip), or create your own by following the instructions in the [wiki](https://github.com/momo5502/sogen/wiki/Run-The-Emulator#emulation-root-environment).
-
-Example:
+The bindings need the same emulation root as the [Quick Start](#quick-start). Extract [root.zip](https://sogen.dev/root.zip) into the folder you run your script from.
 
 ```python
 import sogen
@@ -98,56 +85,47 @@ def on_module_load(module):
 
 emu.callbacks.on_module_load = on_module_load
 emu.start()
-print(emu.process.exit_status)
 ```
 
-See `examples/python/README.md` for setup details and a larger example.  
-&nbsp;  
+The defaults are the same as in the analyzer. [basic_usage.py](examples/python/basic_usage.py) shows how to allow network access and writing files.
 
-## Unofficial Bindings
+See the [Python documentation](docs/python/README.md) and the [examples](examples/python/README.md). There are also unofficial [Dart bindings](https://github.com/Wdestroier/sogen_dart).
 
-[Dart bindings](https://github.com/Wdestroier/sogen_dart) are available in a separate repository.  
-&nbsp;  
+## Backends
 
-## Quick Start (Windows + Visual Studio)
+The backend executes the program's code. It determines how fast a program runs and how closely you can analyze it. Select one with `--backend <name>` in the analyzer or `backend=` in Python.
 
-> [!TIP]  
-> See the [Wiki](https://github.com/momo5502/sogen/wiki) for details on building and running the emulator on Windows, Linux and macOS.
+| Type | Backends | Good for |
+| --- | --- | --- |
+| CPU emulation | Unicorn, icicle | Malware analysis and reverse engineering. You can hook every instruction and memory access, but programs run slowly. |
+| Hypervisor | Hyper-V, KVM, Hypervisor.framework | Games and programs you don't trust. They run fast and isolated, but you can only hook certain events, such as syscalls. |
+| In-process | Umi, FEX, seccomp | Games on Android and programs you trust. They run fast and don't need a hypervisor. |
 
-1\. Clone the code:
+> [!WARNING]
+> Umi, FEX and seccomp run the program inside Sogen's own process, so it isn't isolated from Sogen. Don't use them for code you don't trust.
 
-```bash
-git clone --recurse-submodules https://github.com/momo5502/sogen.git
-```
+<details>
+<summary>Compare all backends</summary>
 
-2\. Run the following command in an x64 Development Command Prompt in the cloned directory:
+- **Security**: whether guest memory is isolated from the Sogen host process.
+- **Speed**: how guest code is executed.
+- **Analysis**: suitability for fine-grained instrumentation that the guest cannot observe. Hook availability alone does not imply transparency: hypervisor backends rely on traps and page protection that the guest can notice.
 
-```bash
-cmake --preset=vs2022
-```
+| Backend | Description | Security | Speed | Analysis |
+| --- | --- | --- | --- | --- |
+| [Unicorn](https://github.com/unicorn-engine/unicorn) | CPU emulator built on QEMU's code translation. Available on all platforms except Windows ARM64. | 🟢 Software-isolated | 🔴 Emulated | 🟢 Fine-grained hooks |
+| [icicle](https://github.com/icicle-emu/icicle-emu) | Rust CPU emulator with a JIT, designed for fuzzing. Available on all platforms in Rust-enabled builds. | 🟢 Software-isolated | 🔴 JIT-emulated | 🟢 Fine-grained hooks |
+| [WHP](https://learn.microsoft.com/en-us/virtualization/api/hypervisor-platform/hypervisor-platform) (Hyper-V) | Windows Hypervisor Platform: runs guest code in a Hyper-V partition. Available on Windows. | 🟢 Hardware-isolated | 🟢 Native | 🔴 Selective hooks |
+| [KVM](docs/kvm-backend.md) | Linux kernel hypervisor: runs guest code in a virtual machine. Available on x86-64 Linux. | 🟢 Hardware-isolated | 🟢 Native | 🔴 Syscall and CPU traps |
+| [Hypervisor.framework](docs/hvf-backend.md) | Apple's hypervisor API: runs guest code in a virtual machine. Available on macOS. | 🟢 Hardware-isolated for native guests | 🟢 Native | 🔴 Selective execution hooks |
+| [Umi](docs/umi-backend.md) | Same-ISA binary translator: runs guest code natively inside the Sogen process. Available on x86-64 Windows and Linux in Rust-enabled builds. | 🔴 Shared address space | 🟢 Translated native code | 🟡 Execution and CPU hooks; more planned |
+| [FEX](docs/fex-backend.md) | Binary translator from x86 and x86-64 to ARM64, inside the Sogen process. Available on Apple Silicon and Android. | 🔴 Shared address space | 🟢 JIT-translated | 🟡 Execution and CPU hooks |
+| [seccomp](docs/seccomp-backend.md) | Runs ARM64 guest code directly in the Sogen process and traps syscalls with seccomp. Available on ARM64 Linux and Android. | 🔴 Shared address space | 🟢 Native | 🟡 Execution hooks |
 
-3\. Build the generated solution at `build/vs2022/sogen.sln`.
+🟢 well suited · 🟡 limited · 🔴 not suited
 
-4\. Create a registry dump by running [grab-registry.bat](https://github.com/momo5502/sogen/blob/main/src/tools/grab-registry.bat) as administrator, and place it in the artifacts folder next to `analyzer.exe`.
+</details>
 
-5\. Run a program:
+## Contributing
 
-```bash
-analyzer.exe C:\example.exe
-```
-
-By default, the guest has no access to the host network. Guest sockets use an in-process loopback, DNS queries resolve to no addresses, and the Steam bridge is disabled. To give the guest access to the host network, add `--network live`:
-
-```bash
-analyzer.exe --network live C:\example.exe
-```
-
-The guest file system is read-only by default, and guest writes fail with `STATUS_ACCESS_DENIED`. Use
-`--root-mode rw` to let the guest change the emulation root, or the host drives when no root is set. Use
-`--mount HOST:GUEST[:MODE]` to add a host file or directory at a guest path, for example
-`--mount .\out:C:\out:rw`. See [docs/filesystem.md](docs/filesystem.md) for the details of mounts and modes.
-
-Windows ARM64 executables run the same way, from an emulation root created with [create-root.bat](https://github.com/momo5502/sogen/blob/main/src/tools/create-root.bat) on a Windows ARM64 machine. They run on WHP on Windows ARM64, on Hypervisor.framework on Apple Silicon and on Unicorn elsewhere.
-
-`--backend` overrides environment-based selection (see [Backends](#backends)). Outside Windows ARM64, where Unicorn's ARM64 backend is not built, `EMULATOR_UNICORN=1` runs ARM64 guests on Unicorn instead of the hypervisor.
-
+Many programs don't work yet, usually because they need a syscall that isn't implemented. Pull requests are welcome, and you can ask for help on [Discord](https://discord.sogen.dev).
