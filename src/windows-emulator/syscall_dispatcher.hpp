@@ -50,6 +50,7 @@ namespace sogen
     {
         idle,
         notify_child,
+        refresh_frame,
         deactivate_frame,
         deactivate,
         change_active_window,
@@ -69,8 +70,11 @@ namespace sogen
         hwnd previous_focus{};
         hwnd next_focus{};
         uint64_t reorder_window_pos{};
+        std::vector<hwnd> application_windows{};
+        uint32_t previous_foreground_thread{};
         window_activation_stage stage{};
-        bool notifies_application{};
+        bool takes_foreground{};
+        bool marks_window{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -79,8 +83,11 @@ namespace sogen
             buffer.write(this->previous_focus);
             buffer.write(this->next_focus);
             buffer.write(this->reorder_window_pos);
+            buffer.write_vector(this->application_windows);
+            buffer.write(this->previous_foreground_thread);
             buffer.write(this->stage);
-            buffer.write(this->notifies_application);
+            buffer.write(this->takes_foreground);
+            buffer.write(this->marks_window);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -90,8 +97,11 @@ namespace sogen
             buffer.read(this->previous_focus);
             buffer.read(this->next_focus);
             buffer.read(this->reorder_window_pos);
+            buffer.read_vector(this->application_windows);
+            buffer.read(this->previous_foreground_thread);
             buffer.read(this->stage);
-            buffer.read(this->notifies_application);
+            buffer.read(this->takes_foreground);
+            buffer.read(this->marks_window);
         }
     };
 
@@ -117,6 +127,7 @@ namespace sogen
         window_activation_data activation{};
         std::optional<size_t> activation_queue_size{};
         std::optional<LONG> show_command_after_activation{};
+        bool finishes_restore{};
 
         void serialize(utils::buffer_serializer& buffer) const
         {
@@ -137,6 +148,7 @@ namespace sogen
             this->activation.serialize(buffer);
             buffer.write_optional(this->activation_queue_size);
             buffer.write_optional(this->show_command_after_activation);
+            buffer.write(this->finishes_restore);
         }
 
         void deserialize(utils::buffer_deserializer& buffer)
@@ -158,6 +170,7 @@ namespace sogen
             this->activation.deserialize(buffer);
             buffer.read_optional(this->activation_queue_size);
             buffer.read_optional(this->show_command_after_activation);
+            buffer.read(this->finishes_restore);
         }
     };
 
@@ -455,41 +468,17 @@ namespace sogen
 
     struct foreground_activation_state : completion_state
     {
-        enum class phase : uint8_t
-        {
-            deactivate_window,
-            change_foreground,
-            activate_application,
-            activate_frame,
-            activate_window,
-            change_focus,
-            notify_focus,
-            done,
-        };
-
-        hwnd target{};
-        hwnd previous{};
-        hwnd previous_focus{};
-        std::vector<hwnd> app_windows{};
-        phase next{};
+        window_activation_data activation{};
 
       private:
         void serialize_object(utils::buffer_serializer& buffer) const override
         {
-            buffer.write(this->target);
-            buffer.write(this->previous);
-            buffer.write(this->previous_focus);
-            buffer.write(this->app_windows);
-            buffer.write(this->next);
+            this->activation.serialize(buffer);
         }
 
         void deserialize_object(utils::buffer_deserializer& buffer) override
         {
-            buffer.read(this->target);
-            buffer.read(this->previous);
-            buffer.read(this->previous_focus);
-            buffer.read(this->app_windows);
-            buffer.read(this->next);
+            this->activation.deserialize(buffer);
         }
     };
 
