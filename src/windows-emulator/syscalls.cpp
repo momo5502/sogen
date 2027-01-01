@@ -989,6 +989,7 @@ namespace sogen
         uint64_t handle_NtGdiCreateBitmap(const syscall_context& c, uint32_t width, uint32_t height, uint32_t planes, uint32_t bits_pixel,
                                           emulator_pointer bits);
         int32_t handle_NtGdiGetBitmapBits(const syscall_context& c, handle bitmap, int32_t count, emulator_pointer bits);
+        int32_t handle_NtGdiSetBitmapBits(const syscall_context& c, handle bitmap, uint32_t count, emulator_pointer bits);
         BOOL handle_NtGdiGetBitmapDimension(const syscall_context& c, handle bitmap, emulator_pointer size);
         BOOL handle_NtGdiSetBitmapDimension(const syscall_context& c, handle bitmap, int32_t width, int32_t height,
                                             emulator_pointer previous);
@@ -2095,6 +2096,7 @@ namespace sogen
         add_handler(NtGdiCreateCompatibleBitmap);
         add_handler(NtGdiCreateBitmap);
         add_handler(NtGdiGetBitmapBits);
+        add_handler(NtGdiSetBitmapBits);
         add_handler(NtGdiGetBitmapDimension);
         add_handler(NtGdiSetBitmapDimension);
         add_handler(NtGdiCreateDIBitmapInternal);
