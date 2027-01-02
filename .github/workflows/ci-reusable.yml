@@ -106,6 +106,14 @@ jobs:
               libdbus-1-dev libudev-dev \
               libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
 
+      - name: Set up Bob as Ninja
+        uses: momo5502/bob@v0.1.1
+        with:
+          version: v0.1.1
+
+      - name: Verify Bob is on the Ninja path
+        run: ninja --bob-version
+
       - name: CMake Build
         run: cmake --preset=tidy && cmake --build --preset=tidy -- -k 0
 
@@ -174,6 +182,14 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1.13.0
         with:
           arch: ${{ matrix.arch }}
+
+      - name: Set up Bob as Ninja
+        uses: momo5502/bob@v0.1.1
+        with:
+          version: v0.1.1
+
+      - name: Verify Bob is on the Ninja path
+        run: ninja --bob-version
 
       - name: Build Root Tools
         run: cmake --preset=release && cmake --build --preset=release -t emulation-root-tools
@@ -1018,6 +1034,14 @@ jobs:
       # libclang generates the Steam provider's interface tables at configure time; FEXCore's build needs packaging.
       - name: Install Native Build Prerequisites (Python)
         run: python -m pip install --disable-pip-version-check libclang packaging
+
+      - name: Set up Bob as Ninja
+        uses: momo5502/bob@v0.1.1
+        with:
+          version: v0.1.1
+
+      - name: Verify Bob is on the Ninja path
+        run: ninja --bob-version
 
       - name: Build Native Libraries
         env:

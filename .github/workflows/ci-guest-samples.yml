@@ -26,6 +26,14 @@ jobs:
         with:
           arch: ${{ inputs.arch }}
 
+      - name: Set up Bob as Ninja
+        uses: momo5502/bob@v0.1.1
+        with:
+          version: v0.1.1
+
+      - name: Verify Bob is on the Ninja path
+        run: ninja --bob-version
+
       - name: Build Guest Samples
         run: cmake --preset=release -DSOGEN_BUILD_GUEST_SAMPLES_ONLY=ON && cmake --build --preset=release
 

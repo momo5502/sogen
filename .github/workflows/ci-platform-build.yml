@@ -113,19 +113,6 @@ jobs:
             sudo update-alternatives --set cc /usr/bin/clang-${{ inputs.clang-version }}
             sudo update-alternatives --set c++ /usr/bin/clang++-${{ inputs.clang-version }}
 
-      # ubuntu-24.04-arm doesn't ship ninja-build preinstalled the way ubuntu-24.04 (x86_64) does,
-      # and every preset here requires the Ninja generator.
-      - name: Install Ninja
-        if: "${{ inputs.platform == 'Linux arm64 Clang' }}"
-        uses: nick-fields/retry@v4.0.0
-        with:
-          max_attempts: 5
-          timeout_minutes: 15
-          retry_wait_seconds: 60
-          command: |
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends ninja-build
-
       - name: Set up MinGW
         uses: egor-tensin/setup-mingw@v3
         if: "${{ startsWith(inputs.platform, 'MinGW') }}"
@@ -188,6 +175,15 @@ jobs:
       - name: Install FEXCore Build Prerequisites (Python)
         if: "${{ inputs.platform == 'Linux arm64 Clang' || inputs.platform == 'macOS arm64' }}"
         run: python -m pip install --disable-pip-version-check packaging
+
+      # MSVC setup can prepend Visual Studio's Ninja to PATH; install Bob last.
+      - name: Set up Bob as Ninja
+        uses: momo5502/bob@v0.1.1
+        with:
+          version: v0.1.1
+
+      - name: Verify Bob is on the Ninja path
+        run: ninja --bob-version
 
       - name: CMake Build
         run: cmake --preset=${{ inputs.preset }} ${{inputs.cmake-options}} && cmake --build --preset=${{ inputs.preset }}
