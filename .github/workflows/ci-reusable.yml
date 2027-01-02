@@ -109,6 +109,7 @@ jobs:
       - name: Set up Bob as Ninja
         uses: momo5502/bob@v0.1.0
         with:
+          repository: momo5502/bob
           version: v0.1.0
 
       - name: Verify Bob is on the Ninja path
@@ -186,6 +187,7 @@ jobs:
       - name: Set up Bob as Ninja
         uses: momo5502/bob@v0.1.0
         with:
+          repository: momo5502/bob
           version: v0.1.0
 
       - name: Verify Bob is on the Ninja path
@@ -1038,6 +1040,7 @@ jobs:
       - name: Set up Bob as Ninja
         uses: momo5502/bob@v0.1.0
         with:
+          repository: momo5502/bob
           version: v0.1.0
 
       - name: Verify Bob is on the Ninja path
