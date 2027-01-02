@@ -705,6 +705,67 @@ namespace sogen
         return ec ? STATUS_ACCESS_DENIED : STATUS_SUCCESS;
     }
 
+    NTSTATUS host_directory_provider::link(const windows_path& existing, const windows_path& name, const bool replace_if_exists)
+    {
+        const auto host_existing = this->get_host_path(existing);
+        const auto host_name = this->get_host_path(name);
+        if (!host_existing || !host_name)
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        std::error_code ec{};
+        std::filesystem::create_hard_link(*host_existing, *host_name, ec);
+        if (!ec)
+        {
+            return STATUS_SUCCESS;
+        }
+
+        if (ec != std::errc::file_exists)
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        if (!replace_if_exists)
+        {
+            return STATUS_OBJECT_NAME_COLLISION;
+        }
+
+        if (std::filesystem::equivalent(*host_existing, *host_name, ec))
+        {
+            return STATUS_SUCCESS;
+        }
+
+        if (std::filesystem::is_directory(*host_name, ec))
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        // The replaced file is moved aside so that it survives a failure. Renaming the new link over it instead would
+        // fail on a Windows host, because the linked file is open.
+        auto replaced = *host_name;
+        for (size_t attempt = 0; std::filesystem::exists(std::filesystem::symlink_status(replaced, ec)); ++attempt)
+        {
+            replaced.replace_filename("~link" + std::to_string(attempt) + ".tmp");
+        }
+
+        std::filesystem::rename(*host_name, replaced, ec);
+        if (ec)
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        std::filesystem::create_hard_link(*host_existing, *host_name, ec);
+        if (ec)
+        {
+            std::filesystem::rename(replaced, *host_name, ec);
+            return STATUS_ACCESS_DENIED;
+        }
+
+        std::filesystem::remove(replaced, ec);
+        return STATUS_SUCCESS;
+    }
+
     NTSTATUS host_directory_provider::remove(const windows_path& path)
     {
         const auto host_path = this->get_host_path(path);

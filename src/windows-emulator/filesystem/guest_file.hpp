@@ -47,6 +47,8 @@ namespace sogen
         bool resize(uint64_t size) const;
         [[nodiscard]] std::optional<struct compat_stat> stat() const;
         [[nodiscard]] std::optional<file_identity> get_identity() const;
+        // Whether path() still names the opened file, which another handle can have deleted, renamed or replaced.
+        [[nodiscard]] bool is_path_current() const;
 
         void defer_rename(const windows_path& new_path);
         void set_delete_on_close(bool delete_on_close);

@@ -549,6 +549,29 @@ namespace sogen
         return source->provider->remove(source->relative);
     }
 
+    NTSTATUS file_system::link(const windows_path& existing, const windows_path& name, const bool replace_if_exists)
+    {
+        const auto source = this->resolve(existing);
+        const auto destination = this->resolve(name);
+        if (!source || !destination)
+        {
+            return STATUS_OBJECT_PATH_NOT_FOUND;
+        }
+
+        if (is_protected_mount_root(*destination->provider, destination->relative) || !allows_writes(source->mode) ||
+            !allows_writes(destination->mode))
+        {
+            return STATUS_ACCESS_DENIED;
+        }
+
+        if (source->provider != destination->provider)
+        {
+            return STATUS_NOT_SAME_DEVICE;
+        }
+
+        return source->provider->link(source->relative, destination->relative, replace_if_exists);
+    }
+
     NTSTATUS file_system::remove(const windows_path& path)
     {
         const auto resolved = this->resolve(path);
@@ -577,6 +600,12 @@ namespace sogen
         }
 
         return state;
+    }
+
+    bool file_system::is_open(const windows_path& path) const
+    {
+        const auto entry = this->open_files_.find(path.lexically_normal());
+        return entry != this->open_files_.end() && !entry->second.expired();
     }
 
     bool file_system::is_delete_pending(const windows_path& path) const

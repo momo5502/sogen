@@ -123,6 +123,17 @@ namespace sogen
         return this->identity_;
     }
 
+    bool guest_file::is_path_current() const
+    {
+        if (!this->identity_)
+        {
+            return false;
+        }
+
+        const auto current = this->file_sys_->open_read(this->path_);
+        return current.file && this->file_sys_->get_file_identity(this->path_, *current.file) == this->identity_;
+    }
+
     void guest_file::defer_rename(const windows_path& new_path)
     {
         this->rename_target_ = new_path.lexically_normal();

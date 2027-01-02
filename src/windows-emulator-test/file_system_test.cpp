@@ -322,6 +322,38 @@ namespace sogen::test
         EXPECT_EQ(contents, read_host_file(layer / "c" / "upper" / "x.txt"));
     }
 
+    TEST_F(FileSystemTest, ACopyOnWriteFileKeepsItsNumberUntilItsLastLinkIsGone)
+    {
+        const windows_path original{'c', {u"x.txt"}};
+        const windows_path second{'c', {u"second.txt"}};
+        file_system fs{this->root, filesystem_mode::copy_on_write, this->root / "layer"};
+        const auto identity = [&](const windows_path& path) {
+            const auto opened = fs.open_read(path);
+            return opened.file ? fs.get_file_identity(path, *opened.file) : std::nullopt;
+        };
+
+        const auto before = identity(original);
+        ASSERT_TRUE(before);
+        ASSERT_EQ(STATUS_SUCCESS, fs.link(original, second, false));
+        EXPECT_EQ(before, identity(second));
+
+        ASSERT_EQ(STATUS_SUCCESS, fs.remove(original));
+        EXPECT_EQ(before, identity(second));
+    }
+
+    TEST_F(FileSystemTest, AHandleStaysOnItsPathWhenTheFileIsCopiedUp)
+    {
+        const windows_path original{'c', {u"x.txt"}};
+        file_system fs{this->root, filesystem_mode::copy_on_write, this->root / "layer"};
+        const guest_file file{fs, original, u"rb", fs.open_read(original).file};
+
+        ASSERT_EQ(STATUS_SUCCESS, fs.link(original, windows_path{'c', {u"second.txt"}}, false));
+        EXPECT_TRUE(file.is_path_current());
+
+        ASSERT_EQ(STATUS_SUCCESS, fs.remove(original));
+        EXPECT_FALSE(file.is_path_current());
+    }
+
     TEST_F(FileSystemTest, ReadOnlyFileMountOverridesDownloadedAndCopyOnWriteVersions)
     {
         const auto layer = this->root / "layer";

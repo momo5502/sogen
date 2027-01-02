@@ -270,6 +270,11 @@ namespace sogen
         return STATUS_ACCESS_DENIED;
     }
 
+    NTSTATUS document_tree_provider::link(const windows_path& /*existing*/, const windows_path& /*name*/, const bool /*replace_if_exists*/)
+    {
+        return STATUS_ACCESS_DENIED;
+    }
+
     NTSTATUS document_tree_provider::remove(const windows_path& /*path*/)
     {
         return STATUS_ACCESS_DENIED;

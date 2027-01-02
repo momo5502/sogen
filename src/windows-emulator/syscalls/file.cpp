@@ -357,6 +357,97 @@ namespace sogen
             return info_class != FilePositionInformation;
         }
 
+        NTSTATUS read_target_path(const syscall_context& c, const file& f, const uint64_t file_information,
+                                  const FILE_RENAME_INFORMATION& info, windows_path& target)
+        {
+            auto name =
+                read_string<char16_t>(c.emu, file_information + offsetof(FILE_RENAME_INFORMATION, FileName), info.FileNameLength / 2);
+
+            if (info.RootDirectory)
+            {
+                const auto* root = c.proc.files.get(info.RootDirectory);
+                if (!root)
+                {
+                    return STATUS_INVALID_HANDLE;
+                }
+
+                const auto has_separator = root->name.ends_with(u"\\") || root->name.ends_with(u"/");
+                name = root->name + (has_separator ? u"" : u"\\") + name;
+            }
+
+            target = windows_path{name};
+            if (target.is_relative())
+            {
+                target = f.handle.path().parent() / target;
+            }
+
+            return STATUS_SUCCESS;
+        }
+
+        // FILE_LINK_INFORMATION has the layout of FILE_RENAME_INFORMATION.
+        NTSTATUS create_hard_link(const syscall_context& c, const file& f, const uint64_t file_information, const ULONG length)
+        {
+            if (length < sizeof(FILE_RENAME_INFORMATION))
+            {
+                return STATUS_INFO_LENGTH_MISMATCH;
+            }
+
+            if (const auto status = probe_range(c.win_emu, file_information, length, memory_permission::read); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            const auto info = c.emu.read_memory<FILE_RENAME_INFORMATION>(file_information);
+            if (info.FileNameLength == 0 || info.FileNameLength % sizeof(char16_t) != 0 ||
+                info.FileNameLength > length - offsetof(FILE_RENAME_INFORMATION, FileName))
+            {
+                return STATUS_INVALID_PARAMETER;
+            }
+
+            if (f.is_directory())
+            {
+                return STATUS_FILE_IS_A_DIRECTORY;
+            }
+
+            windows_path target{};
+            if (const auto status = read_target_path(c, f, file_information, info, target); status != STATUS_SUCCESS)
+            {
+                return status;
+            }
+
+            const auto parent_stat = c.win_emu.file_sys.stat(target.parent());
+            if (!parent_stat || (parent_stat->st_mode & S_IFMT) != S_IFDIR)
+            {
+                return STATUS_OBJECT_PATH_NOT_FOUND;
+            }
+
+            auto& file_sys = c.win_emu.file_sys;
+            if (file_sys.is_delete_pending(target))
+            {
+                return STATUS_DELETE_PENDING;
+            }
+
+            const auto source_stat = file_sys.stat(f.handle.path());
+            if (!source_stat || !f.handle.is_path_current())
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
+            const auto replace_if_exists = info.ReplaceIfExists != FALSE;
+            const auto target_stat = file_sys.stat(target);
+            if (replace_if_exists && target_stat && to_file_number(*target_stat) != to_file_number(*source_stat))
+            {
+                // Replacing a file that has open handles takes FILE_LINK_POSIX_SEMANTICS, which only FileLinkInformationEx has.
+                // A delete or rename that such a handle does when it closes would also hit the new link.
+                if ((target_stat->st_mode & S_IFMT) == S_IFDIR || file_sys.is_open(target))
+                {
+                    return STATUS_ACCESS_DENIED;
+                }
+            }
+
+            return file_sys.link(f.handle.path(), target, replace_if_exists);
+        }
+
         NTSTATUS handle_NtSetInformationFile(const syscall_context& c, const handle file_handle,
                                              const emulator_object<IO_STATUS_BLOCK<EmulatorTraits<Emu64>>> io_status_block,
                                              const uint64_t file_information, const ULONG length, const FILE_INFORMATION_CLASS info_class)
@@ -498,28 +589,14 @@ namespace sogen
                 }
 
                 const auto info = c.emu.read_memory<FILE_RENAME_INFORMATION>(file_information);
-                auto new_name =
-                    read_string<char16_t>(c.emu, file_information + offsetof(FILE_RENAME_INFORMATION, FileName), info.FileNameLength / 2);
-
-                if (info.RootDirectory)
+                windows_path new_path{};
+                if (const auto status = read_target_path(c, *f, file_information, info, new_path); status != STATUS_SUCCESS)
                 {
-                    const auto* root = c.proc.files.get(info.RootDirectory);
-                    if (!root)
-                    {
-                        return STATUS_INVALID_HANDLE;
-                    }
-
-                    const auto has_separator = root->name.ends_with(u"\\") || root->name.ends_with(u"/");
-                    new_name = root->name + (has_separator ? u"" : u"\\") + new_name;
+                    return status;
                 }
 
-                c.win_emu.log.warn("--> File rename requested: %s --> %s\n", u16_to_u8(f->name).c_str(), u16_to_u8(new_name).c_str());
-
-                auto new_path = windows_path{new_name};
-                if (new_path.is_relative())
-                {
-                    new_path = f->handle.path().parent() / new_path;
-                }
+                c.win_emu.log.warn("--> File rename requested: %s --> %s\n", u16_to_u8(f->name).c_str(),
+                                   u16_to_u8(new_path.u16string()).c_str());
 
                 if (!c.win_emu.file_sys.is_writable(new_path))
                 {
@@ -540,6 +617,17 @@ namespace sogen
                 f->handle.defer_rename(new_path);
 
                 return STATUS_SUCCESS;
+            }
+
+            if (info_class == FileLinkInformation)
+            {
+                const auto status = create_hard_link(c, *f, file_information, length);
+                if (status == STATUS_SUCCESS && io_status_block && !io_status_block.try_write({}))
+                {
+                    return STATUS_ACCESS_VIOLATION;
+                }
+
+                return status;
             }
 
             if (info_class == FileDispositionInformation)
@@ -1385,6 +1473,10 @@ namespace sogen
                 FILE_STANDARD_INFORMATION i{};
                 i.Directory = f->is_directory() ? TRUE : FALSE;
                 i.NumberOfLinks = 1;
+                if (struct compat_stat file_stat{}; !f->is_directory() && read_file_stat(f->handle, file_stat))
+                {
+                    i.NumberOfLinks = file_stat.st_nlink;
+                }
                 i.DeletePending = f->handle.is_delete_pending() ? TRUE : FALSE;
 
                 if (f->handle)

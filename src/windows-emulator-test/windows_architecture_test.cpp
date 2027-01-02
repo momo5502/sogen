@@ -749,6 +749,11 @@ namespace sogen::test
                 return STATUS_ACCESS_DENIED;
             }
 
+            NTSTATUS link(const windows_path&, const windows_path&, bool) override
+            {
+                return STATUS_ACCESS_DENIED;
+            }
+
             NTSTATUS remove(const windows_path&) override
             {
                 return STATUS_ACCESS_DENIED;
