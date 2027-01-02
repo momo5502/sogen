@@ -4680,7 +4680,7 @@ namespace sogen
         {
             gdi_bitmap_surface* surface = nullptr;
             const auto monochrome = planes == 1 && bits_pixel == 1;
-            const auto handle_value = create_gdi_bitmap_surface(c, width, height, monochrome ? 0 : k_default_bitmap_fill, &surface);
+            const auto handle_value = create_gdi_bitmap_surface(c, width, height, 0, &surface);
             if (surface != nullptr)
             {
                 if (planes == 1 && bits_pixel != 0)
@@ -4769,21 +4769,108 @@ namespace sogen
             return c.emu.try_write_memory(previous, &old_dimension, sizeof(old_dimension)) ? TRUE : FALSE;
         }
 
-        int32_t handle_NtGdiGetBitmapBits(const syscall_context& c, const handle bitmap, const int32_t count, const emulator_pointer bits)
+        namespace
         {
-            const auto it = c.proc.gdi_bitmap_surfaces.find(static_cast<uint32_t>(bitmap.bits));
-
-            if (it == c.proc.gdi_bitmap_surfaces.end())
+            size_t bitmap_bits_stride(const uint64_t width, const uint32_t bpp)
             {
+                return static_cast<size_t>(((width * bpp + 15) / 16) * 2);
+            }
+
+            emulator_pointer dib_bitmap_row(const gdi_bitmap_surface& surface, const size_t y)
+            {
+                const auto row = surface.guest_top_down ? y : surface.height - 1 - y;
+                return surface.guest_bits + static_cast<uint64_t>(row) * surface.guest_stride;
+            }
+
+            void unpack_bitmap_row(const gdi_bitmap_surface& surface, uint32_t* pixels, const std::span<const uint8_t> row)
+            {
+                if (surface.guest_bpp == 32)
+                {
+                    std::memcpy(pixels, row.data(), row.size());
+                }
+                else if (surface.guest_bpp == 24)
+                {
+                    for (size_t x = 0; x < surface.width && x * 3 < row.size(); ++x)
+                    {
+                        std::memcpy(&pixels[x], row.data() + x * 3, std::min<size_t>(3, row.size() - x * 3));
+                    }
+                }
+                else
+                {
+                    for (size_t x = 0; x < surface.width && x / 8 < row.size(); ++x)
+                    {
+                        pixels[x] = (row[x / 8] & (0x80u >> (x % 8))) ? 0xFFFFFFFFu : 0xFF000000u;
+                    }
+                }
+            }
+        }
+
+        int32_t handle_NtGdiSetBitmapBits(const syscall_context& c, const handle bitmap, const uint32_t count, const emulator_pointer bits)
+        {
+            if (!bits || !count)
+            {
+                return 0;
+            }
+
+            const auto it = c.proc.gdi_bitmap_surfaces.find(static_cast<uint32_t>(bitmap.bits));
+            if (it == c.proc.gdi_bitmap_surfaces.end() || is_memory_dc_bitmap(it->second))
+            {
+                set_engine_last_error(c, k_error_invalid_handle);
                 return 0;
             }
 
             auto& surface = it->second;
-            if (!sync_surface_from_guest_dib(c, surface))
+            if (surface.guest_bpp != 1 && surface.guest_bpp != 24 && surface.guest_bpp != 32)
             {
                 return 0;
             }
 
+            const auto stride = bitmap_bits_stride(surface.width, surface.guest_bpp);
+            const auto length = std::min<size_t>(count, stride * surface.height);
+            if (length == 0 || length > static_cast<size_t>(std::numeric_limits<int32_t>::max()))
+            {
+                return 0;
+            }
+
+            std::vector<uint8_t> input(length);
+            if (!c.emu.try_read_memory(bits, input.data(), input.size()))
+            {
+                return 0;
+            }
+
+            if (surface.is_dib_section)
+            {
+                for (size_t offset = 0, y = 0; offset < length; offset += stride, ++y)
+                {
+                    if (!is_writable_range(c.win_emu, dib_bitmap_row(surface, y), std::min(stride, length - offset)))
+                    {
+                        return 0;
+                    }
+                }
+            }
+
+            for (size_t offset = 0, y = 0; offset < length; offset += stride, ++y)
+            {
+                const auto row = std::span{input}.subspan(offset, std::min(stride, length - offset));
+                if (surface.is_dib_section && !c.emu.try_write_memory(dib_bitmap_row(surface, y), row.data(), row.size()))
+                {
+                    return 0;
+                }
+                unpack_bitmap_row(surface, surface.pixels.data() + y * surface.width, row);
+            }
+            return static_cast<int32_t>(length);
+        }
+
+        int32_t handle_NtGdiGetBitmapBits(const syscall_context& c, const handle bitmap, const int32_t count, const emulator_pointer bits)
+        {
+            const auto it = c.proc.gdi_bitmap_surfaces.find(static_cast<uint32_t>(bitmap.bits));
+            if (it == c.proc.gdi_bitmap_surfaces.end() || is_memory_dc_bitmap(it->second))
+            {
+                set_engine_last_error(c, k_error_invalid_handle);
+                return 0;
+            }
+
+            const auto& surface = it->second;
             const uint32_t bpp = surface.guest_bpp;
 
             if (bpp != 1 && bpp != 24 && bpp != 32)
@@ -4793,7 +4880,7 @@ namespace sogen
             }
 
             // GetBitmapBits scanlines are aligned to 16-bit boundaries.
-            const size_t stride = ((static_cast<size_t>(surface.width) * bpp + 15) / 16) * 2;
+            const size_t stride = bitmap_bits_stride(surface.width, bpp);
 
             const size_t total_size = stride * surface.height;
 
@@ -4815,19 +4902,25 @@ namespace sogen
                 return 0;
             }
 
-            std::vector<uint8_t> output(total_size, 0);
-
-            for (uint32_t y = 0; y < surface.height; ++y)
+            std::vector<uint8_t> output(copy_size);
+            for (size_t offset = 0, y = 0; offset < copy_size; offset += stride, ++y)
             {
-                const uint32_t source_y = surface.guest_top_down ? y : surface.height - 1 - y;
+                const auto bytes = std::min(stride, copy_size - offset);
+                auto* destination = output.data() + offset;
+                if (surface.is_dib_section)
+                {
+                    if (!c.emu.try_read_memory(dib_bitmap_row(surface, y), destination, bytes))
+                    {
+                        return 0;
+                    }
+                    continue;
+                }
 
-                const auto* source = surface.pixels.data() + static_cast<size_t>(source_y) * surface.width;
-
-                auto* destination = output.data() + static_cast<size_t>(y) * stride;
+                const auto* source = surface.pixels.data() + y * surface.width;
 
                 if (bpp == 1)
                 {
-                    for (uint32_t x = 0; x < surface.width; ++x)
+                    for (size_t x = 0; x < surface.width && x / 8 < bytes; ++x)
                     {
                         if ((source[x] & 0x00FFFFFFu) != 0)
                         {
@@ -4837,23 +4930,18 @@ namespace sogen
                 }
                 else if (bpp == 32)
                 {
-                    std::memcpy(destination, source, static_cast<size_t>(surface.width) * sizeof(uint32_t));
+                    std::memcpy(destination, source, bytes);
                 }
                 else
                 {
-                    for (uint32_t x = 0; x < surface.width; ++x)
+                    for (size_t x = 0; x < surface.width && x * 3 < bytes; ++x)
                     {
-                        const uint32_t pixel = source[x];
-
-                        destination[x * 3 + 0] = static_cast<uint8_t>(pixel);
-                        destination[x * 3 + 1] = static_cast<uint8_t>(pixel >> 8);
-                        destination[x * 3 + 2] = static_cast<uint8_t>(pixel >> 16);
+                        std::memcpy(destination + x * 3, &source[x], std::min<size_t>(3, bytes - x * 3));
                     }
                 }
             }
 
-            c.emu.write_memory(bits, output.data(), copy_size);
-            return static_cast<int32_t>(copy_size);
+            return c.emu.try_write_memory(bits, output.data(), copy_size) ? static_cast<int32_t>(copy_size) : 0;
         }
 
         uint64_t handle_NtGdiCreateDIBSection(const syscall_context& c, const hdc /*dc*/, const uint64_t section_app, const uint32_t offset,
