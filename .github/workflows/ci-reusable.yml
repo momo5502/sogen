@@ -107,10 +107,9 @@ jobs:
               libpipewire-0.3-dev libwayland-dev libdecor-0-dev liburing-dev
 
       - name: Set up Bob as Ninja
-        uses: momo5502/bob@v0.1.0
+        uses: momo5502/bob@v0.1.1
         with:
-          repository: momo5502/bob
-          version: v0.1.0
+          version: v0.1.1
 
       - name: Verify Bob is on the Ninja path
         run: ninja --bob-version
@@ -185,10 +184,9 @@ jobs:
           arch: ${{ matrix.arch }}
 
       - name: Set up Bob as Ninja
-        uses: momo5502/bob@v0.1.0
+        uses: momo5502/bob@v0.1.1
         with:
-          repository: momo5502/bob
-          version: v0.1.0
+          version: v0.1.1
 
       - name: Verify Bob is on the Ninja path
         run: ninja --bob-version
@@ -1038,10 +1036,9 @@ jobs:
         run: python -m pip install --disable-pip-version-check libclang packaging
 
       - name: Set up Bob as Ninja
-        uses: momo5502/bob@v0.1.0
+        uses: momo5502/bob@v0.1.1
         with:
-          repository: momo5502/bob
-          version: v0.1.0
+          version: v0.1.1
 
       - name: Verify Bob is on the Ninja path
         run: ninja --bob-version
